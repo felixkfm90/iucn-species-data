@@ -100,7 +100,7 @@ export function projectPageEditorial({ pageObject, speciesObject, projectId, ado
       contentHash: data.contentHash, imagesHash: data.imagesHash, dataHash: fingerprint(data) },
     species: { id: species.id, objectRevision: species.revision, dataHash: digest(objectJson(record)), sourceHash } });
   const overviewText = document.presentation?.overview?.text.trim().replace(/\r\n?/gu, '\n');
-  const publicSlug = record.generated.URLSlug || record.id;
+  const publicSlug = record.generated?.URLSlug || record.id;
   const capturedPage = document.sources.find(source => source.id === 'public-fn-artseite');
   const expectedUrl = `https://www.fnwildlifetravel.de${document.parentPath}/${publicSlug}`;
   const websiteUrl = record.editorial.websiteUrl ?? (adoptWebsiteUrl && capturedPage?.sha256

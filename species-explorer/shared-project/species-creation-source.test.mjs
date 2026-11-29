@@ -30,7 +30,7 @@ test("shared preparation uses the normal input and name resolver without writes 
   assert.deepEqual(await operations.prepareSharedNewSpecies({ values }), prepared);
 }));
 
-test("actual selected taxonomy provenance is retained and any later source change changes the preparation binding", () => scoped(async ({ filename, model, make }) => {
+test("the shared preparation binding tracks the selected taxonomy and the submitted species data", () => scoped(async ({ make }) => {
   let generation = 1;
   const reference = "mtx_" + "a".repeat(32), payload = { values, masterTaxonId: reference, taxonomyReference: reference };
   const operations = make({ assertTaxonomyAssignable: async id => ({ id, assignmentBinding: { reference: id, providerRecords: [{ generation }] } }) });
@@ -40,24 +40,25 @@ test("actual selected taxonomy provenance is retained and any later source chang
   generation++;
   assert.notEqual((await operations.prepareSharedNewSpecies(payload)).sourceHash, first.sourceHash);
   generation--;
-  await fs.writeFile(filename, "[ ]\n");
-  assert.notEqual((await operations.prepareSharedNewSpecies(payload)).sourceHash, first.sourceHash);
-  model.species.push({ id: "other", slug: "other", germanName: "Andere Art", scientificName: "Strix alia", safeName: "Andere Art" });
-  const afterModel = await operations.prepareSharedNewSpecies(payload);
-  model.species[0].slug = "changed";
-  assert.notEqual((await operations.prepareSharedNewSpecies(payload)).sourceHash, afterModel.sourceHash);
+  assert.deepEqual(await operations.prepareSharedNewSpecies(payload), first);
+  const changed = { ...payload, values: { ...values, weight: "301 g" } };
+  assert.notEqual((await operations.prepareSharedNewSpecies(changed)).sourceHash, first.sourceHash);
   await assert.rejects(make().prepareSharedNewSpecies(payload), /Taxonomie kann gerade nicht geprüft werden/);
 }));
 
-test("shared preparation rejects existing local species and asset folders rather than silently importing or reusing files", () => scoped(async ({ f, filename, make }) => {
+test("shared preparation is independent of the legacy catalog, cached model and asset directory", () => scoped(async ({ f, filename, model, make }) => {
   const operations = make();
-  await fs.writeFile(filename, JSON.stringify([{ genus: "Strix", species: "nova", german: "Andere Benennung" }]));
-  await assert.rejects(operations.prepareSharedNewSpecies({ values }), error => error.statusCode === 409 && error.details.some(message => message.includes("Wissenschaftlicher Name")));
-  await fs.writeFile(filename, "[]\n");
+  const baseline = await operations.prepareSharedNewSpecies({ values });
+  const localSpecies = { genus: "Strix", species: "nova", german: "Andere Benennung" };
+  const catalog = JSON.stringify([localSpecies]);
+  await fs.writeFile(filename, catalog);
+  model.species.push({ id: "strixnova", slug: "strixnova", scientificName: "Strix nova", safeName: "Neuer Testkauz" });
   await fs.mkdir(path.join(f.root, "species-assets", "Neuer Testkauz"), { recursive: true });
   const sentinel = path.join(f.root, "species-assets", "Neuer Testkauz", "portrait.webp");
   await fs.writeFile(sentinel, "Existing protected file");
-  await assert.rejects(operations.prepareSharedNewSpecies({ values }), error => error.statusCode === 409 && error.details.some(message => message.includes("Assetordner")));
+  assert.deepEqual(await operations.prepareSharedNewSpecies({ values }), baseline);
   assert.equal(await fs.readFile(sentinel, "utf8"), "Existing protected file");
-  assert.equal(await fs.readFile(filename, "utf8"), "[]\n");
+  assert.equal(await fs.readFile(filename, "utf8"), catalog);
+  await fs.unlink(filename);
+  assert.deepEqual(await operations.prepareSharedNewSpecies({ values }), baseline);
 }));
