@@ -185,7 +185,10 @@ export function createSpeciesCreationSessionStore({ repoRoot }) {
     return commit;
   }
   async function upstreamRef() {
-    const name = (await readGit(["rev-parse", "--symbolic-full-name", "@{upstream}"])).toString("utf8").trim();
+    const branch = (await readGit(["rev-parse", "--symbolic-full-name", "HEAD"])).toString("utf8").trim();
+    if (!branch.startsWith("refs/heads/")) throw fail("Der Transfer benötigt einen ausgecheckten Git-Zweig.");
+    // The configured target is known even before the first fetch or push.
+    const name = (await readGit(["for-each-ref", "--count=1", "--format=%(upstream)", branch])).toString("utf8").trim();
     if (!/^refs\/remotes\/[\w./-]+$/.test(name) || name.includes("..")) throw fail("Der Transfer besitzt keinen gebundenen entfernten Git-Zweig.");
     return name;
   }
@@ -292,8 +295,9 @@ export function createSpeciesCreationSessionStore({ repoRoot }) {
     if (!plan?.preparedIds?.length) return { closedIds: [] };
     if (pushExitCode !== 0 || await currentCommit() !== plan.commitId) throw fail("Übertragung nicht bestätigt. Artanlage und Rücknahmesatz bleiben geschützt.");
     const upstream = await upstreamRef();
-    const pushedCommit = (await readGit(["rev-parse", "--verify", "@{upstream}"])).toString("utf8").trim();
-    if (!upstream.startsWith("refs/remotes/") || pushedCommit !== plan.commitId) throw fail("Der erfolgreiche Push bestätigt nicht den gebundenen Zielstand. Artanlage und Rücknahmesatz bleiben geschützt.");
+    const [pushedRef, pushedCommit] = (await readGit(["for-each-ref", "--count=1",
+      "--format=%(refname) %(objectname)", upstream])).toString("utf8").trim().split(" ");
+    if (pushedRef !== upstream || pushedCommit !== plan.commitId) throw fail("Der erfolgreiche Push bestätigt nicht den gebundenen Zielstand. Artanlage und Rücknahmesatz bleiben geschützt.");
     const closedIds = [];
     for (const id of plan.preparedIds) {
       closedIds.push(await locked(id, async () => {
@@ -555,7 +559,8 @@ export function createSpeciesCreationSessionStore({ repoRoot }) {
   }
   return { begin,
     checkpoint: (id, options) => id ? locked(id, () => checkpoint(id, options)) : Promise.resolve(),
-    findBySlug, list, backupRetentionProtection, preparePublication, confirmPublication, recoverPublications,
+    findBySlug, list, async readOpenCount() { return (await all()).filter(job => !ended(job)).length; },
+    backupRetentionProtection, preparePublication, confirmPublication, recoverPublications,
     abort: (id) => locked(id, () => abort(id)),
     requestAbort: (id) => locked(id, () => requestAbort(id)),
     detach: (id) => locked(id, () => detach(id)),

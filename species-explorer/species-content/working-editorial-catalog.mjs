@@ -5,7 +5,7 @@ const manifestUrl = new URL("https://felixkfm90.github.io/iucn-species-data/mobi
 const bundled = Object.freeze({ kind: "bundled-catalog" });
 
 async function download(fetchImpl, url, maximumBytes) {
-  const response = await fetchImpl(url, { redirect: "manual", credentials: "omit", signal: AbortSignal.timeout(6000),
+  const response = await fetchImpl(url, { redirect: "manual", cache: "no-store", credentials: "omit", signal: AbortSignal.timeout(6000),
     headers: { Accept: "application/json" } });
   if (response.status === 404) { await response.body?.cancel(); return null; }
   if (!response.ok || response.url && response.url !== url.href || !response.body) {

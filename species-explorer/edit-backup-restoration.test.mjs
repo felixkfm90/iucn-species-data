@@ -406,6 +406,105 @@ test("Artenlisten-Gesamtstände sind für enthaltene Arten nutzbar, gültige fre
   assert.equal(otherPreview.changes.find((row) => row.key === "size").after, "16 cm");
 });
 
+test("Historische Sicherung englischer Artnamen öffnet nur eindeutig zugehörige Werte im gemeinsamen Verlauf", async (t) => {
+  const sourceScope = "project-scope", editRevision = "current-revision";
+  const f = await fixture(t, { getSharedSpeciesEditor: () => ({
+    async get(requestedId) {
+      assert.equal(requestedId, id);
+      return { id, germanName: "Amsel", scientificName: "Turdus merula", englishName: "Eurasian Blackbird",
+        manual: {}, sourceScope, editRevision, canEdit: true, archiveWriteReady: true };
+    },
+    async preview() { assert.fail("Ein älterer Namensabgleich ist ausschließlich lesbar."); },
+  }) });
+  const backupId = "english-name-backfill-20260728T182130Z.json";
+  const saved = { createdAt: "2026-07-28T18:21:30.076Z", files: {
+    "species_list.json": [{ genus: "Turdus", species: "merula", english: "" }],
+    "speciesData.json": [{ Genus: "Turdus", Species: "merula", "Wissenschaftlicher Name": "Turdus merula", "Englischer Name": "Blackbird" }],
+  } };
+  await writeFile(join(f.backupDir, backupId), jsonText(saved));
+  const request = { sourceScope, expectedEditRevision: editRevision };
+  const shared = await f.service.listSharedBackups(id, request);
+  assert.equal(shared.backups.length, 1);
+  assert.match(shared.backups[0].label, /Englische Artnamen/);
+  const preview = await f.service.previewSharedBackup(id, { ...request, backupId, kind: "species" });
+  assert.equal(preview.token, null);
+  assert.deepEqual(preview.changes.map(({ before, after }) => [before, after]),
+    [["Eurasian Blackbird", ""], ["Eurasian Blackbird", "Blackbird"]]);
+  assert.equal(f.previewTokens.size, 0);
+
+  const oldRows = saved.files["speciesData.json"];
+  oldRows.push(structuredClone(oldRows[0]));
+  await writeFile(join(f.backupDir, backupId), jsonText(saved));
+  assert.deepEqual((await f.service.listSharedBackups(id, request)).backups, []);
+  await assert.rejects(f.service.previewSharedBackup(id, { ...request, backupId, kind: "species" }), /nicht eindeutig zuordnen/);
+});
+
+test("Gemeinsamer Verlauf liest archivierte Grunddaten und Taxonomie ohne lokalen Sicherungsordner", async (t) => {
+  const f = await fixture(t);
+  const archiveRoot = join(f.repoRoot, "read-only-editorial-archive"), archivedBackups = join(archiveRoot, "backups");
+  await mkdir(archivedBackups, { recursive: true });
+  await rename(f.backupDir, `${f.backupDir}-outside-checkout`);
+  const backupId = "species_list-20261001T100000Z-Amsel-aabbccdd.json";
+  const taxonomyId = "speciesData-taxonomy-20260901T120000Z.json";
+  const old = structuredClone(f.input); old[0].size = "21 cm";
+  const oldTaxonomy = structuredClone(f.generated);
+  oldTaxonomy[0].Family = "Frühere Familie";
+  const files = [];
+  for (const [filename, value] of [[backupId, old], [taxonomyId, oldTaxonomy]]) {
+    const bytes = Buffer.from(jsonText(value));
+    await writeFile(join(archivedBackups, filename), bytes);
+    files.push({ path: `backups/${filename}`, bytes: bytes.length, sha256: hashText(bytes) });
+  }
+  const manifestFile = join(archiveRoot, "archiv-manifest.json");
+  const manifest = jsonText({ schemaVersion: 1, kind: "Arten-Explorer local editorial archive copy", files });
+  await writeFile(manifestFile, manifest);
+  const identity = jsonText({ schemaVersion: 1, archiveManifestSha256: hashText(manifest), species: [] });
+  await writeFile(join(archiveRoot, "art-identitaeten.json"), identity);
+  const sourceScope = "project-scope", editRevision = "current-revision", request = { sourceScope, expectedEditRevision: editRevision };
+  let stages = 0, tamperDuringSave = false;
+  const editor = {
+    async get() { return { id, germanName: "Amsel", scientificName: "Turdus merula", englishName: f.input[0].english,
+      manual: { size: f.input[0].size, weight: f.input[0].weight, lifeExpectancy: f.input[0].life_expectancy },
+      taxonomy: { fields: automaticFields, hasGenerated: true }, sourceScope, editRevision, canEdit: true, archiveWriteReady: true }; },
+    async preview(_id, payload, options) {
+      assert.equal(options.fromArchive, true);
+      assert.equal(payload.mode, "manual");
+      assert.equal(payload.values.size, "21 cm");
+      return { token: "inner-edit", expiresAt: new Date(Date.now() + 60000).toISOString(), changes: [], warnings: [] };
+    },
+    async save(_id, { token }, { fromArchive, beforeWrite }) {
+      assert.equal(token, "inner-edit");
+      assert.equal(fromArchive, true);
+      if (tamperDuringSave) await writeFile(join(archivedBackups, backupId), jsonText([{ ...old[0], size: "22 cm" }, old[1]]));
+      await beforeWrite();
+      stages++;
+      return { queued: true };
+    },
+  };
+  const service = createEditBackupRestorationOperations({ ...f, localMediaArchiveRoot: archiveRoot,
+    localMediaArchiveIdentitySha256: hashText(identity), getSharedSpeciesEditor: () => editor });
+  const list = await service.listSharedBackups(id, request);
+  assert.deepEqual(list.backups.map(row => row.backupId), [backupId, taxonomyId]);
+  assert.equal(JSON.stringify(list).includes("read-only-editorial-archive"), false);
+  const taxonomy = await service.previewSharedBackup(id, { ...request, backupId: taxonomyId, kind: "taxonomy" });
+  assert.equal(taxonomy.token, null);
+  assert.equal(taxonomy.changes.find(change => change.key === "Family").after, "Frühere Familie");
+  const preview = () => service.previewSharedBackup(id, { ...request, backupId, kind: "species" });
+  const stage = ({ token }) => service.stageSharedBackup(id, { ...request, token });
+  assert.deepEqual(await stage(await preview()), { queued: true });
+  const second = await preview();
+  // A valid copy in the old write location cannot substitute for an altered archive member.
+  await mkdir(f.backupDir);
+  await writeFile(join(f.backupDir, backupId), jsonText(old));
+  tamperDuringSave = true;
+  await assert.rejects(stage(second), /nicht vollständig im geprüften Archiv verfügbar/);
+  assert.equal(stages, 1);
+  assert.deepEqual((await service.listSharedBackups(id, request)).backups.map(row => row.backupId), [taxonomyId]);
+  assert.equal((await service.listEditBackups(id)).backups[0].backupId, backupId);
+  await rename(manifestFile, `${manifestFile}.unavailable`);
+  await assert.rejects(preview(), /Archiv für frühere Bearbeitungsstände ist nicht verfügbar/);
+});
+
 test("beschädigte UTF-8-Bytes werden nicht als scheinbar gültiger Feldtext übernommen", async (t) => {
   const f = await fixture(t); const old = structuredClone(f.input); old[0].size = "21 cm";
   const backupId = await f.backup("species", "20261001T100000Z", old);

@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { check } from "./errors.mjs";
 import { canonicalJson, digest, objectJson } from "./security.mjs";
-import { SPECIES_RECORD_TYPE, validateSpeciesRecord, guardSpeciesRecordTransition } from "./species-record.mjs";
+import { SPECIES_RECORD_TYPE, validateSpeciesRecord, guardSpeciesRecordTransition, applySpeciesTaxonomyEdit,
+  assertSharedSpeciesDisplayNameCorrection } from "./species-record.mjs";
+import { readSpeciesRubrics, SPECIES_RUBRICS } from "./species-rubrics.mjs";
+import { EDITABLE_TAXONOMY_FIELDS, normalizeTaxonomyFields } from "../../scripts/taxonomy-overrides.mjs";
+import { sanitizeAssetName } from "../species-model.mjs";
 
 const editable = [["english", "englishName", "Englischer Name", 160], ["size", "size", "Größe", 240],
   ["weight", "weight", "Gewicht", 240], ["life_expectancy", "lifeExpectancy", "Lebenserwartung", 240]];
@@ -23,8 +27,12 @@ function editorialAdoption(conflict) {
   return [conflict.proposed, ...conflict.localVersions.map(version => version.data)].some(record =>
     record.schemaVersion !== conflict.base.schemaVersion || recordJson(record.editorial) !== baseEditorial);
 }
+function blockedEditorialMessage(conflict) {
+  return editorialAdoption(conflict) ? editorialMessage : "";
+}
 function requireFieldConflict(conflict) {
-  check(!editorialAdoption(conflict), 409, editorialCode, editorialMessage);
+  const message = blockedEditorialMessage(conflict);
+  check(!message, 409, editorialCode, message);
 }
 
 function fingerprint(conflict, server, state) {
@@ -53,22 +61,71 @@ function fieldView([key, uiKey, label], conflict, server) {
     requiresChoice: versions.some(({ present, value }) => !equal(current, present ? { present, value } : { present })) };
 }
 
+const sameRubric = (left, right) => left?.state === right?.state && left?.text === right?.text;
+const rubricParts = record => new Map(readSpeciesRubrics(record).map(({ id, state, text }) => [id, { present: true, value: { state, text } }]));
+
+function rubricViews(conflict, server) {
+  const localRecords = conflict.localVersions.map(version => version.data);
+  const changed = SPECIES_RUBRICS.filter(({ id }) => [conflict.proposed, ...localRecords].some(record =>
+    !sameRubric(record.editorialRubrics?.[id], conflict.base.editorialRubrics?.[id])));
+  if (!changed.length) return [];
+  const current = rubricParts(server.data), base = rubricParts(conflict.base), historical = rubricParts(conflict.current);
+  const proposed = rubricParts(conflict.proposed), local = localRecords.map(rubricParts);
+  return changed.flatMap(({ id, title }) => {
+    const serverPart = current.get(id), proposedPart = proposed.get(id);
+    const localVersions = conflict.localVersions.map(({ changeId, state }, index) => ({ changeId, state, ...local[index].get(id) }));
+    if ([proposedPart, ...localVersions].every(part => sameRubric(part.value, serverPart.value))) return [];
+    return [{ key: `rubric:${id}`, label: title, requiresChoice: true, server: serverPart, base: base.get(id),
+      historicalCurrent: historical.get(id), proposed: proposedPart, localVersions }];
+  });
+}
+
+function taxonomyPart(record) {
+  const override = record.taxonomyOverride, ranks = normalizeTaxonomyFields(record.generated);
+  const fields = EDITABLE_TAXONOMY_FIELDS.filter(({ key }) => ranks[key] && ranks[key] !== "n/a")
+    .map(({ key, label }) => `${label}: ${ranks[key]}`);
+  const mode = override ? "Manuell angepasst" : "Automatische Werte";
+  return { present: true, value: [mode, ...fields, override?.reason].filter(Boolean).join(" · ") };
+}
+
+function taxonomyView(conflict, current) {
+  const base = taxonomyPart(conflict.base), server = taxonomyPart(current), proposed = taxonomyPart(conflict.proposed);
+  const localVersions = conflict.localVersions.map(({ changeId, state, data }) => ({ changeId, state, ...taxonomyPart(data) }));
+  if ([proposed, ...localVersions].every(({ value }) => value === base.value)
+      || [proposed, ...localVersions].every(({ value }) => value === server.value)) return null;
+  return { key: "taxonomy", label: "Taxonomie", requiresChoice: true, server, base,
+    historicalCurrent: taxonomyPart(conflict.current), proposed, localVersions };
+}
+
 function reviewView(conflict, server, state) {
-  const needsEditorialReview = editorialAdoption(conflict);
-  const lockedFields = locked.map((field) => fieldView(field, conflict, server)).filter((field) => field.requiresChoice)
+  const editorialBlock = blockedEditorialMessage(conflict);
+  const canDecide = state.permissions.canEdit === true && state.status.connection === "online";
+  const rubrics = editorialBlock ? [] : rubricViews(conflict, server);
+  const taxonomy = editorialBlock ? null : taxonomyView(conflict, server.data);
+  const german = fieldView(locked[0], conflict, server);
+  const nameCorrection = !editorialBlock && german.requiresChoice
+    && [german.proposed, ...german.localVersions].some(({ value }) => value !== german.base.value)
+    && german.localVersions.every(({ value }) => sanitizeAssetName(value) === server.data.assets.assetName) ? german : null;
+  const lockedFields = locked.map((field) => fieldView(field, conflict, server))
+    .filter((field) => field.requiresChoice && field.key !== nameCorrection?.key)
     .map((field) => ({ ...field, readonly: true }));
-  const warnings = [needsEditorialReview ? editorialMessage
-    : "Nur die vier angezeigten Grunddatenfelder können übernommen werden. Originalquellen, Bilder und Fachtexte bleiben in der Serverfassung erhalten."];
+  const warnings = [editorialBlock || (rubrics.length
+    ? "Eine Arttextfassung übernimmt Status und Text gemeinsam. Originalquellen und Bilder bleiben in der Serverfassung erhalten."
+    : taxonomy ? "Originalquellen, Bilder und Fachtexte bleiben in der Serverfassung erhalten."
+      : "Nur die vier angezeigten Grunddatenfelder können übernommen werden. Originalquellen, Bilder und Fachtexte bleiben in der Serverfassung erhalten.")];
+  if (taxonomy) warnings.push("Bei einer Taxonomieentscheidung werden alle angezeigten Ränge gemeinsam übernommen. Die aktuellen automatischen Ausgangswerte bleiben erhalten.");
   if (lockedFields.length) warnings.push("Abweichende deutsche oder wissenschaftliche Namen benötigen den gekoppelten Umbenennungsweg. Diese lokalen Namensänderungen werden hier nicht übernommen; die ursprünglichen Entwürfe bleiben erhalten.");
   if (conflict.localVersions.length > 1) warnings.push("Alle erhaltenen lokalen Fassungen werden angezeigt. Keine davon wird automatisch ausgewählt.");
   if (conflict.resolvedAt) warnings.push("Der ursprüngliche Konflikt wurde bereits auf einem anderen Gerät entschieden. Die erhaltenen lokalen Fassungen benötigen weiterhin deine ausdrückliche Entscheidung.");
   return { id: conflict.id, objectId: conflict.objectId, germanName: server.data.input.german,
     scientificName: `${server.data.input.genus} ${server.data.input.species}`, source: "shared-project", sourceScope: scope(state.status),
     reviewRevision: fingerprint(conflict, server, state), serverRevision: server.revision, connection: state.status.connection,
-    canResolve: !needsEditorialReview && state.permissions.canEdit === true && state.status.connection === "online",
-    resolutionBlock: needsEditorialReview ? { code: editorialCode, message: editorialMessage } : null,
+    canResolve: !editorialBlock && canDecide, canKeepServer: Boolean(editorialBlock) && canDecide,
+    resolutionBlock: editorialBlock ? { code: editorialCode, message: editorialBlock } : null,
     localVersions: conflict.localVersions.map(({ changeId, state: versionState }) => ({ changeId, state: versionState })),
-    fields: editable.map((field) => fieldView(field, conflict, server)), lockedFields, warnings, externalPublication: "not-performed" };
+    fields: editable.map((field) => fieldView(field, conflict, server)), rubrics, ...(taxonomy ? { taxonomy } : {}),
+    ...(nameCorrection ? { nameCorrection } : {}),
+    lockedFields, warnings, externalPublication: "not-performed" };
 }
 
 /** Curated decisions over full records in the existing personal client queue. Construction and review reads never use the network. */
@@ -105,8 +162,9 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
   function targetFor(conflict, server, review, input) {
     check(input && typeof input === "object" && !Array.isArray(input) && input.choices
       && typeof input.choices === "object" && !Array.isArray(input.choices), 400, "decision_required", "Bitte die abweichenden Grunddaten ausdrücklich auswählen.");
-    const choices = jsonClone(input.choices), allowed = editable.map(([, key]) => key), target = validateSpeciesRecord(server.data, server.id);
-    check(Object.keys(choices).every((key) => allowed.includes(key)), 400, "invalid_choice", "Hier sind nur die vier angezeigten Grunddatenfelder wählbar. Namensänderungen benötigen den gekoppelten Umbenennungsweg.");
+    const choices = jsonClone(input.choices), allowed = [...review.fields, ...review.rubrics, review.taxonomy, review.nameCorrection].filter(Boolean).map(({ key }) => key);
+    let target = validateSpeciesRecord(server.data, server.id);
+    check(Object.keys(choices).every((key) => allowed.includes(key)), 400, "invalid_choice", "Bitte nur angezeigte Felder auswählen.");
     for (const [key, uiKey, , max] of editable) {
       const choice = choices[uiKey], field = review.fields.find((entry) => entry.key === uiKey);
       check(choice || !field.requiresChoice, 400, "decision_required", "Bitte für jedes abweichende Grunddatenfeld ausdrücklich eine Fassung auswählen.");
@@ -135,6 +193,48 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
       "Ein geänderter Grunddatenwert muss ein nichtleerer Text innerhalb der Feldgrenze sein. Bei alten Zahlenwerten bitte einen eigenen Text eingeben.");
       target.input[key] = selected.value;
     }
+    for (const rubric of review.rubrics) {
+      const choice = choices[rubric.key];
+      check(choice, 400, "decision_required", "Bitte für jede abweichende Arttextrubrik eine gespeicherte Fassung auswählen.");
+      check(choice && typeof choice === "object" && !Array.isArray(choice) && ["server", "local"].includes(choice.kind)
+        && Object.keys(choice).sort().join(",") === (choice.kind === "server" ? "kind" : "changeId,kind"),
+      400, "invalid_choice", "Für eine Arttextrubrik ist die Serverfassung oder eine erhaltene lokale Fassung wählbar.");
+      if (choice.kind === "server") continue;
+      const selected = rubric.localVersions.find((version) => version.changeId === choice.changeId);
+      check(selected, 409, "local_version_changed", "Die ausgewählte lokale Arttextfassung ist nicht mehr vorhanden. Bitte neu vergleichen.");
+      if (!sameRubric(selected.value, rubric.server.value)) {
+        target.editorialRubrics ??= {};
+        target.editorialRubrics[rubric.key.slice("rubric:".length)] = selected.value;
+      }
+    }
+    if (review.taxonomy) {
+      const choice = choices.taxonomy;
+      check(choice, 400, "decision_required", "Bitte für die Taxonomie eine gespeicherte Fassung auswählen.");
+      check(choice && typeof choice === "object" && !Array.isArray(choice) && ["server", "local"].includes(choice.kind)
+        && Object.keys(choice).sort().join(",") === (choice.kind === "server" ? "kind" : "changeId,kind"),
+      400, "invalid_choice", "Bitte die Serverfassung oder eine erhaltene lokale Taxonomiefassung auswählen.");
+      if (choice.kind === "local") {
+        const selected = conflict.localVersions.find(({ changeId }) => changeId === choice.changeId);
+        check(selected, 409, "local_version_changed", "Die ausgewählte lokale Taxonomiefassung ist nicht mehr vorhanden.");
+        const override = selected.data.taxonomyOverride;
+        if (override || target.taxonomyOverride) {
+          target = applySpeciesTaxonomyEdit(target, { ...override, restoreAutomatic: override === null });
+        }
+      }
+    }
+    if (review.nameCorrection) {
+      const choice = choices.germanName;
+      check(choice, 400, "decision_required", "Bitte für den deutschen Namen eine gespeicherte Fassung auswählen.");
+      check(choice && typeof choice === "object" && !Array.isArray(choice) && ["server", "local"].includes(choice.kind)
+        && Object.keys(choice).sort().join(",") === (choice.kind === "server" ? "kind" : "changeId,kind"),
+      400, "invalid_choice", "Bitte die Serverfassung oder eine erhaltene Schreibkorrektur auswählen.");
+      if (choice.kind === "local") {
+        const selected = conflict.localVersions.find(({ changeId }) => changeId === choice.changeId);
+        check(selected, 409, "local_version_changed", "Die ausgewählte Schreibkorrektur ist nicht mehr vorhanden.");
+        target.input.german = selected.data.input.german;
+        assertSharedSpeciesDisplayNameCorrection(server.data, target);
+      }
+    }
     guardSpeciesRecordTransition({ objectId: server.id, before: server.data, next: target });
     return target;
   }
@@ -144,7 +244,7 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
       for (const entry of all.filter((value) => full(value))) {
         const { conflict, server } = await current(client, entry.id), review = reviewView(conflict, server, state);
         conflicts.push({ id: review.id, objectId: review.objectId, germanName: review.germanName, scientificName: review.scientificName,
-          localVersionCount: review.localVersions.length, canResolve: review.canResolve,
+          localVersionCount: review.localVersions.length, canResolve: review.canResolve, canKeepServer: review.canKeepServer,
           resolutionBlock: review.resolutionBlock, warnings: review.resolutionBlock ? [review.resolutionBlock.message] : [] });
       }
       active();
@@ -158,18 +258,39 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
       const input = jsonClone(rawInput);
       return withClient(async (client, state) => {
         active(); access(state, true); const { conflict, server } = await current(client, id), review = reviewView(conflict, server, state);
-        requireFieldConflict(conflict);
-        check(input.sourceScope === review.sourceScope && input.expectedReviewRevision === review.reviewRevision,
+        const keepServer = input?.strategy === "current";
+        if (keepServer) {
+          check(review.canKeepServer && Object.keys(input).sort().join(",") === "expectedReviewRevision,sourceScope,strategy",
+            400, "invalid_choice", "Bitte die Serverfassung ohne zusätzliche Feldentscheidungen auswählen.");
+        } else requireFieldConflict(conflict);
+        check(input?.sourceScope === review.sourceScope && input.expectedReviewRevision === review.reviewRevision,
           409, "conflict_review_changed", "Artfassungen oder Projektanmeldung wurden geändert. Bitte neu vergleichen; alle Entwürfe bleiben erhalten.");
-        const target = targetFor(conflict, server, review, input), changes = editable.flatMap(([key, uiKey, label]) => {
-          const before = presence(server.data.input, key), after = presence(target.input, key);
-          return equal(before, after) ? [] : [{ key: uiKey, field: label, before, after }];
-        });
+        const target = keepServer ? null : targetFor(conflict, server, review, input);
+        const changes = [];
+        if (target) {
+          for (const [key, uiKey, label] of editable) {
+            const before = presence(server.data.input, key), after = presence(target.input, key);
+            if (!equal(before, after)) changes.push({ key: uiKey, field: label, before, after });
+          }
+          for (const rubric of review.rubrics) {
+            const saved = target.editorialRubrics?.[rubric.key.slice("rubric:".length)];
+            if (saved && !sameRubric(saved, rubric.server.value)) changes.push({ key: rubric.key, field: rubric.label,
+              before: rubric.server, after: { present: true, value: saved } });
+          }
+          if (review.taxonomy) {
+            const after = taxonomyPart(target);
+            if (!equal(review.taxonomy.server, after)) changes.push({ key: "taxonomy", field: "Taxonomie", before: review.taxonomy.server, after });
+          }
+          if (review.nameCorrection && target.input.german !== server.data.input.german) changes.push({
+            key: "germanName", field: "Deutscher Name", before: review.nameCorrection.server, after: presence(target.input, "german"),
+          });
+        }
         active(); check(previews.size < 100, 429, "too_many_previews", "Bitte offene Konfliktvorschauen zuerst abschließen oder später neu laden.");
         const token = tokenId(), expiresAt = clock() + ttlMs;
-        previews.set(token, { id, reviewRevision: review.reviewRevision, sourceScope: review.sourceScope, expiresAt, target });
+        const strategy = keepServer ? "current" : "merged";
+        previews.set(token, { id, reviewRevision: review.reviewRevision, sourceScope: review.sourceScope, expiresAt, target, strategy });
         return { token, expiresAt: new Date(expiresAt).toISOString(), source: "shared-project", changes, review,
-          warnings: review.warnings, externalPublication: "not-performed" };
+          ...(keepServer ? { strategy } : {}), warnings: review.warnings, externalPublication: "not-performed" };
       });
     },
     resolve: (id, input) => {
@@ -179,7 +300,7 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
         if ((!preview || preview.id !== id) && state.permissions.canRead === true && state.permissions.canEdit === true
           && ["admin", "publisher", "contributor"].includes(state.status.user?.role)
           && state.status.readOnlySession !== true && state.status.connection === "online") {
-          // A blocked editorial conflict cannot produce a field-preview token.
+          // An editorial conflict needs its dedicated server-version preview.
           // Still return its explicit boundary; never manufacture a no-op token
           // or alter the ordinary consumed/missing-token behavior for other work.
           const conflict = (await client.listConflicts()).find(entry => entry.id === id);
@@ -191,11 +312,12 @@ export function createExplorerSpeciesConflicts({ withClient, clock = Date.now, t
         check(preview.sourceScope === scope(state.status), 409, "conflict_review_changed",
           "Die Projektanmeldung wurde seit der Vorschau geändert. Bitte neu vergleichen; alle Entwürfe bleiben erhalten.");
         const { conflict, server } = await current(client, id);
-        requireFieldConflict(conflict);
+        if (preview.strategy === "merged") requireFieldConflict(conflict);
         check(preview.reviewRevision === fingerprint(conflict, server, state),
           409, "conflict_review_changed", "Artfassungen oder Projektanmeldung wurden seit der Vorschau geändert. Bitte neu vergleichen; alle Entwürfe bleiben erhalten.");
         active();
-        const result = await client.resolveConflict(id, { strategy: "merged", data: jsonClone(preview.target), expectedRevision: server.revision,
+        const result = await client.resolveConflict(id, { strategy: preview.strategy,
+          ...(preview.strategy === "merged" ? { data: jsonClone(preview.target) } : {}), expectedRevision: server.revision,
           expectedLocalVersions: conflict.localVersions.map(({ changeId, state: versionState, data }) => ({ changeId, state: versionState, sha256: digest(objectJson(data)) })),
           requiredBinding: { baseUrl: state.status.baseUrl, projectId: state.status.projectId, userId: state.status.user.id, role: state.status.user.role } });
         return { resolved: true, queued: Boolean(result.localPending), serverConfirmed: !result.localPending && !result.localConflict,

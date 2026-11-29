@@ -11,8 +11,8 @@ Das am 8. Oktober 2026 beauftragte Gesamtaudit ist am **27. Oktober abgeschlosse
 Website und Lightroom sind im vereinbarten Umfang angenommen; die gezielte Abschlussbereinigung ist
 ausgeführt. Gesamt-Go, Prüf-/Veröffentlichungsnachweise und verbleibende Betriebsgrenzen stehen
 ausschließlich im [Auditauftrag Phase 10.5, Abschnitt 10.55](docs/audit-auftrag-phase-10-5.md#1055-lightroom-großprobe-und-gemeinsamer-abschluss--27-oktober).
-Aktueller lokaler Plug-in-Quellstand ist **0.4.24.43**: zusätzlich zur Pfadumstellung auf `data`
-erkennt Lightroom die vom Installer mitgelieferte Node-Laufzeit. Die .43 ist lokal geprüft;
+Aktueller lokaler Plug-in-Quellstand ist **0.4.24.44**. Das Plug-in findet die vom Setup eingerichtete
+Explorer-Installation auch aus Lightrooms Modulordner. Die .44 ist lokal geprüft;
 das regulär geladene Plug-in ist zuletzt mit .42 nativ bestätigt.
 Die gezielte native Nachprüfung vom **28. Oktober** bestätigt .42, den regulären Katalog und die lokale
 Suche. Die frühere Großprobe einschließlich genauer Rücknahme bleibt ein getrennter historischer Nachweis.
@@ -74,40 +74,36 @@ ist eine reine Information; **⋮** öffnet **Prüfung & Hinweise**, **Datenbank
 Echte Fehler bleiben zusätzlich in der Hauptansicht sichtbar. Bekannt fehlende Tonquellen sind
 Pflegehinweise, manuell gepflegte Sounds neutrale Informationen.
 
-Im **Lesemodus** bleibt **FN-Website** gesperrt. **Einstellungen → Gemeinsames Projekt** erlaubt
+Im **Lesemodus** bleibt **FN-Website** gesperrt. **Einstellungen → Projektverbindung und Anmeldung** erlaubt
 Anmeldung und Lesen; Fachänderungen, Freigaben, Administration, Erstübernahme und das Senden wartender
 Änderungen benötigen zusätzlich den Bearbeitungsmodus und die jeweilige Serverberechtigung.
 Vorhandene Links zu öffentlichen FN-Artseiten und die automatische Anzeige ihres Prüfstands bleiben nutzbar.
 Der persönliche bereits geöffnete Explorer erhält den neuen Kopfbereich erst beim regulären Neustart.
 
-### Gemeinsames Projekt
+### Artbestand
 
-**⋮ → Einstellungen → Gemeinsames Projekt** öffnet
+**⋮ → Einstellungen → Projektverbindung und Anmeldung** öffnet
 die persönliche Verbindung zum eingerichteten NAS-Dienst sowie den
 gemeinsamen Redaktionsbereich. Bestehende Arten/Seiten können als lokale Entwürfe bearbeitet und
 anschließend ausdrücklich abgeglichen werden; widersprüchliche Fassungen bleiben zur Entscheidung
 erhalten. Neue Objekte und interne Freigaben benötigen die Onlineverbindung und die passende Rolle.
 Eine interne Freigabe veröffentlicht keine Squarespace-Seite. Personen-/Geräteverwaltung ist nach
 den eigenen Rechten verfügbar. Dienstadresse und persönliche Zugänge sind eingerichtet; Betriebsstand
-und noch offene Abnahmen stehen in der [NAS-Anleitung](nas/README.md). Der bisherige lokale Bestand bleibt verfügbar.
+und noch offene Abnahmen stehen in der [NAS-Anleitung](nas/README.md).
 
-**Artbestand → Lokaler Bestand / Gemeinsamer FN-Bestand** wählt in der ergänzten Programmfassung den
-Bestand für die normale Artenansicht. Die Wahl bleibt auf diesem Gerät gespeichert. Gemeinsame
-Grunddaten werden zunächst lokal vorgemerkt; **Änderungen abgleichen** sendet die wartenden Änderungen,
-**Serverstand lesen** lädt den Dienststand bewusst. Die Bestandswahl gilt auch bei einer fehlenden
-Anmeldung oder Verbindung. Gebundene Projektdateien werden in der Artansicht aus der
-persönlichen Offlineablage oder über die Projektanmeldung geladen. Öffentliche Dateien verwenden ihren
-Websiteverweis. Anfangsübernahme, gekoppelte Namens-/Medienwege und die native Gesamtprüfung stehen aus.
-Die beiden Einstiege gehören zur Übergangsphase. Ziel ist ein verbindlicher gemeinsamer FN-Bestand;
-die lokalen Gerätebestände dienen danach als Arbeits- und Offlinekopien.
+Der Explorer öffnet den **Artbestand** aus dem Projekt. Die Kopfzeile zeigt die Zahl der geladenen Arten
+und bei bestätigter Verbindung **Artbestand geladen**. **Änderungen abgleichen** sendet vorgemerkte
+Änderungen. **Serverstand lesen** ruft den gespeicherten Projektstand ab. Bei fehlender Verbindung steht
+nach vorhandener Anmeldung der auf diesem Gerät gespeicherte Projektstand zur Verfügung. Der abgelöste
+lokale Bestand hat keinen eigenen Einstieg mehr. Historische Fassungen sind über das eingerichtete
+Archiv erreichbar.
 
 Im neuen Quellstand nutzt **Neue Art** im gemeinsamen Bestand dieselben allgemeinen Eingabefelder.
-Nach **Eingaben prüfen** legt **Art im gemeinsamen Projekt anlegen** ausdrücklich einen Entwurf an.
+Nach **Eingaben prüfen** legt **Art im Projekt anlegen** ausdrücklich einen Entwurf an.
 Bei unklarer Antwort bietet **Serverstand prüfen** ausschließlich den Vergleich der vorhandenen Fassung.
 Nach Dialogschließen öffnet **Neue Art** diesen offenen Vorgang wieder; bei unterbrochener Verbindung
 zuerst **Serverstand lesen** verwenden. Dafür benötigt der gemeinsame Dienst die vorbereitete
-Artanlageunterstützung. Fachinformationen, Artdateien und Websitefreigabe bleiben eigene Schritte;
-der lokale Artassistent startet weiterhin seinen bisherigen Ablauf.
+Artanlageunterstützung. Fachinformationen, Artdateien und Websitefreigabe bleiben eigene Schritte.
 
 Der neue Quellstand ergänzt **Artdateien offline verwenden** in der gemeinsamen Artansicht.
 Artporträt, Karte, Ton und Spektrogramm lassen sich mit angezeigter Größe einzeln auswählen und
@@ -115,7 +111,7 @@ ausdrücklich herunterladen; vorhandene lokale Dateien werden gekennzeichnet. Da
 Normaldateidienst erforderlich. Der noch bestätigte NAS-Stand 0.1.2 wird durch die lokale Änderung
 nicht aktualisiert. Zusätzliche Websitefotos sind von dieser Auswahl getrennt.
 
-Bei einem Artkonflikt unter **Gemeinsames Projekt → Grunddaten vergleichen** die erhaltenen lokalen
+Bei einem Artkonflikt unter **Projektverbindung → Grunddaten vergleichen** die erhaltenen lokalen
 Fassungen mit dem Serverstand vergleichen. Für abweichende Grunddaten bewusst einen Serverwert,
 eine lokale Fassung oder einen eigenen Text wählen, anschließend **Änderungen prüfen** und
 **Geprüfte Grunddaten übernehmen**. **Serverfassung beibehalten** bereitet dieselbe ausdrückliche
@@ -208,18 +204,16 @@ Funktionsbeschriftungen werden an der Website-Funktion gepflegt. Bedienung, Spei
 
 ### Arten und Datenbank
 
-Die Artseite zeigt neben den Statusangaben **Auf FN-Website öffnen**, sobald die öffentliche FN-Seitenliste
-eine passende Artkennung enthält. Mehrere Bereiche werden als getrennte Links angeboten. Fehlt die Art dort,
-erscheint **Art noch nicht auf der FN-Website veröffentlicht**, zusätzlich ein Website-Hinweis und der Filter
-**FN-Website fehlt**. In der Artenliste kennzeichnet **W** eine bestätigte fehlende Website-Artseite,
-entsprechend den vorhandenen Medienhinweisen. Sobald die Prüfung die veröffentlichte Seite findet,
-verschwindet das W automatisch. Eine fehlgeschlagene Prüfung gilt nicht als fehlende Seite;
-bereits bestätigte Links bleiben erhalten. Die Prüfung startet beim Öffnen des Explorers und wiederholt sich alle fünf Minuten.
+Die Artseite zeigt neben den Statusangaben **Auf FN-Website öffnen**, sobald eine passende öffentliche
+Artseite bestätigt ist. Mehrere Bereiche aus der Sitemap werden als getrennte Links angeboten. Fehlt dort
+eine Art aus dem geladenen Bestand, kann auch eine sichtbare Kachel auf einer offiziellen Regionsseite
+ihren frei erreichbaren Steckbrief bestätigen. Beide Adressen müssen sich eindeutig als kanonische
+FN-Adressen bestätigen. Unbestätigte Links sind über **FN-Artseite unbestätigt** filterbar und werden in der
+Artenliste mit **W** gekennzeichnet. Die Prüfung läuft beim Öffnen, bei Bestandswechseln und alle fünf Minuten.
 **Website prüfen** und **Aktualisieren** prüfen sofort erneut. Ein manueller Linkeintrag ist nicht erforderlich:
 Eine neu veröffentlichte Squarespace-Artseite wird über ihren bereits für die Website-Module verwendeten
-URL-Slug erkannt. Dieser muss mit dem URL-Slug der Art im Explorer übereinstimmen. Die veröffentlichte
-Seite muss in der öffentlichen Squarespace-Seitenliste enthalten sein; unveröffentlichte Entwürfe
-sind dort nicht sichtbar.
+URL-Slug erkannt. Die Prüfung nutzt die öffentliche Squarespace-Sitemap und bei Bedarf die bestätigte
+Verlinkung auf der Regionsseite. Unveröffentlichte Entwürfe bleiben ausgeblendet.
 Jeder neue Websiteabruf fordert einen frischen Stand an, damit eine beim Websiteanbieter noch
 zwischengespeicherte ältere Seitenliste neue Artseiten nicht verdeckt. Der lokale Fünfminutentakt bleibt erhalten.
 Bei Verbindungsfehlern erscheint „derzeit nicht prüfbar“; bereits bestätigte Links bleiben für die laufende

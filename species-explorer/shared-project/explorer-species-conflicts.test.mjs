@@ -8,6 +8,10 @@ import { createSharedProjectClient } from "./client.mjs";
 import { createSharedProjectClientStore } from "./client-store.mjs";
 import { createExplorerSpeciesConflicts } from "./explorer-species-conflicts.mjs";
 import { objectJson, digest } from "./security.mjs";
+import { applySpeciesTaxonomyEdit } from "./species-record.mjs";
+import { speciesPageSourceHash } from "./species-editorial.mjs";
+import { initialDocument, normalizeSpeciesSnapshot, NORMAL_ASSET_FILES } from "../page-authoring/model.mjs";
+import { encodePageAuthoringDraft, pageAuthoringObjectId } from "../page-authoring/shared.mjs";
 
 function record() {
   return { type: "fn-species-record", schemaVersion: 1, id: "fixture-owl",
@@ -53,7 +57,10 @@ function synthetic(options = {}) {
   const client = {
     async listConflicts() { reads.push("conflicts"); return copy(source.conflict ? [source.conflict] : []); },
     async getObject(kind, id, input) { reads.push([kind, id, input]); return copy(source.object); },
-    async resolveConflict(id, input) { dispatches.push({ id, input: copy(input) }); return { ...copy(source.object), data: copy(input.data), localPending: false, localConflict: false }; },
+    async resolveConflict(id, input) {
+      dispatches.push({ id, input: copy(input) });
+      return { ...copy(source.object), data: copy(input.strategy === "current" ? source.object.data : input.data), localPending: false, localConflict: false };
+    },
   };
   const adapter = createExplorerSpeciesConflicts({ withClient: queueWith(client, () => copy(source.state)), clock: () => now, ...options });
   return { adapter, client, source, reads, dispatches, setNow: (value) => { now = value; } };
@@ -83,6 +90,52 @@ test('a Record 1 to 2 editorial-only adoption cannot become a no-op four-field r
   await assert.rejects(adapter.resolve(shown.id, {}), { status: 409, code: 'editorial_adoption_review_required' });
   assert.deepEqual(source, before); assert.equal(dispatches.length, 0);
   assert.ok(!JSON.stringify([list, shown]).includes('Private')); adapter.close();
+});
+
+test('a page adoption conflict can keep the exact server revision after a bound preview', async () => {
+  const { adapter, source, dispatches } = richSynthetic();
+  source.conflict.proposed.editorial.title = 'Private proposed title';
+  const shown = await adapter.get('conflict-a'), before = copy(source);
+  const input = { sourceScope: shown.sourceScope, expectedReviewRevision: shown.reviewRevision, strategy: 'current' };
+  assert.equal(shown.canResolve, false);
+  assert.equal(shown.canKeepServer, true);
+  await assert.rejects(adapter.preview(shown.id, { ...input, choices: serverChoices(shown) }), { code: 'invalid_choice' });
+  const preview = await adapter.preview(shown.id, input);
+  assert.equal(preview.strategy, 'current');
+  assert.deepEqual(preview.changes, []);
+  assert.equal(dispatches.length, 0);
+  const resolved = await adapter.resolve(shown.id, { token: preview.token });
+  assert.equal(resolved.serverConfirmed, true);
+  assert.equal(dispatches.length, 1);
+  const decision = dispatches[0].input;
+  assert.equal(decision.strategy, 'current');
+  assert.equal(Object.hasOwn(decision, 'data'), false);
+  assert.equal(decision.expectedRevision, shown.serverRevision);
+  assert.equal(decision.expectedLocalVersions[0].changeId, shown.localVersions[0].changeId);
+  assert.equal(decision.requiredBinding.userId, source.state.status.user.id);
+  assert.deepEqual(source, before);
+  adapter.close();
+});
+
+test('the page adoption server decision requires an online editor and fresh local and server versions', async () => {
+  const { adapter, source, dispatches } = richSynthetic();
+  source.conflict.proposed.editorial.title = 'Private proposed title';
+  const inputFor = shown => ({ sourceScope: shown.sourceScope, expectedReviewRevision: shown.reviewRevision, strategy: 'current' });
+  source.state.status.connection = 'offline';
+  let shown = await adapter.get('conflict-a');
+  assert.equal(shown.canKeepServer, false);
+  await assert.rejects(adapter.preview(shown.id, inputFor(shown)), { code: 'online_required' });
+  source.state.status.connection = 'online';
+  shown = await adapter.get(shown.id);
+  const preview = await adapter.preview(shown.id, inputFor(shown));
+  source.conflict.localVersions[0].data.input.weight = '470 g';
+  await assert.rejects(adapter.resolve(shown.id, { token: preview.token }), { code: 'conflict_review_changed' });
+  shown = await adapter.get(shown.id);
+  const afterLocalDrift = await adapter.preview(shown.id, inputFor(shown));
+  source.object.revision = 'r3';
+  await assert.rejects(adapter.resolve(shown.id, { token: afterLocalDrift.token }), { code: 'conflict_review_changed' });
+  assert.equal(dispatches.length, 0);
+  adapter.close();
 });
 
 test('Record 2 to 2 rich changes are detected in the proposal and every retained local follow-up', async () => {
@@ -131,6 +184,82 @@ test('a remote-only editorial change does not misclassify an unchanged local edi
   const preview = await adapter.preview(shown.id, reviewed(shown, { size: { kind: 'server' }, weight: { kind: 'local', changeId: 'change-a' } }));
   await adapter.resolve(shown.id, { token: preview.token });
   assert.equal(dispatches[0].input.data.editorial.title, source.object.data.editorial.title); adapter.close();
+});
+
+test("a locally edited taxonomy requires an explicit version choice and retains the latest automatic fields", async () => {
+  const { adapter, source, dispatches } = synthetic();
+  const baseline = { Kingdom: "Animalia", Phylum: "Chordata", Subphylum: "Vertebrata", Class: "Aves", Order: "Strigiformes", Family: "Strigidae" };
+  const original = source.conflict.base;
+  original.taxonomyOverride = null;
+  Object.assign(original.generated, baseline);
+  const current = changed(original, { size: "21 cm" });
+  current.generated.Family = "Aegoliidae";
+  const proposed = applySpeciesTaxonomyEdit(original, { fields: { ...baseline, Family: "Tytonidae" },
+    reason: "Verglichene Feldmerkmale", updatedAt: "2026-11-20T18:00:00.000Z" });
+  source.conflict.current = copy(current);
+  source.object.data = current;
+  source.conflict.proposed = copy(proposed);
+  source.conflict.localVersions[0].data = proposed;
+
+  const shown = await adapter.get("conflict-a");
+  assert.match(shown.taxonomy.server.value, /Aegoliidae/);
+  assert.match(shown.taxonomy.localVersions[0].value, /Tytonidae/);
+  const fields = serverChoices(shown);
+  await assert.rejects(adapter.preview(shown.id, reviewed(shown, fields)), { code: "decision_required" });
+  const preview = await adapter.preview(shown.id, reviewed(shown, {
+    ...fields, taxonomy: { kind: "local", changeId: "change-a" },
+  }));
+  assert.equal(preview.changes[0].key, "taxonomy");
+  await adapter.resolve(shown.id, { token: preview.token });
+  assert.equal(dispatches[0].input.data.generated.Family, "Tytonidae");
+  assert.equal(dispatches[0].input.data.taxonomyOverride.automaticFields.Family, "Aegoliidae");
+  assert.equal(dispatches[0].input.data.input.size, "21 cm");
+  assert.deepEqual(dispatches[0].input.data.assets, original.assets);
+  adapter.close();
+});
+
+test("an eligible German spelling conflict can keep the edited name without changing media and identity", async () => {
+  const { adapter, source, dispatches } = synthetic();
+  const original = source.conflict.base;
+  original.input.german = "Grosskauz"; original.assets.assetName = "Grosskauz";
+  const current = changed(original, { size: "21 cm" }), proposed = changed(original, { german: "Großkauz" });
+  source.conflict.current = copy(current); source.object.data = current;
+  source.conflict.proposed = copy(proposed); source.conflict.localVersions[0].data = proposed;
+  const shown = await adapter.get("conflict-a");
+  assert.equal(shown.nameCorrection.localVersions[0].value, "Großkauz");
+  assert.ok(!shown.lockedFields.some(({ key }) => key === "germanName"));
+  await assert.rejects(adapter.preview(shown.id, reviewed(shown, serverChoices(shown))), { code: "decision_required" });
+  const preview = await adapter.preview(shown.id, reviewed(shown, {
+    ...serverChoices(shown), germanName: { kind: "local", changeId: "change-a" },
+  }));
+  await adapter.resolve(shown.id, { token: preview.token });
+  assert.deepEqual(dispatches[0].input.data, changed(current, { german: "Großkauz" }));
+  adapter.close();
+});
+
+test("each divergent locally edited rubric needs an explicit whole state-and-text selection", async () => {
+  const { adapter, source, dispatches } = synthetic();
+  const saved = { state: "in-preparation", text: "Überarbeitete Beschreibung" };
+  source.conflict.proposed.editorialRubrics = { appearance: saved };
+  const next = copy(source.conflict.localVersions[0]);
+  next.changeId = "change-next"; next.state = "queued";
+  next.data.editorialRubrics.appearance = { state: "not-relevant", text: "Zweite Fassung" };
+  source.conflict.localVersions.push(next);
+  const other = { state: "active", text: "Wald am Fluss" };
+  source.object.data.editorialRubrics = { appearance: { state: "active", text: "Neue Serverfassung" }, habitat: other };
+  const shown = await adapter.get("conflict-a"), key = "rubric:appearance";
+  assert.equal(shown.canResolve, true);
+  assert.deepEqual(shown.rubrics.map(rubric => rubric.key), [key]);
+  assert.deepEqual(shown.rubrics[0].base.value, { state: "active", text: "Private article original" });
+  const choices = serverChoices(shown);
+  await assert.rejects(adapter.preview(shown.id, reviewed(shown, choices)), { code: "decision_required" });
+  await assert.rejects(adapter.preview(shown.id, reviewed(shown, { ...choices, [key]: { kind: "custom", value: saved } })), { code: "invalid_choice" });
+  await assert.rejects(adapter.preview(shown.id, reviewed(shown, { ...choices, [key]: { kind: "local", changeId: "unknown" } })), { code: "local_version_changed" });
+  const preview = await adapter.preview(shown.id, reviewed(shown, { ...choices, [key]: { kind: "local", changeId: "change-next" } }));
+  assert.deepEqual(preview.changes.map(({ key, after }) => [key, after.value]), [[key, next.data.editorialRubrics.appearance]]);
+  await adapter.resolve(shown.id, { token: preview.token });
+  assert.deepEqual(dispatches[0].input.data.editorialRubrics, { appearance: next.data.editorialRubrics.appearance, habitat: other });
+  assert.deepEqual(dispatches[0].input.data.editorial, source.object.data.editorial);
 });
 
 test('large Record 2 objects bind incrementally within the 4 MiB object budget without exposing rich text', async () => {
@@ -365,6 +494,76 @@ test("two real HTTP clients merge a chosen local value, retain both originals, a
   assert.equal(current.data.input.weight, "450 g"); assert.equal(current.data.input.size, "21 cm"); assert.equal(current.approval, "draft");
   assert.equal(result.serverConfirmed, true); assert.equal((await right.client.listConflicts()).length, 0);
   const history = store.getConflict(a.token, shown.id); assert.equal(history.base.input.weight, "400 g"); assert.equal(history.proposed.input.weight, "450 g");
+}));
+
+test("a real conflicted page adoption keeps the exact server revision, archives the losing choice, and can be reviewed anew", () => realScoped(async ({ store, a, b, original, open }) => {
+  const base = store.getObject(a.token, "species", original.id);
+  const snapshot = normalizeSpeciesSnapshot({ slug: original.id, scientificName: "Strix fixture", commonName: "Testkauz",
+    assetName: original.assets.assetName, taxonomy: [], general: [], status: "", revision: base.revision,
+    dataSha256: speciesPageSourceHash(base.data), runtimeReady: false,
+    normalAssets: Object.fromEntries(Object.keys(NORMAL_ASSET_FILES).map(role => [role, null])) }, a.projectId, original.id);
+  const document = initialDocument({ templateId: "fn-compact-20261031", species: snapshot, parentPath: "/wildlife/heimische-tierwelt" });
+  document.sections.find(section => section.id === "appearance").blocks = [{ type: "paragraph", text: "Sichtbarer Text aus dem gemeinsamen Seitenentwurf." }];
+  const draft = encodePageAuthoringDraft({ id: "conflict-editorial-page", revision: digest("conflict-editorial-revision"), document });
+  const page = store.createObject(a.token, { kind: "page", id: pageAuthoringObjectId(draft.pageId), data: draft });
+  const left = await open(a.user), right = await open(b.user);
+  const adoption = await left.client.previewPageEditorial(page.id, original.id);
+  await left.client.adoptPageEditorial(adoption.token);
+  const kept = { state: "active", text: "Zwischenzeitlich überarbeiteter Text." };
+  await right.client.editExistingObject("species", original.id, { ...base.data, editorialRubrics: { appearance: kept } });
+  await right.client.sync(); await left.client.sync();
+  const server = store.getObject(a.token, "species", original.id);
+  const [conflict] = await left.client.listConflicts(), shown = await left.adapter.get(conflict.id);
+  assert.equal(shown.canKeepServer, true);
+  const preview = await left.adapter.preview(shown.id, { sourceScope: shown.sourceScope,
+    expectedReviewRevision: shown.reviewRevision, strategy: "current" });
+  assert.equal((await left.adapter.resolve(shown.id, { token: preview.token })).serverConfirmed, true);
+  const after = store.getObject(a.token, "species", original.id);
+  assert.equal(after.revision, server.revision);
+  assert.deepEqual(after.data, server.data);
+  assert.equal((await left.client.listConflicts()).length, 0);
+  const db = new DatabaseSync(left.filename, { readOnly: true });
+  try {
+    const rows = db.prepare("SELECT data_json,state FROM queue ORDER BY seq").all();
+    assert.deepEqual(rows.map(row => row.state), ["superseded"]);
+    assert.deepEqual(JSON.parse(rows[0].data_json), conflict.proposed);
+  } finally { db.close(); }
+  const next = await left.client.previewPageEditorial(page.id, original.id);
+  assert.equal(next.rubricComparisons.find(row => row.id === "appearance").requiresChoice, true);
+  assert.deepEqual(store.getObject(a.token, "species", original.id).data.editorialRubrics, { appearance: kept });
+}));
+
+test("two real clients resolve a rubric conflict only with a capable service and retain the server's separate rubric", () => realScoped(async ({ store, a, b, original, open }) => {
+  let oldService = false, writes = 0;
+  const right = await open(b.user, { async fetch(url, options) {
+    if (url.endsWith("/resolve")) writes++;
+    const response = await fetch(url, options);
+    if (!oldService || !url.endsWith("/capabilities")) return response;
+    const value = await response.json(); delete value.speciesRubrics;
+    return new Response(JSON.stringify(value), { status: response.status });
+  } });
+  const left = await open(a.user);
+  const local = { state: "in-preparation", text: "Nahrung der lokalen Fassung" };
+  const remote = { state: "active", text: "Nahrung der Serverfassung" }, separate = { state: "active", text: "Vorkommen am Waldrand" };
+  await right.client.editExistingObject("species", original.id, { ...original, editorialRubrics: { food: local } });
+  await left.client.editExistingObject("species", original.id, { ...original, editorialRubrics: { food: remote, distribution: separate } });
+  await left.client.sync(); await right.client.sync();
+  const [conflict] = await right.client.listConflicts(), shown = await right.adapter.get(conflict.id);
+  assert.deepEqual(shown.rubrics.map(({ key }) => key), ["rubric:food"]);
+  const input = reviewed(shown, { "rubric:food": { kind: "local", changeId: shown.localVersions[0].changeId } });
+  oldService = true;
+  const blocked = await right.adapter.preview(shown.id, input);
+  await assert.rejects(right.adapter.resolve(shown.id, { token: blocked.token }), { code: "species_rubrics_server_required" });
+  assert.equal(writes, 0);
+  assert.deepEqual(store.getObject(a.token, "species", original.id).data.editorialRubrics, { food: remote, distribution: separate });
+  oldService = false;
+  const preview = await right.adapter.preview(shown.id, input);
+  const result = await right.adapter.resolve(shown.id, { token: preview.token });
+  assert.equal(result.serverConfirmed, true); assert.equal(writes, 1);
+  const current = store.getObject(a.token, "species", original.id);
+  assert.deepEqual(current.data.editorialRubrics, { food: local, distribution: separate });
+  assert.equal(current.approval, "draft");
+  assert.deepEqual(store.getConflict(a.token, shown.id).proposed.editorialRubrics, { food: local });
 }));
 
 test("all real follow-up drafts can be deliberately superseded by exact server content and remain stored as history", () => realScoped(async ({ store, a, conflicting }) => {

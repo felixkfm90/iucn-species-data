@@ -61,11 +61,17 @@
           : formatManualMeasurement(formData.get("weight"), formData.get("weightUnit"), {
             units: weightUnits,
           }),
-        lifeExpectancy: formatManualMeasurement(
-          formData.get("lifeExpectancy"),
-          formData.get("lifeExpectancyUnit"),
-          { units: ageUnits, age: true },
-        ),
+        lifeExpectancy: formData.get("lifeExpectancySexed") === "on"
+          ? composeManualSexedMeasurement(
+            formData.get("lifeExpectancyMale"),
+            formData.get("lifeExpectancyMaleUnit"),
+            formData.get("lifeExpectancyFemale"),
+            formData.get("lifeExpectancyFemaleUnit"),
+            { units: ageUnits, age: true },
+          )
+          : formatManualMeasurement(formData.get("lifeExpectancy"), formData.get("lifeExpectancyUnit"), {
+            units: ageUnits, age: true,
+          }),
       };
     };
 
@@ -105,7 +111,11 @@
       } else if (!stripManualMeasureInput(formData.get("weight"), weightUnits)) {
         add("weight", "Gewicht darf nicht leer sein");
       }
-      if (!stripManualMeasureInput(formData.get("lifeExpectancy"), ageUnits)) {
+      if (formData.get("lifeExpectancySexed") === "on") {
+        for (const [field, label] of [["lifeExpectancyMale", "Männchen"], ["lifeExpectancyFemale", "Weibchen"]]) {
+          if (!stripManualMeasureInput(formData.get(field), ageUnits)) add(field, `Lebenserwartung ${label} darf nicht leer sein`);
+        }
+      } else if (!stripManualMeasureInput(formData.get("lifeExpectancy"), ageUnits)) {
         add("lifeExpectancy", "Lebenserwartung darf nicht leer sein");
       }
       return errors;

@@ -102,6 +102,23 @@ test("Formatierung normalisiert ca.-Präfix, Einheiten und Singularformen", () =
   );
 });
 
+test("Getrennte Lebenserwartungen behalten ihre Einheiten und öffnen wieder im getrennten Modus", () => {
+  const units = measurements.MANUAL_AGE_UNITS;
+  const value = measurements.composeManualSexedMeasurement("ca. 1 MONAT", "Monate", "12–15", "Jahre", { units, age: true });
+  assert.equal(value, "Männchen: ca. 1 Monat; Weibchen: ca. 12–15 Jahre");
+  const parsed = measurements.parseManualMeasurement(value.toUpperCase(), units, "Jahre", { age: true });
+  assert.equal(parsed.sexed, true);
+  assert.equal(parsed.maleValue, "1");
+  assert.equal(parsed.maleUnit, "Monate");
+  assert.equal(parsed.femaleValue, "12–15");
+  assert.equal(parsed.femaleUnit, "Jahre");
+  const html = measurements.renderManualMeasurementEditor({ kind: "lifeExpectancy", label: "Lebenserwartung", parsed, units });
+  assert.match(html, /name="lifeExpectancySexed" checked/);
+  assert.match(html, /data-field="lifeExpectancy" hidden/);
+  assert.match(html, /name="lifeExpectancyMaleUnit" aria-label="Alterseinheit Männchen">\s*<option[^]*?value="Monate" selected/);
+  assert.match(html, /name="lifeExpectancyFemale"[^>]+value="12–15"/);
+});
+
 test("Formular-Markup übernimmt Zustand und maskiert Nutzereingaben", () => {
   const parsed = measurements.parseManualMeasurement(
     "Männchen: ca. 8–16 kg; Weibchen: ca. 3,5–5 kg",

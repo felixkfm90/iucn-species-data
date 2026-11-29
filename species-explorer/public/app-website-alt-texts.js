@@ -152,7 +152,7 @@
   }
 
   function createWebsiteAltTextsController({ dialog, openButton, fetchJson, escapeHtml, createDialogController,
-    confirmAction, openImageSuggestion, reviewLanguage, getLanguageBinding = () => "", sharedTextsController, canEdit = () => true, setTimeoutImpl = global.setTimeout?.bind(global), clearTimeoutImpl = global.clearTimeout?.bind(global),
+    confirmAction, openImageSuggestion, reviewLanguage, getLanguageBinding = () => "", sharedTextsController, draftAdoption, canEdit = () => true, setTimeoutImpl = global.setTimeout?.bind(global), clearTimeoutImpl = global.clearTimeout?.bind(global),
     discoveryIntervalMs = 5 * 60 * 1000, pollIntervalMs = 1500, requestTimeoutMs = 15000, now = Date.now } = {}) {
     if (!dialog || typeof fetchJson !== "function" || typeof escapeHtml !== "function" || typeof createDialogController !== "function") {
       throw new TypeError("Dialog, Explorer-API und Anzeigehelfer sind für die Website-Bildtexte erforderlich.");
@@ -161,7 +161,7 @@
     dialog.setAttribute?.("aria-labelledby", "website-alt-title");
     dialog.innerHTML = `<div class="website-alt-shell"><header class="website-alt-header"><div><h2 id="website-alt-title">Website · Bildtexte</h2>
       <p class="website-alt-note" data-alt-counts></p></div>
-      <button type="button" data-alt-action="close" aria-label="Bildtextübersicht schließen">Schließen</button></header>
+      <button class="edit-close" type="button" data-alt-action="close" aria-label="Bildtextübersicht schließen">×</button></header>
       <div class="website-alt-overview"><p class="edit-message" role="status" aria-live="polite" data-alt-message></p>
       <details class="website-alt-details website-alt-management"><summary>Hilfe und Seitenbestand</summary>
       <p>Bild und Text prüfen. <strong>Text freigeben</strong> speichert den aktuellen Text und gibt ihn frei. Danach übernimmt <strong>In Squarespace übernehmen</strong> die freigegebenen Texte der ausgewählten Seite.</p>
@@ -171,6 +171,7 @@
       <div class="website-alt-toolbar"><button type="button" data-alt-action="discover">Seitenbestand aktualisieren</button>
         <button type="button" data-alt-action="scan">Öffentliche Website erfassen</button>
         <button type="button" data-alt-action="refresh">Gespeicherten Stand laden</button>
+        ${draftAdoption ? '<button type="button" data-alt-action="adopt-drafts">Gespeicherte Entwürfe gemeinsam übernehmen</button>' : ''}
         <button type="button" data-alt-action="discard">Ungespeicherte Eingaben verwerfen</button></div>
       <p data-alt-summary></p><p class="website-alt-note" data-alt-coverage></p>
       <p class="website-alt-note">Vorschauen kommen von der Website. Lokal bleiben Texte und Prüfstände, keine Fotokopien. Die Zahl leerer Website-Texte enthält auch dekorative Bilder.</p></details>
@@ -193,6 +194,7 @@
     const languageChecks = new Map(); let languageRender = 0, languageBindingKey;
     let snapshot = null, selectedPageUrl = "", search = "", filter = "all", generation = 0, readEpoch = 0, selection = 0, pageListView = "", renderedPageUrl = "";
     let busy = false, stopped = false, discoveryTimer = null, pollTimer = null, pendingRead = null, transferConfirming = false, suggestionOpening = false, sharedOpening = false, messageSource = "";
+    let adoptionRequest = null;
     const editKey = (url, key) => JSON.stringify([url, key]);
     const currentPage = () => snapshot?.pages?.find((page) => page.url === selectedPageUrl);
     const currentImage = (key) => currentPage()?.images?.find((image) => image.key === key);
@@ -293,6 +295,7 @@
     }
     function closeSession() {
       clearLanguageChecks();
+      adoptionRequest?.abort();
       generation += 1; readEpoch += 1; busy = false; pendingRead = null; transferConfirming = false;
       for (const cancel of activeRequests) cancel();
       clearTimeoutImpl?.(discoveryTimer); clearTimeoutImpl?.(pollTimer);
@@ -373,6 +376,7 @@
       for (const button of dialog.querySelectorAll("[data-alt-action]")) {
         if (["scan", "discover"].includes(button.dataset.altAction)) button.disabled = busy || transferConfirming || transferRunning() || scan?.running === true;
         else if (["refresh", "discard"].includes(button.dataset.altAction)) button.disabled = busy || transferConfirming;
+        else if (button.dataset.altAction === "adopt-drafts") button.disabled = !canAdoptDrafts();
       }
       const transfer = snapshot?.transfer || {};
       const resultList = Array.isArray(transfer.results) ? transfer.results : [];
@@ -686,6 +690,7 @@
       const target = event.target;
       if (target === nodes.search) { search = String(target.value || "").toLocaleLowerCase("de-DE"); render(); return; }
       if (target === nodes.filter) { filter = target.value; render(); return; }
+      if (adoptionRequest) return;
       const key = target?.dataset?.altText || target?.dataset?.altDecorative, image = currentImage(key);
       if (!image) return;
       const localKey = editKey(selectedPageUrl, key), value = { ...(edits.get(localKey) || initialEdit(image)) };
@@ -871,6 +876,59 @@
       } catch { if (alive(ticket)) message("Der gemeinsame Bildtextabgleich konnte nicht geöffnet werden. Gespeicherte Texte bleiben erhalten.", "error"); return false; }
       finally { sharedOpening = false; if (alive(ticket)) render(); }
     }
+    function canAdoptDrafts() {
+      return Boolean(draftAdoption && snapshot && canEdit() && !stopped && !sharedOpen() && !busy && !transferConfirming
+        && !transferRunning() && !snapshot.scan?.running && !hasEdits() && typeof confirmAction === "function");
+    }
+    async function adoptSavedDrafts() {
+      if (!canAdoptDrafts() || !controller.isOpen()) return false;
+      const ticket = generation, localRevision = snapshot.revision;
+      const candidates = snapshot.pages.filter(page => page.images.some(image => image.status === "draft" && image.draftSavedAt));
+      if (!candidates.length) { message("Es sind keine gespeicherten Bildtextentwürfe zur Übernahme vorhanden."); return false; }
+      const request = new global.AbortController();
+      adoptionRequest = request;
+      busy = true; render();
+      const stillCurrent = () => alive(ticket) && canEdit() && !request.signal.aborted && !hasEdits()
+        && snapshot.revision === localRevision && !snapshot.scan?.running;
+      try {
+        const expectedBinding = await draftAdoption.readAuthority();
+        if (!expectedBinding.online) { message("Für die Übernahme mit vorhandenen Nachweisen ist eine volle Projektanmeldung mit Freigaberecht nötig.", "warning"); return false; }
+        const pages = [];
+        let alreadyLinked = 0;
+        for (const [index, candidate] of candidates.entries()) {
+          if (!stillCurrent() || !candidate.checkedAt || candidate.inventoryStatus !== "current" || candidate.error || candidate.redirectUrl || !safePageUrl(candidate.url)) {
+            throw new Error("Mindestens eine gespeicherte Seite ist nicht mehr aktuell erfasst. Bitte die Auswahl neu prüfen.");
+          }
+          message(`Prüfe ${index + 1} von ${candidates.length} Bildtextseiten.`);
+          const current = await fetchJson(`/api/website/alt-texts/shared/page?pageUrl=${encodeURIComponent(candidate.url)}`, { signal: request.signal });
+          if (current.pageUrl !== candidate.url || current.localRevision !== localRevision || !current.pageRevision) {
+            throw new Error("Die gespeicherte Auswahl hat sich geändert. Bitte neu prüfen.");
+          }
+          if (current.linked === true && current.state === "linked") { alreadyLinked++; continue; }
+          if (current.state !== "unlinked" || current.linked !== false) throw new Error("Eine bereits begonnene Verknüpfung braucht zuerst den einzelnen Bildtextvergleich.");
+          pages.push({ pageUrl: current.pageUrl, pageRevision: current.pageRevision });
+        }
+        if (!stillCurrent()) return false;
+        if (!pages.length) { message(`Alle ${alreadyLinked} Seiten mit gespeicherten Entwürfen sind bereits verknüpft.`); return true; }
+        const confirmed = await confirmAction({ title: "Bildtextentwürfe ins gemeinsame Projekt übernehmen?",
+          message: `Übernimm ${pages.length} Seiten mit gespeicherten Entwürfen und ihren bestehenden Freigabe- und Prüfnachweisen ins gemeinsame Projekt. ${alreadyLinked} bereits verknüpfte Seiten werden ausgelassen. Bei einer abweichenden gemeinsamen Fassung hält der Lauf an.`,
+          confirmLabel: "Übernahme bestätigen" });
+        if (!confirmed || !stillCurrent()) { if (alive(ticket)) message("Bildtextübernahme beendet."); return false; }
+        const result = await draftAdoption.run({ pages, expectedBinding, confirmed: true, adoptUnlinkedApprovals: true, signal: request.signal,
+          onProgress(progress) { if (alive(ticket)) message(`${progress.linked + progress.unchanged} von ${pages.length} Bildtextseiten geprüft oder übernommen.`); } });
+        if (!alive(ticket)) return false;
+        const summary = `${result.linked} Seiten übernommen · ${alreadyLinked + result.unchanged} bereits verknüpft.`;
+        message(result.status === "complete" ? summary : `${summary} Angehalten bei ${result.stop?.pageUrl || "der nächsten Seite"}. Bitte den gemeinsamen Stand und die Seitenfassung prüfen.`,
+          result.status === "complete" ? "success" : "warning");
+        return result.status === "complete";
+      } catch (error) {
+        if (alive(ticket)) message(error.message || "Die Bildtextübernahme wurde unterbrochen.", "warning");
+        return false;
+      } finally {
+        if (adoptionRequest === request) adoptionRequest = null;
+        if (alive(ticket)) { busy = false; render(); }
+      }
+    }
     function onClick(event) {
       const pageButton = event.target?.closest?.("[data-alt-page-url]");
       if (pageButton && dialog.contains?.(pageButton)) { void selectPage(pageButton.dataset.altPageUrl); return; }
@@ -886,6 +944,7 @@
       else if (action === "keep-existing") void keepExisting(key);
       else if (action === "suggest") void suggestImage(key);
       else if (action === "shared") void openSharedTexts();
+      else if (action === "adopt-drafts") void adoptSavedDrafts();
       else if (action === "show-unsaved") void showUnsaved();
       else if (["draft", "approve", "verify"].includes(action)) void changeImage(action, key);
       else if (action === "reset") { edits.delete(editKey(selectedPageUrl, key)); render(); message("Ungespeicherte Eingabe zurückgesetzt."); }
@@ -905,7 +964,7 @@
       connectTransfer, transfer: transferCurrentPage, keepExisting, suggestImage, openSharedTexts,
       selectPage, showUnsaved, languageBindingChanged,
       snapshot: () => snapshot,
-      hasUnsavedDrafts: () => hasEdits() || sharedOpening || sharedTextsController?.hasUnsavedChanges() === true,
+      hasUnsavedDrafts: () => hasEdits() || Boolean(adoptionRequest) || sharedOpening || sharedTextsController?.hasUnsavedChanges() === true,
       stop() {
         if (stopped) return;
         stopped = true; sharedTextsController?.stop(); closeSession(); controller.destroy?.();
@@ -916,16 +975,120 @@
       } });
   }
 
+  function createSharedWebsiteAltReader({ dialog, openButton, fetchJson, createDialogController, getLanguageBinding = () => "",
+    documentRef = global.document } = {}) {
+    if (!dialog || !openButton) return null;
+    const make = (tag, content = "", className = "") => Object.assign(documentRef.createElement(tag), { textContent: content, className });
+    const path = `${BASE}/shared`, title = make("h2", "Gemeinsame Website-Bildtexte");
+    const close = make("button", "×", "edit-close"), reload = make("button", "Liste neu lesen", "edit-preview-button");
+    close.type = reload.type = "button";
+    close.setAttribute("aria-label", "Gemeinsame Bildtexte schließen");
+    const header = make("header", "", "website-alt-header"), shell = make("div", "", "website-alt-shell");
+    const status = make("p", "", "website-alt-note");
+    status.setAttribute("role", "status");
+    const label = make("label", "Seite auswählen"), pages = make("select"), images = make("div", "", "website-alt-sync-comparisons");
+    pages.disabled = true;
+    label.append(pages);
+    header.append(title, close);
+    shell.append(header, status, label, reload, images);
+    dialog.append(shell);
+    let request, scope, capturedBinding;
+    function clear() {
+      request?.abort(); request = null; scope = null; capturedBinding = null;
+      pages.replaceChildren(); pages.disabled = true; images.replaceChildren(); status.textContent = "";
+    }
+    const controls = createDialogController({ dialog, closeButtons: [close], afterClose: clear });
+    function option(text, value) { return Object.assign(make("option", text), { value }); }
+    function failure(error) {
+      pages.replaceChildren(); pages.disabled = true;
+      scope = null; images.replaceChildren();
+      status.textContent = error?.status === 403 ? "Bitte mit einem Redaktionskonto beim gemeinsamen Projekt anmelden."
+        : "Gemeinsame Bildtexte konnten nicht gelesen werden. Bitte den Projektstand neu laden.";
+    }
+    async function read(query, render) {
+      request?.abort();
+      const current = request = new global.AbortController();
+      try {
+        const value = await fetchJson(`${path}${query}`, { signal: current.signal });
+        if (request !== current || !controls.isOpen() || getLanguageBinding() !== capturedBinding) return;
+        if (value?.source !== "shared-project" || !/^[a-f0-9]{64}$/u.test(value.sourceScope) || !["online", "offline"].includes(value.connection)) throw new Error("Ungültiger gemeinsamer Bildtextstand.");
+        render(value);
+      } catch (error) { if (request === current && controls.isOpen() && !current.signal.aborted) failure(error); }
+      finally { if (request === current) request = null; }
+    }
+    async function readList() {
+      if (!controls.isOpen()) return;
+      pages.replaceChildren(); pages.disabled = true; scope = null; images.replaceChildren();
+      status.textContent = "Gemeinsame Bildtexte werden gelesen …";
+      await read("?view=shared", value => {
+        if (!Array.isArray(value.pages) || value.pages.some(page => typeof page?.title !== "string" || safePageUrl(page.pageUrl) !== page.pageUrl)) throw new Error("Ungültige Seitenliste.");
+        scope = value.sourceScope;
+        pages.replaceChildren(option("Seite auswählen", ""), ...value.pages.map(page => option(page.title || page.pageUrl, page.pageUrl)));
+        pages.disabled = value.pages.length === 0;
+        const pageCount = value.pages.length === 1 ? "1 gemeinsame Seite" : `${value.pages.length} gemeinsame Seiten`;
+        status.textContent = value.pages.length ? `${pageCount}${value.connection === "offline" ? " · gespeicherter Offline-Stand" : ""}`
+          : "Im geladenen Projektstand sind keine gemeinsamen Bildtexte vorhanden.";
+      });
+    }
+    async function readPage() {
+      request?.abort(); images.replaceChildren();
+      const pageUrl = pages.value, expectedScope = scope;
+      if (!expectedScope || !safePageUrl(pageUrl)) return;
+      const query = new URLSearchParams({ view: "shared", pageUrl, scope: expectedScope });
+      status.textContent = "Seite wird gelesen …";
+      await read(`/page?${query}`, value => {
+        if (value.sourceScope !== expectedScope || value.pageUrl !== pageUrl || !Array.isArray(value.images)) throw new Error("Ungültige gemeinsame Seite.");
+        const imageCount = value.images.length === 1 ? "1 Bildverwendung" : `${value.images.length} Bildverwendungen`;
+        const draftCount = value.drafts === 1 ? "1 Entwurf" : `${value.drafts} Entwürfe`;
+        status.textContent = `${imageCount} · ${draftCount}${value.connection === "offline" ? " · gespeicherter Offline-Stand" : ""}`;
+        for (const entry of value.images) {
+          const card = make("article", "", "website-alt-sync-card"), url = safeImageUrl(entry.previewUrl);
+          if (url) {
+            const img = Object.assign(make("img"), { src: url, alt: "", loading: "lazy", referrerPolicy: "no-referrer" });
+            const figure = make("figure"); figure.append(img); card.append(figure);
+          }
+          const fields = make("div");
+          fields.append(make("h3", STATUS_LABELS[entry.status] || "Bildtext"), make("p", entry.decorative === true ? "Dekoratives Bild" : entry.text || "Kein Bildtext erfasst"));
+          card.append(fields); images.append(card);
+        }
+      });
+    }
+    function onOpen() {
+      if (!controls.open()) return;
+      capturedBinding = getLanguageBinding();
+      void readList();
+    }
+    openButton.addEventListener("click", onOpen);
+    reload.addEventListener("click", readList);
+    pages.addEventListener("change", readPage);
+    return { bindingChanged() {
+      if (controls.isOpen() && capturedBinding !== getLanguageBinding()) { clear(); controls.close("project-change"); }
+    }, stop() {
+      clear(); controls.destroy();
+      openButton.removeEventListener("click", onOpen); reload.removeEventListener("click", readList); pages.removeEventListener("change", readPage);
+    } };
+  }
+
   function setupWebsiteAltTexts(options = {}) {
     const sharedTextsController = global.SpeciesExplorerWebsiteAltSync?.createWebsiteAltSyncController({ ...options, safeImageUrl });
-    const controller = createWebsiteAltTextsController({ ...options, sharedTextsController,
+    async function readAuthority({ signal } = {}) {
+      const state = await options.fetchJson("/api/shared-project", { signal }), status = state.status;
+      return { origin: status?.baseUrl, projectId: status?.projectId, userId: status?.user?.id, role: status?.user?.role,
+        userVersion: status?.user?.version, online: !state.busy && status?.connection === "online" && state.permissions?.canApprove === true };
+    }
+    const adoption = global.SpeciesExplorerWebsiteAltAdoption?.createWebsiteAltAdoption({ fetchJson: options.fetchJson, readAuthority });
+    const draftAdoption = adoption ? { readAuthority, run: adoption.run } : null;
+    const controller = createWebsiteAltTextsController({ ...options, sharedTextsController, draftAdoption,
       dialog: global.document.querySelector("#website-alt-texts-dialog"),
       openButton: global.document.querySelector("#website-alt-texts-open"),
     });
-    global.addEventListener?.("pagehide", () => controller.stop(), { once: true });
-    return controller;
+    const reader = createSharedWebsiteAltReader({ ...options, dialog: global.document.querySelector("#website-alt-shared-dialog"),
+      openButton: global.document.querySelector("#website-alt-shared-open") });
+    const stop = () => { reader?.stop(); controller.stop(); };
+    global.addEventListener?.("pagehide", stop, { once: true });
+    return Object.freeze({ ...controller, stop, languageBindingChanged() { reader?.bindingChanged(); controller.languageBindingChanged(); } });
   }
 
   global.SpeciesExplorerWebsiteAltTexts = Object.freeze({ safeImageUrl, safePageUrl, renderAltImageCard,
-    createWebsiteAltTextsController, setupWebsiteAltTexts, STATUS_LABELS });
+    createWebsiteAltTextsController, createSharedWebsiteAltReader, setupWebsiteAltTexts, STATUS_LABELS });
 })(globalThis);

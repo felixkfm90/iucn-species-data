@@ -15,6 +15,12 @@ ipcRenderer.on(CHANNEL, (_event, payload) => {
 });
 
 contextBridge.exposeInMainWorld("speciesExplorerDesktop", Object.freeze({
+  onProgramUpdateProgress(callback) {
+    if (typeof callback === "function") ipcRenderer.on("program-update-progress", (_event, progress) => callback(progress));
+  },
+  lightroomWorkflow(request) {
+    return ipcRenderer.invoke("lightroom-catalog-workflow", request);
+  },
   onTaxonomyCorrectionRequest(callback) {
     if (typeof callback !== "function") return () => {};
     listeners.add(callback);

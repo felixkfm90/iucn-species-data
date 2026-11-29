@@ -13,15 +13,22 @@ async function scoped(t,fn) {
   const local=localFixture(t),f=sharedFixture(),clients=[];let http;
   try {
     const {store,a,b}=await f.initialized();http=createSharedProjectHttp({store});const address=await http.listen(),projectId=a.projectId;
-    const authority={resolve:async context=>({...actors[context],projectId})};let offline=false;
+    const authority={resolve:async context=>({...actors[context],projectId})};let offline=false, hasPresentation=true;
     local.authorities.actorAuthority.resolve=authority.resolve;
     for(const metadata of local.metadata.values())metadata.projectId=projectId;
     function client(filename='cache.sqlite',credentialStore=createMemoryCredentialStore()) {const c=createSharedProjectClient({filename:path.join(f.root,filename),localStorageConfirmed:true,allowLoopbackHttp:true,credentialStore,
-      fetchImpl:async(...args)=>{if(offline)throw new Error('synthetic offline');return fetch(...args);}});clients.push(c);return c;}
+      fetchImpl:async(...args)=>{
+        if(offline)throw new Error('synthetic offline');
+        const response=await fetch(...args);
+        if(hasPresentation || !String(args[0]).endsWith('/api/v1/capabilities') || !response.ok)return response;
+        const {speciesPagePresentation: _presentation, ...capabilities}=await response.json();
+        return Response.json(capabilities);
+      }});clients.push(c);return c;}
     const credentials=createMemoryCredentialStore(),c=client('cache.sqlite',credentials),status=await c.connect({baseUrl:address.url,username:a.user.username,password:f.password});assert.equal(status.projectId,projectId);
     const draft=await local.ready();
     const adapter=createSharedPageDraftAdapter({client:c,actorAuthority:authority});
-    await fn({local,f,store,a,b,c,client,credentials,adapter,draft,projectId,authority,setOffline(value){offline=value;}});
+    await fn({local,f,store,a,b,c,client,credentials,adapter,draft,projectId,authority,
+      setOffline(value){offline=value;},setPresentation(value){hasPresentation=value;}});
   } finally {for(const c of clients)await c.close();if(http)await http.close();f.cleanup();}
 }
 test('actual shared HTTP create and cache retain a complete typed FN draft and bind true project media',t=>scoped(t,async({adapter,draft,store,a})=>{
@@ -43,6 +50,22 @@ test('a genuine foreign shared revision preserves both versions and exposes conf
   await adapter.queue('offline',{pageId:draft.id,data:encodePageAuthoringDraft(local),expectedObjectRevision:created.object.revision,expectedDataHash:fingerprint(created.data)});
   const foreign=clone(draft);foreign.document.title='Fremde Fassung';foreign.revision=fingerprint('foreign');store.submitChange(b.token,{kind:'page',id:created.object.id,changeId:'foreign-fn-change',baseRevision:created.object.revision,data:encodePageAuthoringDraft(foreign)});
   setOffline(false);await assert.rejects(adapter.synchronize('publisher',draft.id),error=>error.code==='shared_page_conflict');const kept=await adapter.read('contributor',draft.id);assert.equal(kept.data.document.title,'Eigener Entwurf');assert.equal(kept.localConflict,true);assert.equal(store.getObject(b.token,'page',created.object.id).data.document.title,'Fremde Fassung');
+}));
+test('older project service keeps the positioned gallery queued and the same change syncs after the update',t=>scoped(t,async({adapter,draft,store,a,c,setPresentation})=>{
+  const created=await adapter.create('publisher',draft),next=clone(draft);
+  next.document.presentation={hero:{imageId:next.document.images[0].id,x:0.25,y:0.75},overview:null};
+  next.revision=fingerprint({fixtureRevision:'with-placement'});
+  await adapter.queue('publisher',{pageId:draft.id,data:encodePageAuthoringDraft(next),
+    expectedObjectRevision:created.object.revision,expectedDataHash:fingerprint(created.data)});
+  setPresentation(false);
+  await assert.rejects(adapter.synchronize('publisher',draft.id),{code:'page_presentation_server_required'});
+  assert.equal((await c.status()).pending,1);
+  assert.equal(store.getObject(a.token,'page',created.object.id).revision,created.object.revision);
+  assert.deepEqual((await adapter.read('contributor',draft.id)).data.document.presentation,next.document.presentation);
+  setPresentation(true);
+  const synced=await adapter.synchronize('publisher',draft.id);
+  assert.equal(synced.localPending,false);
+  assert.deepEqual(synced.data.document.presentation,next.document.presentation);
 }));
 test('offline brand-new shared create and stale local baseline are refused without duplicating pages',t=>scoped(t,async({adapter,draft})=>{
   await assert.rejects(adapter.create('offline',draft),error=>error.code==='online_required');const created=await adapter.create('publisher',draft);

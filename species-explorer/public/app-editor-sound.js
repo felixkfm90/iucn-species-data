@@ -1,6 +1,72 @@
 (function initializeSpeciesExplorerSoundEditor(global) {
   "use strict";
 
+  function createSoundPositionControl(form, readAudio, { setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+    const timeline = form.querySelector(".sound-editor-timeline"), marker = form.querySelector(".sound-editor-marker");
+    const output = form.querySelector(".sound-editor-position"), buttons = [...form.querySelectorAll("[data-sound-position-step]")];
+    let cue = null, busy = false;
+    const duration = () => {
+      const length = readAudio()?.duration;
+      return Number.isFinite(length) && length > 0 ? length : 0;
+    };
+    const time = () => {
+      const currentTime = cue?.target ?? readAudio()?.currentTime;
+      return Number.isFinite(currentTime) ? currentTime : 0;
+    };
+    const update = () => {
+      const length = duration(), position = time();
+      if (marker) marker.style.left = `${length ? Math.min(100, Math.max(0, position / length * 100)) : 0}%`;
+      if (output) output.textContent = `${position.toFixed(2).replace(".", ",")} s`;
+      for (const button of buttons) button.disabled = busy || !length;
+      if (timeline) timeline.disabled = busy || !length;
+    };
+    function cancelCue() {
+      if (!cue) return;
+      const active = cue; cue = null;
+      clearTimer(active.timer);
+      active.audio.pause();
+      active.audio.currentTime = active.target;
+      update();
+    }
+    async function seek(position, audition) {
+      const audio = readAudio(), length = duration();
+      if (!audio || !length || busy || !Number.isFinite(position)) return;
+      const target = Math.max(0, Math.min(length, position));
+      cancelCue();
+      if (!audition || !audio.paused) { audio.currentTime = target; update(); return; }
+      const active = { audio, target, timer: undefined };
+      cue = active;
+      audio.currentTime = Math.min(target, Math.max(0, length - 0.16));
+      update();
+      try {
+        await audio.play();
+        if (cue === active) active.timer = setTimer(() => { if (cue === active) cancelCue(); }, 160);
+      } catch {
+        if (cue === active) cancelCue();
+      }
+    }
+    timeline?.addEventListener("click", event => {
+      if (event.detail === 0) return;
+      const rect = timeline.getBoundingClientRect();
+      if (rect.width) void seek((event.clientX - rect.left) / rect.width * duration(), false);
+    });
+    timeline?.addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      void seek(time() + (event.key === "ArrowLeft" ? -0.1 : 0.1), true);
+    });
+    for (const button of buttons) button.addEventListener("click", () => { void seek(time() + Number(button.dataset.soundPositionStep), true); });
+    for (const event of ["loadedmetadata", "durationchange", "timeupdate", "seeking", "ended", "emptied"]) {
+      form.addEventListener(event, change => {
+        if (change.target !== readAudio()) return;
+        if (event === "ended" && cue) cancelCue();
+        else update();
+      }, true);
+    }
+    update();
+    return { time, cancelCue, update, setBusy(value) { busy = value; if (busy) cancelCue(); update(); } };
+  }
+
   function createSoundEditorController(dependencies = {}) {
     const {
       species,
@@ -46,20 +112,25 @@
     let liveSoundCurrentAudio = soundCurrentAudio;
     let liveSoundNewAudio = soundNewAudio;
     const currentSoundSource = liveCurrentSoundAudio?.getAttribute("src") || "";
+    const positionControl = createSoundPositionControl(form, () => liveCurrentSoundAudio);
 
     const stopSoundPreviewAudio = () => {
+      positionControl.cancelCue();
       for (const audio of [liveCurrentSoundAudio, liveSoundCurrentAudio, liveSoundNewAudio]) {
         if (!audio) continue;
         audio.pause();
         audio.currentTime = 0;
       }
+      positionControl.update();
     };
 
     const releaseCurrentSoundAudio = async () => {
+      positionControl.cancelCue();
       await releaseAllAudioElements();
       liveCurrentSoundAudio = form.querySelector(".current-sound-audio") || liveCurrentSoundAudio;
       liveSoundCurrentAudio = form.querySelector(".sound-preview-current") || liveSoundCurrentAudio;
       liveSoundNewAudio = form.querySelector(".sound-preview-new") || liveSoundNewAudio;
+      positionControl.update();
     };
 
     const restoreCurrentSoundAudio = () => {
@@ -75,9 +146,10 @@
       soundMessage.hidden = !text;
     };
 
-    const resetSoundPreview = () => {
+    const resetSoundPreview = ({ keepCurrentPosition = false } = {}) => {
       soundPreviewToken = "";
-      stopSoundPreviewAudio();
+      if (keepCurrentPosition) positionControl.cancelCue();
+      else stopSoundPreviewAudio();
       if (soundPreview) soundPreview.hidden = true;
       if (soundSaveButton) {
         soundSaveButton.disabled = true;
@@ -98,6 +170,7 @@
 
     const setSoundBusy = (busy) => {
       soundBusy = Boolean(busy);
+      positionControl.setBusy(soundBusy);
       if (soundPreviewButton) soundPreviewButton.disabled = busy;
       if (soundSegmentPreviewButton) soundSegmentPreviewButton.disabled = busy;
       if (soundSegmentAddButton) soundSegmentAddButton.disabled = busy;
@@ -159,6 +232,7 @@
     };
 
     const preferredPositionAudio = () => {
+      if (liveCurrentSoundAudio && Number.isFinite(liveCurrentSoundAudio.duration) && liveCurrentSoundAudio.duration > 0) return liveCurrentSoundAudio;
       if (liveSoundCurrentAudio && Number.isFinite(liveSoundCurrentAudio.duration) && liveSoundCurrentAudio.duration > 0) {
         return liveSoundCurrentAudio;
       }
@@ -211,14 +285,15 @@
       const rows = segmentRows();
       const previousEnd = rows.at(-1)?.querySelector(".sound-segment-end")?.value || "";
       const audio = preferredPositionAudio();
-      const start = Number.isFinite(audio?.currentTime) && audio.currentTime > 0
-        ? audio.currentTime.toFixed(2)
+      const position = audio === liveCurrentSoundAudio ? positionControl.time() : audio?.currentTime;
+      const start = Number.isFinite(position) && position > 0
+        ? position.toFixed(2)
         : previousEnd;
       const end = Number.isFinite(audio?.duration) && audio.duration > Number(start)
         ? audio.duration.toFixed(2)
         : "";
       addSegmentRow({ start, end });
-      resetSoundPreview();
+      resetSoundPreview({ keepCurrentPosition: true });
       setSoundMessage("Neuer Abschnitt hinzugefügt. Bitte Start und Ende festlegen.", "info");
     });
 
@@ -229,20 +304,22 @@
       if (button.classList.contains("sound-segment-remove")) {
         if (segmentRows().length > 1) row.remove();
         updateSegmentRows();
-        resetSoundPreview();
+        resetSoundPreview({ keepCurrentPosition: true });
         setSoundMessage("Abschnitt entfernt. Bitte die Schnittvorschau erneut erstellen.", "info");
         return;
       }
       const audio = preferredPositionAudio();
-      if (!audio || !Number.isFinite(audio.currentTime)) return;
+      if (!audio) return;
+      const position = audio === liveCurrentSoundAudio ? positionControl.time() : audio?.currentTime;
+      if (!Number.isFinite(position)) return;
       if (button.classList.contains("sound-segment-use-start")) {
-        row.querySelector(".sound-segment-start").value = audio.currentTime.toFixed(2);
+        row.querySelector(".sound-segment-start").value = position.toFixed(2);
       }
       if (button.classList.contains("sound-segment-use-end")) {
-        row.querySelector(".sound-segment-end").value = audio.currentTime.toFixed(2);
+        row.querySelector(".sound-segment-end").value = position.toFixed(2);
       }
       row.querySelector("input:focus")?.blur();
-      resetSoundPreview();
+      resetSoundPreview({ keepCurrentPosition: true });
       setSoundMessage("Aktuelle Abspielposition übernommen. Bitte die Schnittvorschau erstellen.", "info");
     });
 
@@ -490,5 +567,6 @@
 
   global.SpeciesExplorerSoundEditor = Object.freeze({
     createSoundEditorController,
+    createSoundPositionControl,
   });
 })(globalThis);

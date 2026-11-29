@@ -44,6 +44,7 @@ test("Lightroom bevorzugt die installierte Node-Laufzeit und erhält bewusste Ei
         return {}
       end
       function require(name) assert(name == "Json"); return {} end
+      io.open = function() return nil end
       local helper = (function() ${helper} end)()
       local expected = scenario:find("configured") and explicit or scenario == "installed" and installed
         or scenario == "system" and system or scenario == "local" and localNode or "node.exe"
@@ -55,6 +56,47 @@ test("Lightroom bevorzugt die installierte Node-Laufzeit und erhält bewusste Ei
       assert.equal(result, lua.LUA_OK, `${scenario}: ${result === lua.LUA_OK ? "" : lua.lua_tojsstring(state, -1)}`);
     } finally { lua.lua_close(state); }
   }
+});
+
+test("Ein automatisch geladenes Lightroom-Plug-in verwendet die gebundene Explorer-Installation", async () => {
+  const { default: fengari } = await import("fengari");
+  const { lua, lauxlib, lualib, to_luastring } = fengari;
+  const state = lauxlib.luaL_newstate(); lualib.luaL_openlibs(state);
+  const script = String.raw`
+    local workspace = "D:/Niko und Jörg/Arten-Explorer/workspace"
+    _PLUGIN = { path = "C:/Users/Niko/AppData/Roaming/Adobe/Lightroom/Modules/FNWildlifeTaxonomy.lrplugin" }
+    local function child(parent, name) return parent .. "/" .. name end
+    local node = child(workspace, "runtime/node/node.exe")
+    function import(name)
+      if name == "LrPrefs" then return { prefsForPlugin = function() return {} end } end
+      if name == "LrFileUtils" then return { exists = function(p) return p == node end } end
+      if name == "LrPathUtils" then return { child = child, parent = function(p) return p:match("^(.*)/[^/]+$") end,
+        getStandardFilePath = function() return "C:/Temp" end } end
+      return {}
+    end
+    local runtimeWorkspace = workspace
+    function require(name)
+      assert(name == "Json")
+      return { decode = function(data)
+        return { schemaVersion = 1, productId = "FN.ArtenExplorer", workspaceRoot = data == "setup" and workspace or runtimeWorkspace }
+      end }
+    end
+    io.open = function(file)
+      local data = file == child(_PLUGIN.path, ".fn-explorer-workspace.json") and "setup"
+        or file == child(workspace, "installer-runtime.json") and "runtime"
+      if data then return { read = function() return data end, close = function() end } end
+    end
+    local helper = (function() ${await source("TaxonomyHelper.lua")} end)()
+    assert(helper.workspaceRoot() == workspace)
+    assert(helper.runtimeNodePath() == node)
+    assert(helper.pluginRoot() == child(workspace, "lightroom-plugin/FNWildlifeTaxonomy.lrplugin"))
+    runtimeWorkspace = "D:/Other"
+    assert(not pcall(helper.workspaceRoot))
+  `;
+  try {
+    assert.equal(lauxlib.luaL_loadstring(state, to_luastring(script)), lua.LUA_OK, lua.lua_tojsstring(state, -1));
+    assert.equal(lua.lua_pcall(state, 0, 0, 0), lua.LUA_OK, lua.lua_tojsstring(state, -1));
+  } finally { lua.lua_close(state); }
 });
 
 test("Explizite FN-Nutzungserfassung liest nur SDK-Kennungen zweimal und speichert nach Abbruch oder Änderung nichts", async () => {
@@ -279,7 +321,7 @@ test("Lightroom-Plug-in besitzt deutsche Aktionen und vollständigen Metadatenve
     /VERSION\s*=\s*\{[\s\S]*?major\s*=\s*(\d+)[\s\S]*?minor\s*=\s*(\d+)[\s\S]*?revision\s*=\s*(\d+)[\s\S]*?build\s*=\s*(\d+)/,
   );
   assert.ok(version, "Info.lua muss eine vollständig lesbare Plug-in-Version enthalten");
-  assert.equal(version.slice(1).join("."), "0.4.24.43");
+  assert.equal(version.slice(1).join("."), "0.4.24.44");
   assert.match(
     provider,
     new RegExp(`Version: ${version.slice(1).join("\\.")}`),
@@ -1283,7 +1325,7 @@ test("Aufgeräumte Metadatenansicht und Plug-in-Info verbergen technische Felder
     visibleTagsets,
     /masterTaxonId|projectTaxonId|taxonomyPath|taxonomyKeywordIds|locationTimeKeywordIds|locationTimeKeywordNames/,
   );
-  assert.match(provider, /Version: 0\.4\.24\.43/);
+  assert.match(provider, /Version: 0\.4\.24\.44/);
   assert.match(provider, /TaxonomyHelper\.searchPackageStatus\(\)/);
   assert.match(provider, /Taxonomiedatenbank, Aktualisierungen und Sicherungen werden zentral im Arten-Explorer verwaltet/);
   assert.match(helper, /function TaxonomyHelper\.searchPackageStatus\(\)/);

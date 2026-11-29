@@ -4,14 +4,20 @@ import http from "node:http";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
+import { link, mkdir, rename, symlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fixture, page, species } from "./test-fixtures.mjs";
 import { createSharedProjectHttp } from "./http.mjs";
+import { EDITOR_PROTOCOL, LEGACY_EDITOR_PROTOCOL, EDITOR_PROTOCOL_HEADER, EDITOR_UPDATE_REQUIRED } from "./editor-protocol.mjs";
+import { WINDOWS_UPDATE_PROJECT_MANIFEST_PATH, WINDOWS_UPDATE_PROJECT_PACKAGES_PREFIX, WINDOWS_UPDATE_PROJECT_SIGNATURE_PATH }
+  from "./windows-update-paths.mjs";
 
-async function scoped(fn, options) {
+async function scoped(fn, options, httpOptions) {
   const f = fixture(); let adapter;
   try {
     const initialized = await f.initialized(options);
-    adapter = createSharedProjectHttp({ store: initialized.store });
+    adapter = createSharedProjectHttp({ store: initialized.store, ...httpOptions });
     const address = await adapter.listen();
     await fn({ ...initialized, f, adapter, address });
   } finally { if (adapter) await adapter.close(); f.cleanup(); }
@@ -40,6 +46,7 @@ test("real HTTP login/device refresh/me/logout keep credentials out of errors an
   assert.equal(wrong.status, 401); assert.equal(wrong.data.error.code, "authentication_required");
   const login = await api(address, "auth/login", { method: "POST", data: { username: a.user.username, password: f.password, deviceLabel: "Synthetic phone", scope: "read" } });
   assert.equal(login.status, 200); assert.ok(login.data.device.token);
+  assert.ok(!Object.hasOwn(login.data, "minimumEditorProtocol"));
   assert.equal(typeof login.data.projectId, "string");
   assert.equal(login.data.scope, "read");
   assert.equal((await api(address, "objects", { method: "POST", token: login.data.token, data: { kind: "page", id: "no-initial-phone-write", data: page() } })).status, 403);
@@ -48,6 +55,7 @@ test("real HTTP login/device refresh/me/logout keep credentials out of errors an
   assert.equal(refreshed.data.projectId, login.data.projectId);
   const me = await api(address, "auth/me", { token: refreshed.data.token });
   assert.equal(me.data.username, a.user.username); assert.ok(!JSON.stringify(me.data).includes(f.password));
+  assert.ok(!Object.hasOwn(me.data, "minimumEditorProtocol"));
   assert.equal(me.data.projectId, login.data.projectId);
   assert.equal((await api(address, "catalog", { token: refreshed.data.token })).status, 200);
   assert.equal((await api(address, "objects", { method: "POST", token: refreshed.data.token, data: { kind: "page", id: "no-phone-write", data: page() } })).status, 403);
@@ -56,6 +64,120 @@ test("real HTTP login/device refresh/me/logout keep credentials out of errors an
   assert.equal((await api(address, "auth/refresh", { method: "POST", token: login.data.device.token })).status, 401);
   assert.equal((await api(address, "auth/me", { token: refreshed.data.token })).status, 401);
 }));
+
+async function writePrivateWindowsRelease(root, address) {
+  const generation = join(root, "release-4"), packages = join(generation, "packages");
+  const keys = generateKeyPairSync("ed25519");
+  const manifestPath = join(generation, "manifest.json"), signaturePath = join(generation, "manifest.sig");
+  const basename = `Arten-Explorer-Setup-0.1.0-${"a".repeat(12)}-u4-${"b".repeat(16)}-x64.exe`;
+  const packagePath = join(packages, basename), packageRoute = WINDOWS_UPDATE_PROJECT_PACKAGES_PREFIX + basename;
+  const bytes = Buffer.alloc(256 * 1024, 33);
+  const manifestValue = { schemaVersion: 1, productId: "FN.ArtenExplorer", platform: "win32-x64", channel: "stable",
+    sequence: 4, version: "0.1.0", package: { url: `https://${address.host}:${address.port}${packageRoute}`, bytes: bytes.length,
+      sha256: createHash("sha256").update(bytes).digest("hex") } };
+  await mkdir(packages, { recursive: true });
+  const marker = join(root, "active.json");
+  const manifest = Buffer.from(JSON.stringify(manifestValue)), signature = sign(null, manifest, keys.privateKey);
+  await Promise.all([writeFile(manifestPath, manifest), writeFile(signaturePath, signature), writeFile(packagePath, bytes),
+    writeFile(marker, "{\"sequence\":4}"), writeFile(join(root, "public-key.pem"), keys.publicKey.export({ type: "spki", format: "pem" }))]);
+  return { generation, marker, manifest, manifestPath, manifestValue, signature, signaturePath, packagePath, packageRoute, bytes, keys };
+}
+
+async function withPrivateWindowsRelease(run, { enabled = true } = {}) {
+  const f = fixture(), root = join(f.root, "updates");
+  let adapter;
+  try {
+    const { store, a } = await f.initialized();
+    adapter = createSharedProjectHttp({ store, ...(enabled && { windowsUpdateReleaseRoot: root }) });
+    const address = await adapter.listen();
+    const user = await store.createUser(a.token, { username: "fixture-reader", password: f.password, displayName: "Synthetic reader", role: "reader" });
+    const reader = await store.login({ username: "fixture-reader", password: f.password, scope: "read" });
+    const request = (route, { token = reader.token, method = "GET", ...headers } = {}) => fetch(address.url + route, {
+      method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers },
+    });
+    const status = async (route, options) => { const response = await request(route, options); await response.arrayBuffer(); return response.status; };
+    await run({ address, a, store, user, root, ...await writePrivateWindowsRelease(root, address), request, status });
+  } finally {
+    if (adapter) await adapter.close();
+    f.cleanup();
+  }
+}
+
+test("Windows updates require active project read access on metadata, signature and EXE requests", () => withPrivateWindowsRelease(async f => {
+  const routes = [WINDOWS_UPDATE_PROJECT_MANIFEST_PATH, WINDOWS_UPDATE_PROJECT_SIGNATURE_PATH, f.packageRoute];
+  for (const route of routes) {
+    assert.equal(await f.status(route, { token: "" }), 401);
+    assert.equal(await f.status(route, { token: "invalid-token" }), 401);
+  }
+  const responses = await Promise.all(routes.map(route => f.request(route)));
+  for (const response of responses) {
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "private, no-store");
+    assert.equal(response.headers.get("vary"), "Authorization");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  for (const [index, bytes] of [f.manifest, f.signature, f.bytes].entries()) {
+    assert.equal(responses[index].headers.get("content-length"), String(bytes.length));
+    assert.deepEqual(Buffer.from(await responses[index].arrayBuffer()), bytes);
+  }
+  assert.match(responses[2].headers.get("content-disposition"), /^attachment; filename="Arten-Explorer-Setup-/u);
+  assert.equal(await f.status(f.packageRoute, { Range: "bytes=0-1" }), 400);
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH, { method: "POST" }), 405);
+  assert.equal(await f.status(`${WINDOWS_UPDATE_PROJECT_MANIFEST_PATH}?key=value`), 400);
+  assert.equal(await f.status(`${WINDOWS_UPDATE_PROJECT_PACKAGES_PREFIX}not-a-qualified-package.exe`), 400);
+  assert.equal((await raw(f.address, `${WINDOWS_UPDATE_PROJECT_PACKAGES_PREFIX}%2e%2e/manifest.json`)).status, 400);
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_PACKAGES_PREFIX.slice(0, -1)), 404);
+  f.store.updateUser(f.a.token, f.user.id, { expectedVersion: f.user.version, blocked: true });
+  for (const route of routes) assert.equal(await f.status(route), 401);
+}));
+
+test("Windows updates fail closed on incomplete, switched or changed release data", () => withPrivateWindowsRelease(async f => {
+  const { sequence } = f.manifestValue;
+  const newManifest = value => Buffer.from(JSON.stringify(value));
+  const rewriteManifest = async value => {
+    const bytes = newManifest(value);
+    await writeFile(f.manifestPath, bytes);
+    await writeFile(f.signaturePath, sign(null, bytes, f.keys.privateKey));
+  };
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 200);
+  await writeFile(f.packagePath, Buffer.alloc(f.bytes.length, 42));
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 404, "Same-size tampering invalidates proof");
+  assert.equal(await f.status(f.packageRoute), 404);
+  await writeFile(f.packagePath, f.bytes);
+  await writeFile(f.signaturePath, Buffer.alloc(64, 0));
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_SIGNATURE_PATH), 404);
+  await writeFile(f.signaturePath, f.signature);
+  await writeFile(f.marker, `{\"sequence\":${sequence + 1}}`);
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 404);
+  await writeFile(f.marker, `{\"sequence\":${sequence}}`);
+  await rewriteManifest({ ...f.manifestValue, package: { ...f.manifestValue.package, url: `https://different.example${f.packageRoute}` } });
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 404);
+  await rewriteManifest(f.manifestValue);
+  await rename(f.packagePath, join(f.generation, "moved.exe"));
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 404);
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_SIGNATURE_PATH), 404);
+}));
+
+test("Windows updates reject linked paths", async t => withPrivateWindowsRelease(async f => {
+  const alternate = join(f.generation, "linked.exe");
+  await rename(f.packagePath, alternate);
+  try { await symlink(alternate, f.packagePath, "file"); }
+  catch (error) {
+    if (!["EACCES", "EPERM", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+    try { await link(alternate, f.packagePath); }
+    catch (hardlinkError) {
+      if (!["EACCES", "EPERM", "ENOSYS", "ENOTSUP"].includes(hardlinkError.code)) throw hardlinkError;
+      t.skip("isolierte Windows-Ausführung darf keine Dateiverknüpfung erzeugen");
+      return;
+    }
+  }
+  assert.equal(await f.status(f.packageRoute), 404);
+}));
+
+test("an unconfigured Windows update root leaves ordinary project reads available", () => withPrivateWindowsRelease(async f => {
+  assert.equal(await f.status(WINDOWS_UPDATE_PROJECT_MANIFEST_PATH), 404);
+  assert.equal(await f.status("/api/v1/catalog"), 200);
+}, { enabled: false }));
 
 test("phone invitation is bound to its owner and project and redeemed exactly once as read-only", () => scoped(async ({ address, a, b }) => {
   const post = (route, data, token) => api(address, route, { method: "POST", data, token });
@@ -152,6 +274,97 @@ test("real HTTP object/update/approval/conflict routes preserve server decisions
   assert.ok(!("websiteUrl" in catalog.data.species[0]));
 }));
 
+test("Konfigurierte Mindestfassung stoppt alte Schreibzugriffe vor dem Datenkörper und erhält Art und lokalen Konfliktweg", () => scoped(async ({ address, a, b, store }) => {
+  const id = "fixture-owl";
+  const original = store.createObject(a.token, { kind: "species", id, data: species(id) });
+  const cases = [
+    ["POST", "objects"], ["PUT", `objects/species/${id}`], ["POST", `objects/species/${id}/approve`],
+    ["POST", "changes"], ["POST", "changes/fixture-cancel/cancel"], ["POST", "conflicts/1234/resolve"],
+    ["POST", "media"], ["PUT", `media/image-${"a".repeat(64)}/content`],
+    ["POST", "normal-media"], ["PUT", `normal-media/normal-${"a".repeat(64)}/content`],
+    ["POST", `species/${id}/lifecycle/apply`], ["POST", `species/${id}/rename/apply`],
+    ["POST", `species/${id}/media-maintenance/save`], ["POST", "website-text-reservation"],
+    ["POST", "users"], ["PATCH", `users/${b.user.id}`],
+  ];
+  for (const [method, route] of cases) {
+    const blocked = await api(address, route, { token: a.token, method });
+    assert.equal(blocked.status, 409, `${method} ${route}`);
+    assert.equal(blocked.data.error.code, EDITOR_UPDATE_REQUIRED, `${method} ${route}`);
+  }
+  const v2 = await raw(address, `/api/v2/species/${id}/approval-preview`, { method: "POST", headers: { Authorization: `Bearer ${a.token}` } });
+  assert.equal(v2.data.error.code, EDITOR_UPDATE_REQUIRED);
+  const current = await api(address, `objects/species/${id}`, { token: a.token });
+  assert.equal(current.status, 200); assert.equal(current.data.revision, original.revision);
+  assert.equal((await api(address, "unavailable-action", { method: "POST", token: a.token })).status, 404);
+  assert.equal((await api(address, "objects", { method: "POST", token: "invalid-session" })).status, 401);
+
+  const headers = { [EDITOR_PROTOCOL_HEADER]: String(EDITOR_PROTOCOL) };
+  const change = { kind: "species", id, changeId: "fixture-protocol-first", baseRevision: original.revision, data: species(id, "Neue Serverfassung") };
+  const older = await api(address, "changes", { token: a.token, method: "POST", data: change,
+    headers: { [EDITOR_PROTOCOL_HEADER]: String(LEGACY_EDITOR_PROTOCOL) } });
+  assert.equal(older.data.error.code, EDITOR_UPDATE_REQUIRED);
+  const saved = await api(address, "changes", { token: a.token, method: "POST", data: change, headers });
+  assert.equal(saved.status, 200); assert.equal(saved.data.status, "applied");
+  const pending = { ...change, changeId: "fixture-protocol-second", data: species(id, "Abweichender Offlineentwurf") };
+  const conflict = await api(address, "changes", { token: b.token, method: "POST", data: pending,
+    headers: { [EDITOR_PROTOCOL_HEADER]: String(EDITOR_PROTOCOL + 1) } });
+  assert.equal(conflict.status, 409); assert.equal(conflict.data.status, "conflict");
+  const route = `conflicts/${conflict.data.conflictId}`;
+  const review = await api(address, route, { token: b.token });
+  assert.equal(review.data.current.sections[0].text, change.data.sections[0].text);
+  assert.equal(review.data.proposed.sections[0].text, pending.data.sections[0].text);
+  const resolved = await api(address, `${route}/resolve`, { token: b.token, method: "POST", headers,
+    data: { expectedRevision: saved.data.object.revision, strategy: "proposed" } });
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.data.object.data.sections[0].text, pending.data.sections[0].text);
+}, undefined, { minimumEditorProtocol: EDITOR_PROTOCOL }));
+
+test("Mindestfassung lässt Anmeldung, Handy-Kopplung, Lesebestand und Fehlermeldungen ohne Bearbeitungsprotokoll zu", () => scoped(async ({ address, a, b, store, f }) => {
+  const id = "fixture-owl", post = (route, data, token) => api(address, route, { method: "POST", data, token });
+  const original = store.createObject(a.token, { kind: "species", id, data: species(id) });
+  store.approveObject(a.token, "species", id, { expectedRevision: original.revision });
+  const login = await post("auth/login", { username: a.user.username, password: f.password, deviceLabel: "Test phone", scope: "read" });
+  assert.equal(login.status, 200); assert.equal(login.data.minimumEditorProtocol, EDITOR_PROTOCOL);
+  assert.equal((await api(address, "auth/me", { token: a.token })).data.minimumEditorProtocol, EDITOR_PROTOCOL);
+  const invite = await post("auth/pairing", {}, a.token);
+  const { code, projectId } = invite.data;
+  const paired = await post("auth/pairing/redeem", { code, projectId, deviceLabel: "Second test phone" });
+  assert.equal(paired.status, 200); assert.equal(paired.data.scope, "read");
+  const refreshed = await post("auth/refresh", undefined, paired.data.device.token);
+  assert.equal(refreshed.status, 200); assert.equal(refreshed.data.scope, "read");
+  assert.equal((await api(address, "catalog", { token: refreshed.data.token })).data.species[0].id, id);
+  const v2 = await raw(address, "/api/v2/catalog/page", { headers: { Authorization: `Bearer ${refreshed.data.token}` } });
+  assert.equal(v2.status, 200);
+  const requestId = randomUUID();
+  const issue = await post(`species/${id}/issues`, { requestId, expectedRevision: original.revision,
+    contactEmail: "contact@example.invalid", message: "Die Karte ist abgeschnitten." }, refreshed.data.token);
+  assert.equal(issue.status, 201); assert.equal(issue.data.id, requestId);
+  for (const headers of [{}, { [EDITOR_PROTOCOL_HEADER]: String(EDITOR_PROTOCOL) }]) {
+    const denied = await api(address, "objects", { method: "POST", token: refreshed.data.token, headers,
+      data: { kind: "page", id: "no-phone-write", data: page() } });
+    assert.equal(denied.status, 403); assert.equal(denied.data.error.code, "forbidden");
+  }
+  assert.equal((await post("auth/logout", { revokeDevice: true }, login.data.token)).status, 200);
+  assert.equal((await api(address, `auth/devices/${paired.data.device.id}`, { method: "DELETE", token: a.token })).status, 200);
+  assert.equal((await post("auth/password", { currentPassword: f.password, newPassword: `New-${randomUUID()}` }, b.token)).status, 200);
+}, undefined, { minimumEditorProtocol: EDITOR_PROTOCOL }));
+
+test("Editorprotokoll weist unzulässige Werte und doppelte Kopfzeilen ab und erlaubt reguläre CORS-Vorabprüfung", () => scoped(async ({ address, a }) => {
+  for (const minimumEditorProtocol of [0, null, "2", 1.5, EDITOR_PROTOCOL + 1]) {
+    assert.throws(() => createSharedProjectHttp({ store: {}, minimumEditorProtocol }), { code: "invalid_editor_protocol" });
+  }
+  for (const value of ["", "02", "2.0", "2, 3", "10000"]) {
+    const invalid = await api(address, "auth/me", { token: a.token, headers: { [EDITOR_PROTOCOL_HEADER]: value } });
+    assert.equal(invalid.status, 400); assert.equal(invalid.data.error.code, "invalid_editor_protocol");
+  }
+  const duplicate = await raw(address, "/api/v1/auth/me", { headers: { Authorization: `Bearer ${a.token}`, [EDITOR_PROTOCOL_HEADER]: ["2", "3"] } });
+  assert.equal(duplicate.status, 400); assert.equal(duplicate.data.error.code, "duplicate_header");
+  const preflight = await api(address, "objects", { method: "OPTIONS", headers: { Origin: address.url,
+    "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": EDITOR_PROTOCOL_HEADER } });
+  assert.equal(preflight.status, 200);
+  assert.ok(preflight.headers.get("access-control-allow-headers").toLowerCase().split(",").includes(EDITOR_PROTOCOL_HEADER));
+}, undefined, { minimumEditorProtocol: EDITOR_PROTOCOL }));
+
 test("HTTP host/origin/path/body/type limits reject malformed and oversized requests", () => scoped(async ({ address, a }) => {
   assert.equal((await raw(address, "/api/v1/catalog", { headers: { Host: "attacker.example.org", Authorization: `Bearer ${a.token}` } })).status, 421);
   assert.equal((await api(address, "catalog", { token: a.token, headers: { Origin: "https://attacker.example.org" } })).status, 403);
@@ -199,12 +412,16 @@ test("adapter stays loopback unless network binding and hosts are explicitly con
   assert.throws(() => createSharedProjectHttp({ store: {}, allowedOrigins: ["*"] }), (error) => error.code === "invalid_origin");
 });
 
-test("actual service process restart preserves existing session, object and approval", async () => {
+test("actual service process restart preserves existing session, object and approval with an opt-in editor minimum and update mount", async () => {
   const f = fixture(); let processHandle;
   const executable = fileURLToPath(new URL("cli.mjs", import.meta.url));
-  async function start() {
-    processHandle = spawn(process.execPath, ["--no-warnings", executable, "serve", "--db", f.filename, "--confirm-local-storage", "--port", "0"],
-      { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  async function start(config, updateRoot) {
+    const env = { ...process.env };
+    delete env.FN_PROJECT_WINDOWS_UPDATE_ROOT;
+    if (updateRoot) env.FN_PROJECT_WINDOWS_UPDATE_ROOT = updateRoot;
+    processHandle = spawn(process.execPath, ["--no-warnings", executable, "serve", "--db", f.filename, "--confirm-local-storage", "--port", "0",
+      ...(config ? ["--config", config] : [])],
+      { env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let input = "";
     return new Promise((resolve, reject) => {
       processHandle.stdout.on("data", (chunk) => {
@@ -223,12 +440,26 @@ test("actual service process restart preserves existing session, object and appr
     store.close();
     const beforeAddress = await start();
     const before = await api(beforeAddress, "catalog", { token: a.token });
-    assert.equal(before.status, 200); await stop();
-    const afterAddress = await start();
+    assert.equal(before.status, 200);
+    assert.ok(!Object.hasOwn((await api(beforeAddress, "auth/me", { token: a.token })).data, "minimumEditorProtocol"));
+    assert.equal((await api(beforeAddress, "windows-updates/manifest.json", { token: a.token })).status, 404);
+    await stop();
+    const config = join(f.root, "service.json");
+    await writeFile(config, JSON.stringify({ minimumEditorProtocol: EDITOR_PROTOCOL }));
+    const releaseRoot = join(f.root, "mounted-windows-updates");
+    const afterAddress = await start(config, releaseRoot);
+    const release = await writePrivateWindowsRelease(releaseRoot, afterAddress);
+    assert.equal((await api(afterAddress, "windows-updates/manifest.json")).status, 401);
+    const update = await api(afterAddress, "windows-updates/manifest.json", { token: a.token });
+    assert.equal(update.status, 200);
+    assert.deepEqual(update.data, release.manifestValue);
     const after = await api(afterAddress, "catalog", { token: a.token });
     assert.equal(after.status, 200); assert.equal(after.data.revision, before.data.revision);
     assert.deepEqual(after.data.species, before.data.species);
-    assert.equal((await api(afterAddress, "auth/me", { token: a.token })).data.id, a.user.id);
+    const identity = await api(afterAddress, "auth/me", { token: a.token });
+    assert.equal(identity.data.id, a.user.id); assert.equal(identity.data.minimumEditorProtocol, EDITOR_PROTOCOL);
+    const blocked = await api(afterAddress, "changes", { method: "POST", token: a.token });
+    assert.equal(blocked.status, 409); assert.equal(blocked.data.error.code, EDITOR_UPDATE_REQUIRED);
   } finally { await stop(); f.cleanup(); }
 });
 

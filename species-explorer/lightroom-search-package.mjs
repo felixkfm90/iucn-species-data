@@ -83,8 +83,10 @@ async function buildLightroomSearchPackageScoped({
   const exportContract = await verifiedLightroomExportRevision();
   const masterVersion = cleanText(masterManifest.candidateId || masterManifest.masterVersion);
   if (!masterVersion) throw new Error("Aktive Masterversion fehlt im Mastermanifest.");
-  const workRoot = path.join(path.resolve(searchRoot), `.build-${crypto.randomUUID()}`);
-  await prepareLightroomSearchStaging(workRoot);
+  const root = path.resolve(searchRoot);
+  await fs.mkdir(root, { recursive: true });
+  // SQLite opens files below this directory during the already nested pair preparation.
+  const workRoot = await fs.mkdtemp(path.join(root, ".build-"));
   const targetPath = lightroomSearchDatabasePath(workRoot, "staging");
   const metadata = {
     packageId: packageId(masterVersion, new Date(generatedAt)),
@@ -95,12 +97,13 @@ async function buildLightroomSearchPackageScoped({
     exportContract,
     sourceChecksum,
   };
-  const { DatabaseSync } = await loadNodeSqlite();
   let database;
   let baseValidation;
   let retainWorkRoot = false;
   let build = { mode: "full", reason: incremental ? "no-verified-base" : "requested" };
   try {
+    await prepareLightroomSearchStaging(workRoot);
+    const { DatabaseSync } = await loadNodeSqlite();
     let base;
     if (incremental) {
       // This is only the quick binding check. Full verification runs concurrently
@@ -215,7 +218,7 @@ async function buildLightroomSearchPackageScoped({
     };
     await atomicWriteJson(lightroomSearchManifestPath(workRoot, "staging"), manifest);
     signal?.throwIfAborted();
-    const staging = path.join(path.resolve(searchRoot), "staging");
+    const staging = path.join(root, "staging");
     const displaced = path.join(workRoot, "old-staging");
     let moved = false;
     try { await fs.rename(staging, displaced); moved = true; }

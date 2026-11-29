@@ -86,6 +86,38 @@ test("the personal proposal and exact bytes survive reopen without an edit, queu
   } finally { db.close(); }
 });
 
+test("Offline-Mediendateien behalten einen geprüften persönlichen Wiederaufnahmeverweis in der Sicherung", async t => {
+  const f = await fixture(t), generated = prepared(f.object);
+  const sourceResult = { ...generated.sourceResult, manualAsset: { slot: "portrait.webp", source: "Eigene Illustration",
+    importedAt: "2026-11-21T10:00:00.000Z" } };
+  const projection = projectSpeciesEnrichment({ speciesObject: f.object, projectId: person.projectId, result: sourceResult });
+  const candidate = { ...generated, ...projection, mode: "manual-media", sourceResult };
+  const saved = f.store.speciesEnrichment.save(f.bound.id, candidate, expectedActor, undefined, { cachedManualFile: true });
+  const newer = { ...f.object, revision: "22222222-2222-4222-8222-222222222222", data: structuredClone(f.object.data) };
+  newer.data.input.weight = "115 g";
+  newer.data.assets.files["portrait.webp"] = candidate.data.assets.files["portrait.webp"];
+  newer.data.assets.overrides.portrait = { ...candidate.data.assets.overrides.portrait, source: "Bisherige Herkunft" };
+  newer.data.assets.portraitMetadata = { ...candidate.data.assets.portraitMetadata, source: "Bisherige Herkunft" };
+  f.store.saveObjects(f.bound.id, [newer]);
+  const stale = f.store.speciesEnrichment.staleManualFiles(f.bound.id, f.object.id);
+  assert.deepEqual(stale, [{ candidateId: saved.candidateId, slot: "portrait.webp" }]);
+  const restoredFile = f.store.speciesEnrichment.readStaleManualFile(f.bound.id, f.object.id, saved.candidateId, "portrait.webp");
+  assert.deepEqual(restoredFile.buffer, candidate.media[0].buffer);
+  f.store.bind({ ...person, user: { ...person.user, version: 2 } });
+  assert.deepEqual(f.store.speciesEnrichment.staleManualFiles(f.bound.id, f.object.id), []);
+  assert.equal(f.store.speciesEnrichment.readStaleManualFile(f.bound.id, f.object.id, saved.candidateId, "portrait.webp"), null);
+  f.store.bind(person);
+  const archive = await f.backup.prepare();
+  await archive.dispose();
+  const db = new DatabaseSync(f.filename);
+  try {
+    const reference = db.prepare("SELECT key,value FROM state WHERE key LIKE 'offline-enrichment:%'").get();
+    assert.equal(reference.value, saved.candidateId);
+    db.prepare("UPDATE state SET key=? WHERE key=?").run(reference.key.replace("portrait.webp", "map.jpg"), reference.key);
+  } finally { db.close(); }
+  await assert.rejects(f.backup.prepare(), /nicht mehr eindeutig gebunden/);
+});
+
 test("the proposal is separated by service, person, role version and complete source revision", async t => {
   const f = await fixture(t), candidate = prepared(f.object);
   const saved = f.store.speciesEnrichment.save(f.bound.id, candidate, expectedActor);

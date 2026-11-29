@@ -9,7 +9,7 @@ import { check,sha256 } from './contract.mjs';
 export function verifyObservedTemplateSources(sourcesDirectory) {
   check(path.isAbsolute(sourcesDirectory),'source_directory_required','Ein absoluter gebundener Quellordner ist erforderlich.');
   const results=[];
-  for(const template of listPageTemplates()) {
+  for(const template of listPageTemplates().filter(item=>!item.derivedFrom)) {
     const filename=path.join(sourcesDirectory,`${template.source.slug}.html`),stat=fs.lstatSync(filename);
     check(stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4*1024*1024,'unsafe_source','Die gebundene HTML-Quelle ist keine begrenzte reguläre Datei.');
     const bytes=fs.readFileSync(filename),html=bytes.toString('utf8'),actualHash=sha256(bytes);

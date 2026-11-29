@@ -5,28 +5,261 @@ Die Explorer-Oberfläche ist im neuen Quellstand über Session, Workspace und ve
 Art-/Medienadapter angeschlossen. Durchgehende Integration und native Bedienung werden getrennt geprüft;
 der durchgehende automatische Squarespace-Anlegeablauf bleibt offen. Der Fachkern veröffentlicht keine Seite.
 Die Session kann einen eingerichteten Anlegeadapter über denselben persönlichen Squarespace-Browser
-wie die Bildtexte ansprechen; der bisherige GalleryDriver meldet diese Fähigkeit weiterhin als nicht verfügbar.
+wie die Bildtexte ansprechen. Der lokale Desktop-Prüfstart schaltet die Anlage für eine vereinbarte
+Adresse frei. Im regulären Start lässt sich der Pilot für den gespeicherten Entwurf einschalten.
 
 ## Vorlagen und Inhalt
 
-Die beiden Varianten `fn-compact-20261031` und `fn-extended-20261031` stammen aus den bereits gebundenen
-öffentlichen Eisvogel- und Gepardseiten. `templates.mjs` nennt URL, Abrufzeit, SHA-256 und Reihenfolge.
+Die historischen Vorlagen `fn-compact-20261031` und `fn-extended-20261031` stammen aus den bereits
+gebundenen Eisvogel- und Gepardseiten. `templates.mjs` nennt URL, Abrufzeit, SHA-256 und Reihenfolge.
+Die daraus abgeleitete aktuelle Vorlage `fn-extended-20261121` verwendet dieselben zehn Rubriken wie
+der gemeinsame Bestand. **Zugverhalten** steht nach **Lebensraum**. **Fortpflanzung**, **Brut** und
+**Entwicklung** haben jeweils ein eigenes Feld. Bei der Neuanlage verwendet der Explorer die aktuelle
+Vorlage, sobald der Projektdienst sie bestätigt. Ältere Dienste verwenden die bisherige erweiterte Vorlage.
+
+Gespeicherte Entwürfe öffnen mit ihrer gebundenen Vorlage. **Weitere Aktionen → Gliederung
+aktualisieren** ergänzt die neuen Felder in einer neuen Fassung des abgeglichenen Entwurfs.
+Eine früher als **Brut** beschriftete Rubrik behält ihren Text, ihre Quellen und ihre passende
+Leerbestätigung. Titel, Einführung und Bilder bleiben erhalten. Die neue Fassung wird ausdrücklich
+abgeglichen und erneut freigegeben. Auch **Öffentliche Artseite einlesen** zeigt die aktuelle
+Gliederung, wenn der Dienst sie unterstützt. Eine Umstellung ist Teil der bewusst bestätigten
+Übernahme. Die vorherige Fassung bleibt in der Historie.
 Der Titel verwendet H3, Fachabschnitte H4. Allgemein enthält den vorhandenen äußeren `species-output`
 mit `species-info`, `species-taxonomy`, `species-status` und `species-sound`; die Karte verwendet den
 vorhandenen `map-wrapper` mit `map-output`. Die Bildergalerie folgt der Karte. Kopf-/Fußbereich und
 vorhandene Website-Skripte gehören zum bestehenden FN-Seitenrahmen.
 
 Fachtexte werden ausschließlich geliefert. Zulässig sind reine Textabsätze, Listen und Zwischenüberschriften
-H5/H6, keine eingegebenen HTML-/Skriptblöcke. Vorhandene redaktionelle Abschnitte können umgeordnet und
-umbenannt werden; die gebundenen Allgemein-/Kartenmodule behalten ihre äußeren Positionen. Eine dritte
-Gliederung oder zusätzliche Fachabschnitte benötigt später eine beobachtete Vorlage beziehungsweise einen
-bewussten Ausbau, keinen still erfundenen Standard. Aus Dateinamen entstehen keine Fachangaben.
+H5/H6. Vorhandene redaktionelle Abschnitte können umgeordnet und umbenannt werden. Die gebundenen
+Allgemein-/Kartenmodule behalten ihre äußeren Positionen.
 
-Ein leerer Fachabschnitt blockiert die technische Endfreigabe bis zur getrennten ausdrücklichen
-Bestätigung `confirmEmpty`. Auch `requested:false` überspringt diese Bestätigung nicht. Die bestätigte
-Leerstelle bleibt leer; geänderter Abschnittstitel oder Text entwertet ihre Bestätigung. Nicht angeforderte
-Galerie und vorhandene fehlende Ton-/Spektrogrammdateien werden nicht als erfundene Medien ergänzt.
-Normales Porträt und Karte sowie für das FN-Laufzeitmodul bereitgestellte Artgrunddaten werden geprüft.
+**Artseitenentwurf anlegen** übernimmt die aktiven Fachtexte der bestätigten Artfassung im gemeinsamen
+Bestand. Vorhandene Absätze, Listen, Zwischenüberschriften und Quellen bleiben erhalten. Direkt
+gepflegter Klartext wird in Absätze gegliedert. Leere und inaktive Rubriken bleiben im Artbestand.
+Bei offenen Änderungen oder Konflikten zeigt der Explorer den Hinweis zum Abgleich. Im neuen Entwurf
+kannst du die Texte weiter bearbeiten, Bilder ergänzen und die Vorschau prüfen. Das Einlesen einer
+öffentlichen Artseite und das Öffnen vorhandener Entwürfe behalten ihre eigenen Abläufe.
+
+Der optionale kurze Einstieg steht direkt unter dem Seitentitel. Fachabschnitte mit einfachen
+Absätzen lassen sich direkt im Textfeld schreiben. Eine Leerzeile trennt Absätze. Bereits formatierte
+Abschnitte mit Listen oder Zwischenüberschriften behalten ihre Bearbeitungsfelder. **Allgemein** zeigt
+die aktuell an den Entwurf gebundenen Werte und markiert fehlende Angaben. Artporträt und Karte
+lassen sich von ihrem Abschnitt aus im gemeinsamen Bestand bearbeiten. Anschließend übernimmt
+**Artgrunddaten neu einlesen** oder **Karte aus Artbestand neu einlesen** die aktualisierte Fassung.
+
+In der aktuellen Vorlage kannst du leere Fachrubriken einfach frei lassen. Die Vorschau und der
+Squarespace-Plan lassen ihre Überschriften aus. Mit **Text für diese Rubrik einplanen** vorgesehene
+Rubriken brauchen Text oder eine ausdrückliche Leerbestätigung. Auch eine bestätigte Leerstelle
+bleibt in der veröffentlichten Gliederung ausgeblendet. Der Entwurf behält sie und ihre Quellen.
+In historischen Entwürfen gilt die zur Vorlage gespeicherte Bestätigungsregel weiter.
+Ein geänderter Abschnittstitel oder Text entwertet eine frühere Leerbestätigung.
+Vor der Squarespace-Neuanlage prüft der Explorer den aktuellen Rubrikstatus im gemeinsamen
+Artbestand. Der Plan und die Übertragung halten an, wenn sie eine ausdrücklich als **In Vorbereitung**,
+**Nicht relevant** oder **Fehlt** markierte Rubrik enthalten würden. Der Hinweis benennt die Rubrik.
+Der gemeinsam gespeicherte Text bleibt erhalten. In der aktuellen FN-Vorlage kann die Rubrik leer
+bleiben oder nach redaktioneller Prüfung den Status **Aktiv** bekommen. Ein alter Entwurf lässt sich
+bei Bedarf auf die aktuelle Vorlage umstellen.
+Das Artporträt und die Karte aus dem gemeinsamen Bestand werden für den Entwurf geprüft.
+Sind die Daten für die FN-Seitenmodule öffentlich noch nicht bereitgestellt, zeigt die Vorschau das
+Prüfergebnis direkt an. Die intern geprüfte Fassung kann als deaktivierter Squarespace-Entwurf
+gespeichert werden. Vor dem Aktivieren prüft die Redaktion, ob die FN-Module die richtige Art,
+ihr Artporträt und die Verbreitungskarte aus der öffentlichen Datenquelle laden.
+
+### Arttexte in einem vorhandenen Entwurf aktualisieren
+
+**Arttexte aus dem Bestand vergleichen** steht bei einem gespeicherten und abgeglichenen
+Entwurf zur Verfügung. Neben den derzeitigen Texten und Quellen zeigt der Explorer die
+aktiven Texte aus der bestätigten gemeinsamen Artfassung. Eine aktuell ausdrücklich inaktive
+Rubrik kann in der neuen Vorlage ausgelassen werden. Dazu musst du auch diese Änderung auswählen.
+Fehlt lediglich ein Quelltext, wird kein Entfernen vorgeschlagen.
+
+**Auswahl in Entwurf übernehmen** speichert eine neue Entwurfsfassung mit den gewählten Rubriken.
+Eigene nicht ausgewählte Texte, Bilder, Titel und Kachel bleiben erhalten. Die vorherige Fassung
+steht im Verlauf. Der Entwurf wird über den vorhandenen Projektabgleich übertragen und anschließend
+wie gewohnt geprüft und freigegeben. Hat sich die Art oder die Seite während des Vergleichs
+geändert, verlangt der Explorer einen neuen Vergleich.
+
+## Titelbild und Regionskachel
+
+### Veröffentlichte Artseiten zur Bearbeitung öffnen
+
+Bei einer öffentlich zugeordneten Artseite ohne Entwurf öffnen **Galeriefotos bearbeiten**,
+**Titelbild und Fokus** und **Übersichtsbild, Fokus und Kurztext** die jeweilige Bildansicht
+mit der eingelesenen Websitefassung. **Bestehende Artseite zur Bearbeitung öffnen** legt nach
+der Prüfung eine gemeinsame Bearbeitungsfassung an und führt direkt zum gewählten Bildbereich.
+Im gespeicherten Entwurf vergleicht **Öffentliche Artseite einlesen** die öffentlichen
+Texte, Galeriebilder und erkennbaren Fokusangaben mit dem abgeglichenen Entwurf. Die Auswahl
+wird als neue Entwurfsfassung gespeichert. Die vorige Fassung bleibt im Verlauf. Weichen
+Projekt-, Seiten- oder Websitefassung seit der Vorschau ab, ist ein neuer Vergleich nötig.
+
+Die Websiteadresse stammt aus der FN-Sitemap oder der vorhandenen Artzuordnung. Der Explorer
+prüft die exakte Artadresse und liest ausschließlich öffentliches HTML. Ein Blick auf Titelbild,
+Fokus und Kurztext ist aus den Squarespace-Abschnittsdaten, der FN-Regionsmarkierung oder einem
+eindeutig verlinkten Squarespace-Listeneintrag auf der Regionsseite möglich. Titel- und
+Regionsbilder außerhalb der Galerie können im Entwurf manuell erfasst werden. Nach dem regulären Projektabgleich kann
+**In Artbestand übernehmen** die redaktionelle Fassung zur internen Freigabe vormerken.
+Das Einlesen und Vormerken sind redaktionelle Schritte im Explorer. Eine Änderung der veröffentlichten
+Squarespace-Seite ist ein eigener Arbeitsschritt.
+
+#### Änderungen für die Website prüfen
+
+Nach dem Abgleich der gemeinsamen Freigabe öffnet **Änderungen für die Website prüfen** einen
+lesenden Vergleich mit der veröffentlichten Artseite. Er zeigt Texte und Rubriken in ihrer
+Reihenfolge sowie Änderungen an Galeriefotos, Bildtexten, Titelbild und erkannter Regionskachel.
+Bei einem Galerieunterschied zeigt der Vergleich die öffentliche und die intern freigegebene
+Bildfolge mit Vorschauen, Bildtexten und Nachweisen. Er markiert abweichende Positionen und zeigt,
+wenn ein betroffenes Foto als Titel- oder Übersichtsbild gewählt ist. Die Bildzuordnung im Vergleich
+folgt den aus der Website übernommenen Bildkennungen.
+
+Wenn Squarespace Galerie und Lightbox mit derselben vollständigen Bildfolge ausliefert, ist im
+lokalen Quellstand **Galerie im Squarespace-Editor prüfen** verfügbar. Falls nötig lässt sich der
+Pilotmodus für diese Artseite direkt aus dem Vergleich einschalten. Der Explorer prüft Adresse,
+Seitenkennung, Galerieabschnitt und Bildreihenfolge zwischen öffentlicher Seite und Editor. Die
+öffentliche Galerie wird nach dem Schließen erneut gelesen. Der Schritt dient der Prüfung vor
+einer Bildübernahme.
+
+Bei einer reinen Änderung der Reihenfolge wird nach der Editorprüfung **Fotoreihenfolge übernehmen**
+angeboten. Die zur öffentlichen Galerie gehörenden Fotos, ihre Bildtexte, Nachweise und
+Bildauswahlen müssen zur freigegebenen Fassung passen. Vor der ersten Eingabe prüft der Explorer
+die Bilddaten, reserviert die Artseite im Projektdienst und legt den Auftrag im persönlichen
+Verlauf ab. Squarespace kann schon beim Umsortieren speichern. Die Bestätigung fragt deshalb
+vor dem ersten Sortierschritt nach. Bei einer unklaren Antwort prüft **Fotoreihenfolge auf der
+Website prüfen** die öffentliche Fassung und den gespeicherten Auftrag lesend. Die Rückprüfung
+kann auch eine bestätigte Zwischenreihenfolge abschließen. Der nächste Vergleich zeigt dann die
+verbleibenden Verschiebungen und verlangt eine eigene Bestätigung. Bei einer fremden oder unklaren
+Änderung bleibt der Auftrag zur Prüfung offen. Ein offener Squarespace-Editor muss vor der
+Rückprüfung wieder in der Seitenvorschau stehen. Mehrstufige Sortierungen setzen die Unterstützung
+für Zwischenstände im Projektdienst voraus. Die native Abnahme an einer vereinbarten Artseite steht aus.
+
+Für neue Fotos am Ende einer bestehenden nativen Galerie bietet derselbe Vergleich nach der
+Editorprüfung **Neue Galeriefotos übernehmen** an. Die vorhandene Bildfolge und die Einstellungen
+für sichtbare Bildunterschriften müssen zur freigegebenen Fassung passen. Die native Galerie
+verwendet ein gemeinsames Beschreibungsfeld. Ein neuer separater Bildnachweis oder voneinander
+abweichende Alternativtexte und Bildunterschriften brauchen einen eigenen Übernahmeweg.
+
+Der Explorer kontrolliert die Bilddatei vor der Übergabe und legt für jedes bestätigte Foto
+die konkrete Squarespace-Zuordnung ab. **Neue Galeriefotos auf der Website prüfen** vergleicht
+bei einem Abbruch nur die vorhandenen Einträge. Fehlt eine Uploadbestätigung, muss sich die
+öffentliche Bilddatei anhand ihrer Prüfsumme und ihres tatsächlich vorhandenen Editor-Eintrags
+zuordnen lassen. Ein bestätigter Teilstand gibt die Artseite frei. Ein Foto mit unvollständiger
+Beschreibung bleibt bis zur Prüfung in Squarespace offen. Dieselbe Freigabe löst keinen zweiten
+Upload aus. Die reale Betriebsabnahme steht aus.
+
+Die Rückprüfung verwendet das Konto, das den Auftrag begonnen hat. Wird es deaktiviert oder
+verliert es sein Veröffentlichungsrecht, bleibt die Seitenreservierung bis zum bestätigten
+Abschluss bestehen. Die Rückprüfung ist wieder verfügbar, sobald das Konto freigeschaltet ist
+und die nötige Rolle hat.
+Texte aus inaktiven Rubriken bleiben aus der vorgeschlagenen Websitefassung ausgeblendet.
+Die Artadresse stammt aus der gespeicherten Zuordnung oder aus einem eindeutigen Sitemap-Eintrag.
+Der Explorer prüft Adresse und Squarespace-Seitenkennung direkt an der öffentlichen Seite.
+Ändert ein anderer Arbeitsplatz die gemeinsam freigegebene Fassung während des Abrufs, hält
+der Vergleich an.
+
+Bei einem eindeutig erkannten Textblock kannst du einzelne Fachrubriken auswählen und mit
+**Ausgewählte Texte freigeben** bestätigen. Der Explorer prüft die gemeinsame Fassung und die
+öffentliche Seite erneut. Er speichert die Freigabe mit den Blockkennungen und Prüfsummen in
+der persönlichen Ablage. Nach erneutem Öffnen ist sie an derselben Artseitenfassung sichtbar.
+Squarespace kann beim Anlegen mehrere Rubriken in einem Textblock speichern. Der Vergleich zeigt
+für jede Änderung nur den betroffenen Text mit seiner Überschrift. Bei mehreren Änderungen im
+selben Block wählst du zunächst eine Rubrik und öffnest nach ihrer Übertragung einen neuen
+Vergleich. Der Explorer ersetzt den ausgewählten Rubriktext. Er prüft die Formatierung der
+Überschrift und der Nachbarrubriken vor dem Speichern und beim Rücklesen der veröffentlichten
+Seite.
+Bei einer Textkorrektur bleibt die bestehende Überschrift erhalten. Ist eine Rubrik im gemeinsamen
+Artbestand ausdrücklich inaktiv und in der freigegebenen Seitenfassung ausgelassen, kann sie zusammen
+mit ihrer Überschrift aus einem weiterhin befüllten Squarespace-Textblock entfernt werden. Die
+Vorschau kennzeichnet das Entfernen. Die Veröffentlichung dieses Auftrags braucht eine eigene
+Bestätigung. Einzelne Squarespace-Blöcke, neue freie Rubriken und weitere Layoutänderungen brauchen
+ihre eigenen Schritte. Ein angezeigter Freigabebeleg bestätigt die Auswahl für die spätere Übertragung.
+
+Für eine Fachrubrik in einem eigenen Fluid-Engine-Block gibt es im lokalen Quellstand eine
+lesende Rasterprüfung. Sie bindet die öffentliche Artseite an ihre Squarespace-Seitenkennung,
+liest die Rasterposition des Blocks für Mobil und Desktop und vergleicht nach einer Entfernung
+den übrigen Seiteninhalt samt Rasterregeln und Nachbarblöcken. Die Prüfung verlangt, dass sowohl
+der Zielblock als auch seine Rasterregeln fehlen. Der Ablauf ist mit einer isolierten Probe
+geprüft. Die öffentliche Ausgangsstruktur wurde beim Löwen und bei der Rappenantilope bestätigt.
+Das sichtbare Layout braucht zusätzlich eine Prüfung im Editor, weil automatisch bemessene
+Rasterzeilen bei identischen Regeln ihre Höhe ändern können. Die Löschaktion und diese
+Betriebsprobe am deaktivierten Entwurf stehen aus.
+
+Im lokalen Quellstand startet **Freigegebene Texte übertragen** im berechtigten Squarespace-Pilot
+nach ausdrücklicher Bestätigung. Der Explorer prüft aktive Seiteneinstellungen, Adresse,
+Collection-ID und ausgewählte Textblöcke. Er kontrolliert die Freigabe und die öffentliche
+Beobachtung vor der Eingabe sowie erneut vor dem Speichern. Erfolg setzt voraus, dass dieselbe
+Seite im Editor frisch geöffnet wurde und die öffentliche Fassung die Texte ohne Abweichung in
+den übrigen beobachteten Inhalten zeigt.
+
+Der private Übertragungsauftrag enthält den genauen vorherigen und vorgesehenen Text der
+ausgewählten Blöcke. Geht die Bestätigung verloren, prüft **Übertragung auf der Website prüfen**
+lesend den gespeicherten Vorher- oder Nachher-Stand. Ein unklarer Stand bleibt zur Prüfung offen.
+Wurde der Entwurf inzwischen verschoben, verwendet die Rückprüfung weiterhin die ursprünglich
+gebundene Artadresse. Diese Adresse ist im offenen Auftrag sichtbar.
+
+Nach einer bestätigten Veröffentlichung zeigt **Rücknahme prüfen** die veröffentlichten
+Fachtexte neben der früheren Fassung. **Rücknahme freigeben** hält die Auswahl fest.
+**Freigegebene Rücknahme übertragen** fragt vor dem Wiederherstellen auf der Website erneut
+nach. Der Explorer prüft, ob die öffentliche Seite noch der bestätigten Veröffentlichung
+entspricht und die ausgewählten Rubriken weiterhin aktiv sind. Die Rücknahme stellt die
+damals geänderten Texte wieder her und erhält den aktuellen gemeinsamen Entwurf. Für eine entfernte
+Rubrik muss der gemeinsame Status ausdrücklich wieder **Aktiv** sein. Die Rücknahme fügt die gespeicherte
+Textgliederung an ihrer früheren Stelle ein und prüft die erhaltenen Nachbarelemente. Bei einer unklaren
+Antwort steht dieselbe lesende Rückprüfung zur Verfügung.
+
+Die native Betriebsprobe steht aus. Galerien und Layoutänderungen brauchen eigene
+Übernahmeschritte. Bei Galeriebeschreibungen muss die Freigabe bereits vor der Eingabe
+greifen, da Squarespace sie automatisch speichern kann.
+Der Projektdienst reserviert die Squarespace-Seitenkennung und die Zieladresse für den
+Übertragungsauftrag. Auf verschiedenen Artseiten könnt ihr parallel arbeiten.
+Eine reine Vorbereitung verfällt nach zehn Minuten. Nach der Freigabe zur ersten Texteingabe
+bleibt die Reservierung über einen Dienstneustart hinweg erhalten. Der Explorer gibt sie nach
+der belegten Rückprüfung der gespeicherten Fassung wieder frei. Geht dabei nur die
+Abschlussantwort verloren, kann **Übertragung auf der Website prüfen** den gespeicherten Beleg
+erneut beim Projektdienst bestätigen. Eine bereits verwendete Textfreigabe bleibt auch in
+einer älteren Kopie der persönlichen Arbeitsablage verbraucht. Ein älterer Dienst braucht für den Schreibablauf ein
+Update. Vergleich und Textfreigabe im Explorer bleiben verfügbar.
+
+Im Bearbeitungsmodus stehen direkt an der Galerie **Bilder hinzufügen oder entfernen**,
+**Titelbild und Fokus** sowie **Übersichtsbild, Fokus und Kurztext**. Jede Aktion öffnet
+den entsprechenden Bereich im selben Artseitenentwurf. Die Bereiche lassen sich im geöffneten
+Bildeditor wechseln. Bei einer Art ohne Entwurf und ohne öffentliche Artseite führt der Einstieg
+zur Entwurfsanlage. Die Bildauswahl zeigt die Galeriefotos des Entwurfs. Für eine öffentliche Artseite
+steht die geprüfte Übernahme der Websitefotos über den oben beschriebenen Vergleich zur Verfügung.
+
+Die Galerie nimmt Dateien direkt per Drag-and-drop oder über die Mehrfach-Dateiauswahl an.
+Der Explorer prüft die Bilder einzeln und zeigt den Fortschritt der Auswahl. Eine ungeeignete
+Datei lässt sich in der Liste der übersprungenen Dateien identifizieren. Geeignete Bilder aus
+derselben Auswahl werden weiter importiert. **Entwurf speichern** speichert die hinzugefügten
+Bilder als Teil des Artseitenentwurfs.
+
+Beide Bildrollen können unabhängig aus den Fotos des Entwurfs gewählt werden. Den Bildfokus legt
+man durch Ziehen des Punkts oder über die beiden Regler fest. Die Vorschau zeigt den zugehörigen
+Ausschnitt. Zur Regionskachel gehören der Artname, ein eigener Kurztext und der Link zur Artseite.
+**Entwurf speichern** sichert die Angaben. Die Freigabe erfolgt im vollständigen Artseiteneditor
+unter **Artseite vorbereiten**.
+Die Regionen Heimische Tierwelt, Costa Rica, Afrika und Island sind auswählbar. Ein bestehender
+individueller Wildlife-Zielpfad ist weiterhin möglich. Zielbereich und fester Art-Slug ergeben
+die Adresse für den Pilotstart.
+
+Bildverwendung, Dateibindung, Fokuspunkt und Kacheltext gehören zur Fassung, die zusammen mit den
+Fachtexten geprüft und intern freigegeben wird. Frühere Entwürfe können weiter ohne diese Angaben
+geöffnet und bearbeitet werden. Für die Kachel muss das ausgewählte Foto Teil des gespeicherten
+Artseitenentwurfs sein und ein Kurztext vorliegen.
+
+Beim Pilotstart überträgt der Explorer das Titelbild als Hintergrund des ersten Abschnitts und
+prüft nach dem Speichern Bildkennung und Fokuspunkt. Die Kachelangaben werden mit der Galerie
+im deaktivierten Entwurf gespeichert und zurückgelesen. Die Artseite wird in Squarespace bewusst
+aktiviert. Sobald die öffentliche Artseite in der Squarespace-Sitemap steht und unter der
+bestätigten Regionaladresse erreichbar ist, ergänzt das Website-Skript die Kachel beim Laden
+der passenden Übersicht. Ein vorhandener Eintrag mit derselben Artseiten-Adresse hat Vorrang.
+Ab Regionsskript 1.0.2 werden auch Indexsperren und Antworten mit Anmelde- oder
+Weiterleitungshinweisen ausgeschlossen. Bestätigte Kacheln werden in Gruppen sortiert
+ergänzt, auch wenn mehr als 24 neue Artseiten zur selben Region gehören.
+Im lokalen Regionsskript 1.0.3 überbrückt je ein erneuter Abruf vorübergehende Gateway- oder
+Dienstfehler der Sitemap und einzelner Artseiten. Läuft der Abruf einer Artseite ab, behalten
+die übrigen Kandidaten ihr eigenes Zeitbudget. Die Freigabekriterien gelten bei jedem Abruf.
+Für die öffentliche Anzeige müssen das veröffentlichte Skript und die dazugehörige Footer-Einbindung
+geladen werden. Native Bildauswahl, Zuschnitt und Kachelanzeige sind beim Pilotlauf im echten
+Squarespace-Editor und auf der veröffentlichten Zielseite getrennt zu prüfen.
 
 ## Einbindung und Zuständigkeiten
 
@@ -63,7 +296,7 @@ immer den exakten lokalen CAS-Versionshash, nicht eine fremde Shared-Service-UUI
 
 | Methode | Verhalten |
 | --- | --- |
-| `createDraft(context,{draftId,mutationId,templateId,slug,parentPath,title?})` | Nur online und redaktionell berechtigt; bindet die angelegte Art, Vorlage und syntaktisch zulässigen Zielbereich und legt einen leeren Entwurf an. Keine Website-Zielbeobachtung oder Behauptung eines bereits freien Pfads. |
+| `createDraft(context,{draftId,mutationId,templateId,slug,parentPath,title?})` | Benötigt eine bestätigte Onlineverbindung und Bearbeitungsrechte. Bindet Art, Vorlage und Zielbereich und übernimmt die aktiven Fachtexte aus der bestätigten gemeinsamen Artfassung. Die Verfügbarkeit des Websitepfads wird erst bei der Squarespace-Vorbereitung geprüft. |
 | `getDraft(context,draftId)` | Eigener Projektstand, bearbeitbare Felder, nur zur aktuellen Revision aktive Endfreigabe, getrenntes CMS-Journal. `published:false` bleibt ausdrücklich wahrheitsgemäß. |
 | `saveDraft(context,{draftId,mutationId,expectedRevision,document})` | Redaktionelle Bearbeitung auch bestehender Offlineentwürfe; echte SQLite-CAS, keine Websiteaktion. `editableDocument` liefert ausschließlich bearbeitbare Felder. |
 | `refreshSpecies(context,{draftId,mutationId,expectedRevision})` | Ausdrückliche Onlineaktion mit Redaktionsrecht und CAS; liest ausschließlich die vertrauenswürdige Artgrundlage neu. Seitentitel, Fachtexte, Bildfolge, Beschriftungen und bewusste Leerentscheidungen bleiben erhalten. Tatsächliche Änderungen erzeugen eine neue Entwurfsrevision mit inaktiven früheren Vorschauen/Freigaben; unveränderte Grundlagen erzeugen keine zusätzliche Fassung. |
@@ -154,12 +387,55 @@ bestehende Projektserie. Der Server reicht dieselbe geborgte Browserinstanz an B
 Artseitenbereich; ihr Lebenszyklusbesitzer bleibt der Bildtextdienst. Die Session schließt nur eigene
 Artseitenaufträge durch Abbruch und Abwarten. Es entsteht keine zweite Browserwarteschlange.
 
-Drei ausdrückliche POST-Aktionen nehmen ausschließlich gespeicherte Bindungen entgegen.
+Im Windows-Explorer führt **Artseite vorbereiten → Weitere Aktionen → Website-Vorbereitung →
+Pilotmodus für diese Artseite einschalten** zur Pilotauswahl. Dafür muss der Entwurf gespeichert
+sein und die Projektanmeldung Freigaberechte haben. Der Explorer bildet die Prüfadresse aus
+dem gespeicherten Websitebereich und Art-Slug. Die Auswahl bindet genau eine Adresse bis zum
+regulären Beenden des Explorers. Für eine andere Adresse den Explorer neu starten. Die
+Übernahme nach Squarespace verwendet weiterhin die intern freigegebene Fassung und die
+gesonderte Aktion **Unveröffentlicht in Squarespace anlegen**.
+
+### Gemeinsame Freigabe vor dem Schreiben in Squarespace
+
+Nach der menschlichen Endfreigabe gleicht die Redaktion die Fassung mit dem gemeinsamen Bestand ab.
+Die Website-Vorbereitung zeigt an, wenn dieser Abgleich noch aussteht. Der Explorer liest die
+betroffene gemeinsame Seite gezielt vom Dienst, bevor er den Plan vorbereitet, den Auftrag beginnt
+oder im Squarespace-Editor schreibt. Die Seitenrevision, der Inhalt und der serverseitige Beleg der
+Endfreigabe müssen zur bestätigten Fassung passen. Die Prüfung gilt auch beim Fortsetzen eines
+deaktivierten Entwurfs und vor dem Speicherklick.
+
+Ändert ein anderer Arbeitsplatz die Seite, hält die Übernahme beim nächsten Schreibschritt an.
+Nach einem begonnenen Schreibversuch bleibt der Ausgang im Journal als ungeklärt erhalten.
+**Entwurf in Squarespace prüfen** dient weiterhin der Rückprüfung eines bereits gebundenen
+Speichervorgangs. Die Prüfung kann dessen Ergebnis lesen und mit dem ursprünglichen Auftrag
+vergleichen. Ein neuer Schreibauftrag braucht die aktuelle bestätigte Freigabe.
+
+Am 21. November 2026 bestätigten zwei getrennte Explorer-Profile am isolierten HTTP-Projektdienst
+diesen Ablauf. Geprüft wurden eine noch nicht abgeglichene Freigabe sowie Änderungen vor der
+Auftragserstellung, vor dem Öffnen des CMS, vor dem ersten und während des Schreibvorgangs.
+Der gestoppte Schreibversuch blieb mit seinem ungeklärten Ausgang erhalten. 314 Artseitenfälle
+und 62 API-Integrationsfälle bestanden mit Testdaten und einem simulierten CMS-Adapter.
+
+Der Desktopstart mit fest angegebener Adresse bleibt verfügbar:
+
+```powershell
+npm.cmd run species:desktop -- --squarespace-pilot-path=/wildlife/zielbereich/art-slug
+```
+
+Der Parameter gilt beim frischen Start des Explorers. Eine bereits laufende Instanz muss dazu
+regulär geschlossen sein. Beim Start wird keine Squarespace-Seite geöffnet oder bearbeitet.
+In der Website-Vorbereitung bleibt die ausdrückliche Übernahme der intern geprüften Fassung
+erforderlich. Die Adressprüfung, Anlage und Rückprüfung akzeptieren nur die angegebene Adresse.
+Die reguläre Bildtextübernahme verwendet ihren bestehenden Ablauf.
+
+Die POST-Aktionen nehmen ausschließlich gespeicherte Bindungen entgegen.
 
 | Aktion | Eingabe |
 | --- | --- |
+| `select-squarespace-pilot` | `sourceScope,draftId,expectedRevision` |
 | `begin-cms-attempt` | `sourceScope,draftId,expectedRevision,planId,mutationId` |
 | `create-unpublished-page` | `sourceScope,draftId,attemptId,expectedStateRevision` |
+| `continue-squarespace-draft` | `sourceScope,draftId,attemptId,expectedStateRevision` |
 | `recheck-squarespace-save` | `sourceScope,draftId,attemptId,expectedStateRevision` |
 
 Der Renderer liefert weder Seitenplan, Dateipfad, freien Upload, Beobachtung, Rolle noch
@@ -181,8 +457,8 @@ und Codefelder bleiben ausdrücklich unbekannt. Ein Timeout liefert keine erfolg
 ein eventuell noch ausstehender DOM-Leser wird als solcher benannt. Der Beobachter ergänzt weder
 Solltexte aus dem Plan noch eine CMS-Erfolgsquittung und schaltet keine Anlegefähigkeit frei.
 
-Die Browsermethoden `checkNewTarget(path,options)`, `createUnpublishedPage(planPayload,options)`
-und `recheckUnpublishedPage(planPayload,options)` teilen die Squarespace-Anmeldung und dieselbe
+Die Browsermethoden `checkNewTarget(path,options)`, `createUnpublishedPage(planPayload,options)`,
+`continueUnpublishedPage(planPayload,options)` und `recheckUnpublishedPage(planPayload,options)` teilen die Squarespace-Anmeldung und dieselbe
 `activeJob`-Sperre mit den Bildtextübernahmen.
 Vor dem Journalstart läuft im reservierten Browserauftrag die ausschließlich lesende Drivermethode
 `prepareUnpublishedPage(webContents,plan,{signal})`. Sie erhält weder Schreibhook noch Medienleser,
@@ -221,6 +497,23 @@ den Dispatch erst innerhalb des reservierten Browserauftrags. `assertCurrent` pr
 persönliche Bindung; `readMedia(assetId)` liefert nur die tatsächlich gebundenen geprüften Galeriebytes.
 Unmittelbar vor Dispatch prüft der Kern außerdem die wirklichen Medienbytes und die aktuelle
 Artgrundlage erneut. Eine seit Plan-/Versuchsvorbereitung geänderte Datei belässt den Auftrag vorbereitet.
+Bei der Squarespace-Artneuanlage prüft der Browseradapter vor dem Schreibbeginn auch den Umfang
+des Galerieblocks. Die Prüfung verwendet dieselbe Ausgabe wie das Speichern, einschließlich
+Bildtexten und Regionskachel. Bei zu langem Inhalt nennt der Explorer die betroffenen Felder.
+Ein ausdrücklich bestätigt fehlender Alternativtext bleibt von einem dekorativen Bild unterscheidbar.
+Die veröffentlichte Regionskachel kann ein so gewähltes Bild mit dem Regionsskript ab 1.0.1 verwenden.
+
+Der persönliche Auftrag merkt jede Fotoübergabe vor ihrem Start vor und speichert die bestätigte
+Squarespace-Bildkennung. **Squarespace-Entwurf fortsetzen** prüft die bereits zugeordnete Seite
+erneut auf Inhalt, Deaktivierung und öffentliche Nichterreichbarkeit. Bei einem begonnenen Upload
+sucht der Explorer nach dem eindeutigen Dateinamen und vergleicht Größe, Format und Prüfsumme
+mit dem Original. Dann folgen die noch ausstehenden Fotos. Ist ein zuvor vorgemerkter Upload
+weiter unklar, hält der Auftrag an dieser Stelle an. Die Fotos im Auftrag erhalten ihre
+ursprüngliche Reihenfolge. Das Löschen oder Ersetzen eines Bibliotheksbildes bleibt eine eigene
+Entscheidung. Der Fortschritt gehört zur persönlichen Journalsicherung und wird beim
+Wiederherstellen mit der gespeicherten Freigabe geprüft. Ältere Aufträge ohne gespeicherten
+Bildfortschritt können nur über ihre bisherigen Seiten- und Speicherbelege geklärt werden.
+
 Der Driver liefert ausschließlich echte `readback`-/`mediaBindings`-Werte zurück. Erst der Kern
 berechnet daraus den bestätigten Abschluss. Ein Fehler nach Dispatch erhält bei weiter belegter
 persönlicher Bindung einen ungewissen Ausgang; ist diese nicht mehr prüfbar, bleibt der Schreibbeginn
@@ -1157,6 +1450,226 @@ Pixel. Die Übernahme des neuen Blocks im echten Squarespace-Editor ist noch abz
 **240/240** gezielte Browser-, Beobachtungs- und Rücklesefälle bestehen. Die vollständige Treiberprobe
 in beiden echten Ansichten folgt separat.
 
+Am **14. November** ersetzt die Bedienprobe im offenen Squarespace-HTML-Dialog den Standardtext
+direkt durch das Artmodul. Der Code stimmt im Feld überein. Nach dem Schließen des Dialogs zeigt der
+Editor das Modul ohne Standardabsatz. Dieser erste Versuch wurde verworfen. Auf demselben
+deaktivierten Prüfentwurf wurden anschließend der neutrale Text und die zwei vorhandenen Prüfbilder
+mit ihren getrennten Alternativ- und Bildtexten einmal gespeichert. Die Seitenverwaltung wurde neu
+geladen und der Editor erneut geöffnet. Seitenkennung, Abschnittsfolge, Text, Bildreihenfolge und
+Deaktivierung sind bestätigt. Die öffentliche Prüfadresse ist weiterhin nicht erreichbar. Der
+private Nachweis heißt `cms-draft-saved-manual-20261114.jpg`. Dieser gespeicherte Vergleichsentwurf
+enthält die Prüfgalerie und den Text. Der vollständige automatische Lauf bleibt offen und braucht
+erneut einen eindeutig leeren Prüfentwurf.
+
+Die Bedienprobe zeigt bei breitem Raster einen nur 224 Pixel breiten Galerieblock. Die lokale
+Rückleseprüfung verlangt für mindestens zwei Bilder einen Galerieblock mit Platz für zwei Spalten,
+wenn das gemessene Fluid-Engine-Raster die dafür benötigte Breite anbietet. Der Grenzwert ergibt
+sich aus den 14 rem je Spalte und 1 rem Abstand der bestehenden Galerievorlage. Schmale Ansichten
+dürfen eine Spalte verwenden. Die Prüfung schützt den Speicherschritt und das Wiederöffnen.
+
+Die anschließende Bedienprobe verbreitert den Block über den rechten Squarespace-Anfasser auf
+rund 636 Pixel. Bei Desktopbreite stehen beide Bilder nebeneinander. Bei 413 Pixel mobiler
+Vorschaubreite stehen sie untereinander und füllen die 362 Pixel breite Galerie. Anschließend
+wurde die Größenänderung verworfen und der unveränderte deaktivierte Entwurf bestätigt. Der
+private Nachweis heißt `cms-draft-gallery-width-20261114.jpg`.
+
+Der Explorer verbreitert lokal einen für diesen Auftrag neu platzierten Galerieblock mit mindestens
+zwei Bildern. Der Treiber bindet den rechten Größenanfasser und ein freies Rasterspaltenende an den
+ausgewählten Block. Er bestätigt nach dem Ziehen die Mindestbreite, den linken und oberen
+Ankerpunkt und die unveränderte Position der vorherigen Blöcke. Eine fehlgeschlagene Änderung wird
+vor der Inhaltseingabe abgefangen. Die lokale Probe deckt die unveränderte breite Galerie, genau
+einen Ziehvorgang, einen verschobenen Nachbarblock und einen Zug ohne Größenänderung ab. Die
+vollständige automatische Übernahme mit diesem Treiber steht im echten Editor noch aus.
+
+Die gerenderte Electron-Probe verwendet ein isoliertes Testprofil mit lokaler HTML-Struktur.
+Bei 390 und 413 Pixeln bestätigt sie die einspaltige Galerie. Bei 820, 1.219 und 2.545 Pixeln
+bestätigt sie den rechten Ziehpunkt und das freie Rasterziel für den schmalen Block sowie die
+zweispaltige Anordnung im verbreiterten Zustand. Die Rückleseprüfung wertet zusätzlich die
+gerenderten Positionen der ersten beiden Bilderrahmen aus. Ein Teststil, der bei passender
+Blockbreite trotzdem beide Bilder übereinander anordnet, verhindert in allen drei breiten
+Ansichten einen bestätigten Rücklesebefund. In dieser Probe wird die Zielbreite durch das
+Test-HTML vorgegeben. Die echte Ziehprobe und der automatische Speichernachweis bleiben getrennt.
+
+Der weitere Nachlauf prüft auch Galerien mit mehreren Reihen. Vor dem Speichern und nach dem
+Wiederöffnen bestätigt der Explorer, dass alle Bilder geladen sind, ihre Zeilen in der vorgesehenen
+Reihenfolge liegen und kein Bild, Bildtext oder Urheberhinweis durch den Galerieblock oder einen
+beschneidenden Container abgeschnitten wird. Bei noch ladenden Bildern wartet die Rückleseprüfung
+innerhalb der bestehenden Prüffrist. Ein endgültiger Ladefehler verhindert die Bestätigung.
+Die gerenderte Probe mit drei eingebetteten Bildern bestätigt bei 390 und 413 Pixeln eine Spalte
+und bei 820, 1.219 und 2.545 Pixeln zwei Spalten. In allen drei breiten Ansichten erkennt sie eine
+absichtlich abgeschnittene zweite Reihe. Die lokale Gegenprobe erfasst zusätzlich eine aus dem
+sichtbaren Bereich ragende Bildtextzeile bei weiterhin vollständig gemessenem Textfeld.
+
+Liegt der rechte Anfasser des neu angelegten Galerieblocks außerhalb des sichtbaren Ausschnitts,
+scrollt der Explorer den eindeutig gebundenen Block einmal ins Sichtfeld. Vor dem Ziehen liest
+er die Blockpositionen und beide Klickpunkte erneut. Verschiebt sich beim Scrollen das eigentliche
+Rasterlayout, erfolgt kein Ziehen und kein Speicherklick. Die gerenderte Probe platziert den
+Galerieblock mehr als eine Fensterhöhe unterhalb des sichtbaren Bereichs. Bei 820, 1.219 und 2.545
+Pixeln wird der Anfasser nach dem Scrollen erreicht. Die Position im Raster bleibt unverändert.
+
+Bei der vertikalen Anordnung neuer Blöcke kann auch die freie Position unter dem vorherigen
+Block außerhalb des Ausschnitts liegen. Der Treiber bringt Start und Ziel mit einer Scrollbewegung
+in dasselbe sichtbare Fenster, wenn beide Punkte dort Platz haben. Er misst den vorgesehenen
+Rasterweg danach erneut. Ein veränderter Weg stoppt die Übernahme, bevor der Block gezogen oder
+gespeichert wird. Die gerenderte Probe bestätigt bei 820, 1.219 und 2.545 Pixeln die Verschiebung des
+sichtbaren Ausschnitts um 440 Pixel und denselben Ziehweg von 150 Pixeln.
+
+Die Layoutprüfung betrachtet auch die gerenderten Zeilen von Absätzen und Listeneinträgen sowie
+eingebettete Kartenbilder. Ein Block kann mehr Platz benötigen, sobald Squarespace den Text umbricht
+oder ein Kartenbild rendert. Der Explorer berücksichtigt das tatsächliche Ende des Inhalts bei
+der Prüfung zum nächsten Block und erkennt Zeilen, die ein übergeordneter Container abschneidet.
+Die Bestätigung verwendet zwei übereinstimmende Messungen vor dem Speichern und beim Wiederöffnen.
+Sie erfasst bereits gerenderte Kartenbilder, ohne die fachliche Verfügbarkeit der Karte zu bestätigen.
+
+Der Explorer prüft auch das tatsächliche Ende der Fotogalerie gegen den nächsten Block und das
+Ende des Squarespace-Rasters. Dadurch erkennt er Galerien, die aus einem zu kurzen Rasterblock
+herausragen, obwohl zwischen den gebuchten Rasterblöcken Platz angezeigt wird. Die lokale
+Chromium-Probe mit drei Bildern bestätigt den Prüfstopp bei 390, 413, 820, 1.219 und 2.544 Pixeln.
+Mit ausreichendem Abstand zum nächsten Block besteht dieselbe Galerie alle fünf Prüfungen.
+Die Seitenverwaltung zeigte den vorhandenen Entwurf `FN Artseitenentwurf 6033…` weiterhin leer
+und deaktiviert. Die manuelle Anlage ist im Prüfbeleg dokumentiert. Im lokalen Explorer-Journal
+fehlt der zugehörige Anlageauftrag. Der automatische Ablauf erwartet einen eigenen gespeicherten
+Auftrag mit eindeutig zugeordneter Seite.
+
+Am 14. November wurde die Zielprüfung, der gespeicherte Anlageauftrag und die tatsächliche Anlage
+einer neuen, unverlinkten Prüfseite über den Explorer bestätigt. Beim Deaktivieren stoppte der Treiber
+vor jeder Inhaltseingabe: Squarespace stellt den eigentlichen Schalter als transparentes,
+ein Pixel großes Eingabefeld innerhalb seines sichtbaren Labels dar. Der Treiber verwendet jetzt die
+Mitte des eindeutig zugeordneten Labels und verwirft verdeckte Treffer, fremde Schalter sowie
+andere interaktive Elemente innerhalb des Labels. Ein deaktiviertes Eingabefeld bleibt gesperrt.
+
+Der neue Entwurf `FN Artseitenentwurf 8e5d9865…` wurde in Squarespace deaktiviert. Die neu geöffnete
+Vorschau bestätigt **Deaktiviert** und **Leere Seite**. Die öffentliche Adresse des Entwurfs antwortet
+ohne Anmeldung mit HTTP 404. Die Korrektur des Schalters ist lokal getestet. Der gespeicherte
+Anlageversuch ist unbestätigt und bleibt gegen erneute Anlage gesperrt. Für die noch offene
+Inhaltsabnahme muss der vorhandene Entwurf über seine eindeutige Seitenbindung weitergeführt werden.
+Der private Prüfbeleg liegt unter `data/website/checks/squarespace-explorer-draft-20261114/` und
+enthält das Ablaufprotokoll, die SQLite-Kopien des isolierten Versuchs, Prüfsummen und die
+deaktivierte Vorschau. Der geplante Zielpfad lautet
+`/wildlife/heimische-tierwelt/fn-artseitenpruefung-29d2cd8d`. Der Entwurf liegt bis zur Fortsetzung
+unter seiner neutralen Adresse. Felix hat die Squarespace-Entwicklung am 14. November pausiert.
+
+Felix hat die Squarespace-Arbeit am 15. November wieder aufgenommen. **Squarespace-Entwurf
+fortsetzen** steht im lokalen Pilotbetrieb bei einem offenen Versuch ohne Speicherbindung zur
+Verfügung. Der Explorer ordnet den neutralen Titel und die Adresse aus dem ursprünglichen Versuch
+der geladenen Seitenkennung zu. Der Inhalt muss leer, die Seite gespeichert deaktiviert und
+öffentlich unerreichbar sein. Vor dem ersten Schreibschritt prüft der Explorer die Freigabe samt
+Fassung und Medien erneut und vermerkt die Seitenkennung einmalig im selben Auftrag.
+Die ursprüngliche Quittung bleibt bei der Fortsetzung erhalten. Sobald die Speicherbindung
+vorliegt, kann die lesende Rückprüfung den Ausgang nach einem Abbruch klären.
+
+Die Bedienprobe am 15. November hat die vorherige Prüfseite an ihrer bestehenden Seitenkennung
+`6af877d597ec173939531b2b` erneut erkannt und Titel sowie Zieladresse gespeichert. Die
+Squarespace-Nachprüfung bestätigte dieselbe Seitenkennung, **Deaktiviert**, **Leere Seite** und
+öffentlich HTTP 404 am Zielpfad. Der Inhaltslauf hielt bei `confirm-added-block` an. Das
+Speichern von Seiteninhalten und die anschließende Rücklesung sind damit noch offen. Im
+persönlichen Prüfjournal bleibt die Fortsetzung mit Seitenkennung und ursprünglicher Quittung
+erhalten. Eine Wiederaufnahme an der bereits zugewiesenen Adresse prüft vor dem Schreiben
+dieselbe Seitenkennung und den gespeicherten deaktivierten Zustand erneut. Der private Prüfbeleg liegt unter
+`data/website/checks/squarespace-explorer-continuation-20261115/`.
+
+Im nächsten Lauf bestätigte der Explorer zwei neutrale Prüfbilder in der Squarespace-Medienbibliothek.
+Squarespace meldete einen eingefügten Textblock vor einem vorhandenen Codeblock. Der Explorer erkennt
+den Zuwachs jetzt über die neue Blockkennung und prüft die physische Reihenfolge gesondert. Die öffentliche
+Bindungsprüfung bestätigt die Identität der Elternseite und die Nichterreichbarkeit des Entwurfs.
+Sie berücksichtigt die gemessene Elternseite mit rund 10,8 MB und wiederholt einen vorübergehend
+fehlgeschlagenen Abruf einmal. Bei nachgewiesener Abweichung hält sie an.
+
+Die native Nachprobe bestätigte drei tatsächliche Blockklicks. Der zweite Block belegt das
+Raster bis zur achten und letzten Zeile. Beim dritten Block liegt das berechnete Ziel unterhalb
+des vorhandenen Rasters. Der Ablauf hält vor dem Speichern an. Die Messung und die
+bestätigten nativen Klicks sind im privaten Prüfbeleg unter `native-layout/` abgelegt.
+Die Nachprobe innerhalb desselben Abschnitts bestätigte keinen eindeutigen Trefferpunkt unter dem
+Raster. Der reguläre Chrome-Editor zeigte beim erneuten Öffnen zwar die Bearbeitungsansicht, lud
+aber die Abschnittssteuerung während dieser Probe nicht. Der Lauf endete vor dem Speichern.
+
+Im nächsten Chrome-Gegenversuch wurde die Zeilenzahl des echten Prüfabschnitts über
+**Abschnitt bearbeiten** von acht auf elf erhöht. Das berechnete CSS-Raster hatte danach elf
+Zeilen. Die Browserprobe wurde ohne Speichern beendet. Der automatische Treiber berechnet
+den benötigten Zuwachs anhand der Unterkante des ganzen zu verschiebenden Blocks und bedient
+das gebundene Zahlenfeld. Abschnitts- und Blockkennungen, Rastermaße und bisherige Positionen
+werden vor dem eigentlichen Blockzug erneut geprüft. Ein bereits begonnener Zeileneingriff
+wird bei unklarem Ausgang im selben Versuch nicht wiederholt.
+Der Explorer reserviert Zeilen für die geplanten Text- und Codeblöcke bereits im leeren
+Abschnitt. Damit ist der Abschnittsdialog erreichbar, bevor Squarespace seine Steuerung
+für die Blockauswahl ausblendet. Der echte Durchlauf mit der Reservierung und beiden
+Uploads erreichte danach die Platzierung des ersten überlappenden Blocks.
+
+Eine weitere Browserprobe bestätigte 30 Rasterzeilen und einen Verschiebegriff direkt auf dem
+ausgewählten Rasterblock. Der Explorer erlaubt dort einen sichtbaren Treffer mit Verschiebecursor
+nur für genau den neu angelegten Block. Textfelder, Bedienknöpfe und Größenanfasser lösen darüber
+keine Verschiebung aus. Die Messblöcke wurden verworfen. Der gespeicherte Entwurf blieb deaktiviert
+und leer.
+
+Der folgende Explorer-Lauf bestätigte erneut beide Uploads und die nativen Ziehbewegungen für
+den zweiten und dritten Block. Die Seite wurde nicht gespeichert, da das Ziel für den vierten
+Block verdeckt war. Der Treiber prüft für jede mögliche Griffposition nun auch das zugehörige
+Ziel und verwendet nur eine bestätigte Kombination innerhalb desselben Abschnitts.
+
+Das Freilegen eines verdeckten unteren Zielpunkts hat danach die automatische Platzierung
+der ersten vier Blöcke ermöglicht. Für den längeren Weg zum Galerieblock kann der Explorer
+jetzt einen sichtbaren Zwischenpunkt verwenden. Vor einem weiteren Zug bestätigt er den
+tatsächlichen Versatz um ganze Rasterzeilen und prüft die übrigen Blöcke erneut. Der lokale
+Test bestätigt auch den Abbruch ohne zweiten Zug, wenn der erste Zug keinen Versatz bewirkt.
+Danach bestätigte ein nativer Layoutlauf alle fünf Blöcke und die beiden Teilbewegungen des
+Galerieblocks. Der Messlauf hielt vor dem Einfügen von Inhalten an. Der Beleg liegt unter
+`native-layout/all-five-blocks-placed.log`.
+
+Im kombinierten Lauf ragte die tatsächliche erste Überschriftenzeile rund vier Pixel über
+die obere Rasterkante. Der bereits befüllte Textblock war zudem höher als der Platzhalter.
+Der native Entwurf lässt deshalb oberhalb des ersten Blocks eine Zeile frei. Jeder platzierte
+Block wird befüllt und erneut gemessen, bevor der nächste Block folgt. Die Prüfung auf
+abgeschnittene Inhalte und überlappende Blöcke bleibt vor dem Speichern maßgeblich.
+
+Der kombinierte Lauf dokumentierte anschließend alle fünf befüllten Blöcke vor dem Speichern.
+Nach dem Neuladen der Squarespace-Seitenverwaltung zeigte derselbe deaktivierte Entwurf den
+Prüftext und die Bilder in den Positionen 1 und 2 mit geladenen Bilddateien und Beschriftung.
+Squarespace führt in dieser Vorschau die FN-Module aus. Die Strukturerkennung berücksichtigt
+deshalb auch deren gerenderte Platzhalter. Die genaue Quelltextprüfung erfolgt weiterhin im
+nativen Code-Dialog. Der gesicherte Speicherauftrag liegt unter `native-layout/saved-draft-journal.sqlite`.
+
+Die anschließende Explorer-Rückprüfung bestätigte denselben Auftrag und dieselbe Seitenkennung,
+den gespeicherten Text, beide Funktionsblöcke, die zwei geladenen Galeriebilder in der geplanten
+Reihenfolge und die Deaktivierung einschließlich der öffentlichen HTTP-404-Prüfung. Die
+gespeicherte Vorschau liefert die Textinhalte auch dann, wenn der Editor seine Rich-Text-Felder
+noch lädt. Die Galerie kann in der schmalen Vorschau einspaltig sein. Bildfolge, Bildtexte und
+vollständige Darstellung bleiben geprüft. Der Abschlussbeleg `native-layout/confirmed-readback.json`
+enthält `saved-unpublished` und zwei verifizierte Bilder. Während der Rückprüfung wurde in
+Squarespace ausschließlich gelesen.
+
+Am 21. November wurden der gespeicherte Versuch, die versiegelte Planung und die Quittung
+aus `native-layout/confirmed-recheck-journal.sqlite` lesend mit der aktuellen Prüfung verglichen.
+Auftrag, Seitenkennung, wieder geöffnete deaktivierte Seite, Texte und beide Bildpositionen
+stimmen überein. Der historische neutrale Auftrag enthält keine Festlegung für Titelbild oder
+Regionskachel. Diese beiden Bildrollen mit Fokus, eine große Galerie und die Kachel nach
+ausdrücklicher Veröffentlichung gehören zum noch offenen Praxistest im persönlich angemeldeten
+Squarespace-Editor.
+
+Ein kombinierter Explorer-Lauf bestätigte beide neutralen Uploads in der Medienbibliothek.
+Die Bibliothek verwendet eine eigene Bereitschaftsprüfung vor der Dateiübergabe. Das Zeitbudget
+für Suche, Upload und Bestätigung beginnt erst nach dem bestätigten Start. Die getrennte
+öffentliche Prüfung des Zielpfads behält Identität, Größenbegrenzung und den einen begrenzten
+Wiederholungsversuch bei. Dabei wird nur der vorübergehend fehlgeschlagene Abruf wiederholt. Bei
+der Wiederaufnahme eines bereits zugewiesenen Entwurfs verwendet der Upload den unmittelbar zuvor
+geprüften öffentlichen Zustand. Vor dem Öffnen zur Inhaltsbearbeitung folgen eine erneute öffentliche
+Prüfung und ein frischer Nachweis der gespeicherten Deaktivierung.
+
+Das Schließen des getrennten Bibliotheksfensters hat ein eigenes Zeitlimit. Eine Schließsperre
+darf nur nach bestätigtem Upload und für das unveränderte Bibliotheksfenster mit weiterhin gebundenem
+Editor aufgelöst werden. Bei einem abgebrochenen Upload bleibt die ursprüngliche Fehlermeldung sichtbar.
+Falls beim ersten Öffnen des leeren Editors die Editorwerkzeuge fehlen, kann der Treiber
+die Verwaltungsansicht einmal frisch laden und dieselbe weiterhin leere, gespeicherte und
+deaktivierte Seite erneut binden. Bereits bestätigte Bibliothekseinträge bleiben für
+diesen Lauf verfügbar. Die Wiederaufnahme findet vor allen Änderungen am Seiteninhalt statt.
+
+Unmittelbar nach der letzten Prüfung der Freigaberechte gleicht der Treiber den Inhalt erneut
+mit der freigegebenen Fassung ab und misst die Speicherschaltfläche nochmals. Nach dem Speichern
+bindet er das Verlassen und Wiederöffnen des Editors an dieselbe Squarespace-Seitenkennung.
+Eine noch ladende Vorschau darf geöffnet werden, sobald der benannte Vorschaurahmen eindeutig
+leer ist. Die geladene Seite muss danach dieselbe Kennung tragen. Die automatisierten Gegenproben
+decken geänderte Inhalte, einen verschobenen Speichern-Knopf und eine fremde Seitenkennung bei
+gleicher Adresse ab.
+
 Der bisherige Anschluss besteht mit **71/71 gezielten Journal-/Browserfällen**, **252/252 Artseitenfällen**
 und **74/74 Galerie-/HTTP-Integrationsfällen** ohne Skips. Im ersten breiten Lauf verhindert die
 eingeschränkte Ausführung das Anlegen eines eigenen Test-Hardlinks. Der reguläre Windows-Nachlauf
@@ -1263,7 +1776,7 @@ und öffentliche FN-Bereitstellung sind keine Voraussetzung für diese interne V
 Objektstände. Service-UUIDs und lokale Seiteninhaltshashes bleiben getrennt. Der Beleg ist strukturell;
 er erteilt weder Berechtigung noch Freigabe. `species-editorial-adoption.mjs` berechnet den vollständigen
 Record-2-Kandidaten aus diesen Quellen. Dabei ändern sich ausschließlich Datensatzversion und
-Redaktion; Originalfelder, Taxonomiebindungen und normale Artdateien bleiben erhalten. Die geschützte
+Redaktion. Originalfelder, Taxonomiebindungen und normale Artdateien bleiben erhalten. Die geschützte
 Page-Quellbindung bleibt bei einem reinen Redaktionsupgrade identisch.
 
 Die vorhandene Servertransaktion unterstützt jetzt den ausdrücklichen `page-editorial-adoption`-Zweck
@@ -1279,6 +1792,36 @@ Grunddatenänderungen werden davon abhängig vorgemerkt. Es entsteht keine zusä
 Jede Übernahme erzeugt zunächst einen unfreigegebenen Artentwurf. Die bisherige freigegebene Leserfassung
 bleibt erhalten. Der vierfeldrige Grunddatenvergleich darf einen redaktionellen Konflikt nicht auflösen;
 dafür muss die Seitenübernahme auf der aktuellen Grundlage neu geprüft werden.
+
+### Abweichende Rubriktexte vergleichen
+
+Beim Abruf für **Öffentliche Artseite einlesen** bestätigt der Explorer die direkte öffentliche
+Antwort, kanonische URL und eindeutige Squarespace-Seitenkennung. Fehlt die Art noch in der Sitemap,
+prüft der Explorer zusätzlich ihren eindeutigen öffentlichen Link aus der Regionsübersicht.
+Bei vorübergehend unvollständiger Prüfung bleiben zuvor bestätigte Links in der Artansicht sichtbar.
+Eine Anmeldeseite oder ein Indexierungsausschluss hält den Import an. Die Seitenkennung gehört zum
+Vergleich, damit eine unter derselben Adresse ersetzte Seite eine neue Vorschau braucht. Eine
+Regionskachel aus der öffentlichen Übersicht wird bei eindeutiger Zuordnung übernommen.
+
+Nach **Öffentliche Artseite einlesen** und dem Seitenabgleich öffnet **In Artbestand übernehmen**
+den Vergleich mit den direkt im gemeinsamen Bestand gepflegten Rubriken. Weichen die Texte einer
+aktiven Rubrik ab, wählt die Redaktion **Text im Artbestand beibehalten** oder **Text aus
+Artseitenentwurf übernehmen**. Die Auswahl gilt pro Rubrik. Bei der Wahl des Artseitentexts bleiben
+seine Absätze, Listen, Zwischenüberschriften und Quellen erhalten. **In Vorbereitung**, **Nicht
+relevant** und **Fehlt** behalten ihren Status und ihren hinterlegten Text.
+
+Nur die bestätigten Entscheidungen gelangen zusammen mit dem genauen Art- und Seitenstand in die
+Warteschlange. Der Dienst prüft die Bindung beim Abgleich erneut. Eine zwischenzeitlich geänderte
+Fassung braucht einen neuen Vergleich. Bei einer konkurrierenden Übernahme öffnet **Serverfassung
+beibehalten** eine eigene Vorschau. Nach Bestätigung bleiben die aktuelle Artfassung und der
+Verlauf erhalten. Anschließend kann die Redaktion die Übernahme mit der aktuellen Art neu prüfen.
+Die bisherige Leserfreigabe bleibt bis zur ausdrücklichen Freigabe des neuen Artentwurfs wirksam.
+
+Der Projektdienst meldet die Unterstützung über `pageEditorialRubricChoices: 1`. Ältere Dienste
+können den Unterschied anzeigen. Die Auswahl und der Versand eines bereits vorgemerkten Auftrags
+mit Rubrikentscheidungen setzen den aktualisierten Dienst voraus. Historische Übernahmebelege der
+Version 1 bleiben lesbar. Frühere Desktopversionen brauchen für Sicherungen mit einem noch
+vorgemerkten Beleg der Version 2 ebenfalls ein Update.
 
 **Prüfung am 1. November:** Der gemeinsame Abgleichslauf umfasst 494 Fälle: 490 bestanden,
 drei neue Testfixtures waren zu korrigieren, eine Verknüpfungsfixture war zunächst durch die
@@ -1384,5 +1927,7 @@ aktuelle Struktur geprüft. Ein wiederholter identischer Startauftrag liefert au
 vorhandene Journalquittung zurück; er startet keine zweite externe Bearbeitung.
 Bei einer früheren Browserprobe wurde eine eigene leere Seite angelegt und vor der Inhaltseingabe
 deaktiviert. Auch die neutrale Textbearbeitung mit anschließendem Speichern ist beobachtet.
-Die durchgehende automatische Abnahme mit Upload und Rücklesung im echten Editor steht weiterhin aus.
-`targetAuthority` bleibt im normalen Exploreranschluss bis zur vollständigen Treiberprüfung offen.
+Der spätere bestätigte Editorlauf mit Upload, Speichern und erneutem Öffnen ist im Abschnitt
+zum persönlichen Squarespace-Browser dokumentiert. `targetAuthority` ist für den adressgebundenen
+Desktop-Prüfstart angeschlossen. Die reguläre Freigabe folgt auf die dort abgegrenzte Abnahme
+des vollständigen heutigen Ablaufs.

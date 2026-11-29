@@ -308,6 +308,25 @@ test("renderer disables old admin and password forms after local mode loss while
   editing = true; h.controller.editingModeChanged(); assert.ok(h.findButton("Rechteänderung bestätigen"));
 });
 
+test("renderer preselects Benutzer on new accounts and preserves an existing publication role", async () => {
+  const seed = rendererSeed(); seed.permissions.canManageUsers = true;
+  seed.users = [{ id: "existing", username: "editor", displayName: "Redaktion", role: "publisher", version: 1 }];
+  const h = await renderer(seed);
+  try {
+    h.api.createUser = async (input) => { h.calls.push(["createUser", input.role]); return {}; };
+    const form = h.findButton("Person anlegen").parentElement;
+    const select = all(form).find((node) => node.tagName === "SELECT");
+    assert.deepEqual(select.children.map((option) => [option.value, option.textContent]),
+      [["reader", "Benutzer"], ["contributor", "Mitarbeiter"], ["admin", "Admin"]]);
+    assert.equal(select.value, "reader");
+    const currentRole = h.findInput("Benutzerstufe");
+    assert.equal(currentRole.value, "publisher");
+    assert.ok(currentRole.children.some((option) => option.value === "publisher"));
+    await form.emit("submit"); await settled();
+    assert.deepEqual(h.calls, [["createUser", "reader"]]);
+  } finally { h.controller.destroy(); }
+});
+
 test("renderer confirms the named person and exact rights and stops if the proposed rights change", async () => {
   let release;
   const seed = rendererSeed(); seed.permissions.canManageUsers = true;
@@ -317,13 +336,13 @@ test("renderer confirms the named person and exact rights and stops if the propo
   const role = h.findInput("Benutzerstufe"), button = h.findButton("Rechteänderung bestätigen");
   role.value = "contributor"; await role.emit("change");
   const first = button.emit("click");
-  assert.match(h.confirmations[0].message, /Testperson.*Mitarbeit/);
+  assert.match(h.confirmations[0].message, /Testperson.*Mitarbeiter/);
   role.value = "admin"; await role.emit("change");
   release(true); await first;
   assert.deepEqual(h.calls, []);
   assert.match(h.root.textContent, /ausgewählten Rechte.*erneut/);
   const second = button.emit("click");
-  assert.match(h.confirmations[1].message, /Testperson.*Administration/);
+  assert.match(h.confirmations[1].message, /Testperson.*„Admin“/);
   release(true); await second;
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls)), [["updateUser", "target", { expectedVersion: 1, role: "admin", blocked: false }]]);
 });
@@ -459,7 +478,7 @@ test("vollständige Art-Arbeitsdatensätze und ihre Konflikte werden nicht durch
   seed.conflicts = [{ id: "record-conflict", kind: "species", objectId: "fixture-owl", base: data, current: data, proposed: data }];
   const h = await renderer(seed); await h.controller.select("species", "fixture-owl");
   assert.match(h.root.textContent, /Art · Testkauz/); assert.match(h.root.textContent, /Strix fixture/);
-  assert.match(h.root.textContent, /Artbestand → Gemeinsames Projekt in der normalen Artenansicht/);
+  assert.match(h.root.textContent, /Diese Art im Artbestand öffnen/);
   for (const label of ["Entwurf lokal speichern", "Aktuelle Version intern freigeben", "Serverfassung wählen", "Fassungen zusammenführen"]) {
     assert.equal(h.findButton(label), undefined);
   }
@@ -476,7 +495,7 @@ test("the project panel opens typed conflicts in their own review and preserves 
     setProjectState: (state) => projectStates.push(state.status.user.id), hasUnsavedChanges: () => dirty, get busy() { return busy; },
     reset: () => { if (busy) return false; dirty = false; resets++; return true; }, destroy: () => { destroyed++; },
   }; } });
-  await h.findButton("Grunddaten vergleichen").emit("click"); assert.deepEqual(opened, ["typed-conflict-id"]);
+  await h.findButton("Artfassungen vergleichen").emit("click"); assert.deepEqual(opened, ["typed-conflict-id"]);
   dirty = true; options.onDirtyChange(true); assert.equal(h.controller.hasUnsavedChanges(), true);
   await h.controller.refresh(); assert.equal(options.root.textContent, "Preserved conflict choices"); assert.equal(resets, 0);
   busy = true; options.onDirtyChange(true); assert.equal(h.controller.getState().busy, true);
@@ -497,7 +516,7 @@ test("shared-project setup permits read-mode login while preserving edit guards,
     addEventListener(name, callback, options) { assert.equal(options.once, true); windowHandlers.set(name, callback); } };
   context.window = context;
   vm.runInNewContext(await fs.readFile(fileURLToPath(new URL("../public/app-shared-project.js", import.meta.url)), "utf8"), context);
-  const { controller, importer: wiredImporter } = context.SpeciesExplorerSharedProject.setupSharedProject({
+  const { controller, importer: wiredImporter, openProjectSettings } = context.SpeciesExplorerSharedProject.setupSharedProject({
     fetchJson: async () => { reads++; return new Promise((resolve) => { release = resolve; }); }, confirmAction: async () => true,
     canEdit: () => editing,
     createDialogController(options) { dialogOptions = options; return { open() { dialogOpens++; return dialogAllowed; } }; },
@@ -512,9 +531,12 @@ test("shared-project setup permits read-mode login while preserving edit guards,
   editing = true; dialogAllowed = false; await nodes.get("#shared-project-open").emit("click");
   controller.editingModeChanged();
   assert.equal(reads, 1, "a refused dialog open does not load the project");
-  dialogAllowed = true; await nodes.get("#shared-project-open").emit("click");
+  let focusRestored = false;
+  dialogAllowed = true; openProjectSettings({ focus() { focusRestored = true; } });
   assert.equal(reads, 2); assert.equal(imported, 1); assert.equal(dialogOptions.beforeClose(), false);
   release(rendererSeed()); await settled(); assert.equal(imported, 2); assert.equal(dialogOptions.beforeClose(), undefined);
+  dialogOptions.afterClose();
+  assert.equal(focusRestored, true, "closing the project dialog restores focus to the direct login action");
   await controller.select("species", "fixture-owl");
   const text = all(root).find((node) => node.tagName === "LABEL" && node._text === "Fachtext").children[0];
   text.value = "Unsent private form input"; await text.emit("input");
@@ -524,6 +546,44 @@ test("shared-project setup permits read-mode login while preserving edit guards,
   assert.equal(refreshedText.value, "Unsent private form input"); assert.equal(controller.hasUnsavedChanges(), true);
   windowHandlers.get("pagehide")();
   assert.equal(destroyed, 1); assert.equal(controller.getState().stopped, true);
+});
+
+test("the project login offers a direct read-only entry to the shared catalog after permission is confirmed", async () => {
+  const seed = rendererSeed();
+  let stored = { ...seed, status: { connection: "disconnected" }, permissions: {}, objects: [] };
+  const nodes = new Map(["root", "dialog", "close", "import-root", "open"].map(id => [`#shared-project-${id}`, new Element("div")]));
+  const events = [], requests = [];
+  const document = { createElement: tag => new Element(tag), querySelector: selector => nodes.get(selector) };
+  const context = { document, URL, Date, addEventListener() {}, SpeciesExplorerSharedImport: {
+    createInitialProjectImportController: () => ({ refresh: async () => {}, destroy() {} }),
+  } };
+  context.window = context;
+  vm.runInNewContext(await fs.readFile(fileURLToPath(new URL("../public/app-shared-project.js", import.meta.url)), "utf8"), context);
+  const { controller } = context.SpeciesExplorerSharedProject.setupSharedProject({
+    documentImpl: document, canEdit: () => false,
+    createDialogController: () => ({ open: () => true, close: reason => { events.push(reason); return true; } }),
+    openSharedProject: async () => { events.push("catalog"); return true; },
+    fetchJson: async url => {
+      requests.push(url);
+      if (url.endsWith("/connect")) stored = seed;
+      return structuredClone(stored);
+    },
+  });
+  const root = nodes.get("#shared-project-root");
+  const button = all(root).find(node => node.tagName === "BUTTON" && node.textContent === "Zum Artbestand");
+  assert.equal(button.disabled, true);
+  await button.emit("click");
+  assert.deepEqual(events, []);
+  await nodes.get("#shared-project-open").emit("click");
+  await settled();
+  const form = all(root).find(node => node.tagName === "FORM");
+  await form.emit("submit");
+  await settled();
+  assert.equal(button.disabled, false);
+  await button.emit("click");
+  assert.deepEqual(events, ["open-shared-workspace", "catalog"]);
+  assert.deepEqual(requests, ["/api/shared-project", "/api/shared-project/connect"]);
+  controller.destroy();
 });
 
 async function importPanel(initial, { initialImportDelay = null, timers = { setTimeout, clearTimeout }, confirmImport = async () => true, prepareError = null } = {}) {
@@ -615,6 +675,29 @@ test("actual project panel enables import after first login in the already open 
     assert.equal(h.findImportButton("Übernahme zuerst prüfen").disabled, false);
     assert.doesNotMatch(h.importRoot.textContent, /bitte online mit Administration anmelden/);
     assert.equal(h.calls.filter(([url]) => url.startsWith("/api/shared-project/import/")).length, 0);
+  } finally { h.close(); }
+});
+
+test("full login over a read session restores the replaceable import plan before preparation", async () => {
+  const admin = rendererSeed();
+  admin.status.baseUrl = "https://fixture.example.org";
+  admin.permissions.canManageUsers = true;
+  const readSession = structuredClone(admin);
+  readSession.status.readOnlySession = true;
+  readSession.permissions.canManageUsers = false;
+  const h = await importPanel(readSession);
+  try {
+    const previous = { ...importPlan(admin), source: { kind: "public-catalog" }, canReplace: true };
+    h.importState({ available: true, busy: false, source: { kind: "working-records" }, plan: previous });
+    await h.importer.refresh();
+    h.replace(admin);
+    await h.findButton("Verbinden").parentElement.emit("submit"); await settled();
+    assert.match(h.importRoot.textContent, /Gespeicherter Plan: öffentlicher Anfangsbestand/);
+    await h.findImportButton("Übernahme zuerst prüfen").emit("click"); await settled();
+    assert.ok(h.confirmations.some(entry => entry.title === "Vorbereitung erneuern?"));
+    assert.deepEqual(h.calls.find(([url]) => url.endsWith("/import/prepare"))?.[2], {
+      releaseForReaders: false, replaceUnstartedPlanId: previous.planId,
+    });
   } finally { h.close(); }
 });
 
@@ -822,6 +905,49 @@ test("renderer clears login password before requests and never reflects an arbit
   assert.ok(!JSON.stringify(h.controller.getState()).includes("password"));
 });
 
+test("a rejected password login explains the rejection and keeps the form open over a working read session", async () => {
+  const seed = rendererSeed();
+  seed.status.readOnlySession = true;
+  seed.status.baseUrl = "https://project.example.org";
+  seed.status.user.username = "fixture@example.org";
+  const h = await renderer(seed), password = h.findInput("Passwort");
+  const form = password.parentElement.parentElement;
+  form.parentElement.open = true;
+  const username = h.findInput("Persönlicher Benutzername");
+  assert.equal(username.value, "fixture@example.org");
+  username.value = "other-fixture@example.org";
+  password.value = "synthetic rejected password";
+  h.api.connect = async () => { throw Object.assign(new Error("Server detail"), { code: "authentication_required" }); };
+  await form.emit("submit");
+  await settled();
+  assert.equal(form.parentElement.open, true);
+  assert.match(h.root.textContent, /Anmeldung fehlgeschlagen.*Passwort deines Projektkontos prüfen/);
+  assert.match(h.root.textContent, /Sitzung nur lesend/);
+  assert.equal(username.value, "other-fixture@example.org");
+  assert.equal(password.value, "");
+  h.controller.destroy();
+});
+
+test("renderer resumes the saved Windows session on start only for an opted-in device", async () => {
+  const seed = rendererSeed();
+  seed.status.connection = "offline";
+  seed.status.supportsDesktopRenewal = true;
+  const h = await renderer(seed);
+  try {
+    const remember = all(h.root).find(node => node.tagName === "INPUT" && node.type === "checkbox"
+      && node.parentElement.textContent === "Auf diesem Windows-PC angemeldet bleiben");
+    assert.equal(remember.parentElement.hidden, false);
+    assert.equal(remember.checked, false);
+    await h.controller.resumeDesktopSession();
+    assert.deepEqual(h.calls, []);
+    const saved = structuredClone(seed); saved.status.desktopRenewal = true;
+    h.replace(saved);
+    await h.controller.resumeDesktopSession();
+    assert.deepEqual(h.calls.map(([action]) => action), ["refresh"]);
+    assert.match(h.root.textContent, /mit der aktuellen Projektrolle erneuert/);
+  } finally { h.controller.destroy(); }
+});
+
 test("renderer rejects late snapshots after destruction and does not start network calls by construction", async () => {
   const h = await renderer(rendererSeed()); let release;
   h.api.snapshot = () => new Promise((resolve) => { release = resolve; });
@@ -877,4 +1003,44 @@ test("browser-only availability hint is visible and cannot submit a personal con
   const h = await renderer(seed);
   assert.ok(h.root.textContent.includes(seed.message)); assert.equal(h.findButton("Verbinden").disabled, true);
   await h.findButton("Verbinden").parentElement.emit("submit"); await settled(); assert.equal(h.calls.length, 0);
+});
+
+test("renderer explains incompatible editing, keeps read access and restores an open draft for the same sign-in", async () => {
+  const seed = rendererSeed(); seed.status.pending = 1;
+  const h = await renderer(seed);
+  try {
+    const { snapshot, refresh } = h.api;
+    await h.controller.select("species", "fixture-owl");
+    const field = h.findInput("Fachtext"); field.value = "Offene Eingabe vor dem Update"; await field.emit("input");
+    const blocked = structuredClone(seed);
+    blocked.status.editorUpdateRequired = true;
+    blocked.permissions = Object.fromEntries(Object.keys(seed.permissions).map((key) => [key, key === "canRead"]));
+    let syncAttempts = 0;
+    h.api.sync = async () => {
+      syncAttempts++;
+      h.replace(blocked);
+      throw Object.assign(new Error("Synthetic incompatible editor"), { code: "editor_update_required" });
+    };
+    await h.findButton("Lokale Änderungen abgleichen").emit("click"); await settled();
+    assert.match(h.root.textContent, /neuere Version des Arten-Explorers.*Gespeicherte Entwürfe bleiben erhalten/);
+    assert.doesNotMatch(h.root.textContent, /Melde dich erneut an|Sitzung nur lesend/);
+    assert.equal(h.findButton("Lokale Änderungen abgleichen").disabled, true);
+    assert.equal(h.findButton("Neue Art vorbereiten").disabled, true);
+    assert.equal(Boolean(h.findButton("Serverstand lesen").disabled), false);
+    assert.equal(h.findInput("Fachtext"), undefined);
+    assert.equal(h.controller.hasUnsavedChanges(), true);
+    await h.findButton("Lokale Änderungen abgleichen").emit("click"); await settled();
+    assert.equal(syncAttempts, 1, "Ein alter Klick sendet keinen zweiten Abgleich");
+
+    h.api.snapshot = h.api.refresh = async () => { throw Object.assign(new Error("Synthetic offline"), { code: "offline" }); };
+    await h.findButton("Serverstand lesen").emit("click"); await settled();
+    assert.match(h.root.textContent, /neuere Version des Arten-Explorers/);
+    assert.equal(h.findButton("Lokale Änderungen abgleichen").disabled, true);
+    h.api.snapshot = snapshot; h.api.refresh = refresh; h.replace(seed);
+    await h.findButton("Serverstand lesen").emit("click"); await settled();
+    assert.doesNotMatch(h.root.textContent, /neuere Version des Arten-Explorers/);
+    assert.equal(h.findInput("Fachtext").value, "Offene Eingabe vor dem Update");
+    assert.equal(h.controller.hasUnsavedChanges(), true);
+    assert.match(h.root.textContent, /1 lokale Änderung/);
+  } finally { h.controller.destroy(); }
 });

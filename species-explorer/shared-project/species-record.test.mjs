@@ -6,10 +6,11 @@ import { createSharedProjectHttp } from "./http.mjs";
 import { createSharedProjectClient, createMemoryCredentialStore } from "./client.mjs";
 import { validateCatalogSpecies } from "./catalog.mjs";
 import { validateEditableValues, sanitizeAssetName } from "../species-model.mjs";
-import { SPECIES_RECORD_TYPE, validateSpeciesRecord, validateSharedSpecies, guardSpeciesRecordTransition,
+import { SPECIES_RECORD_TYPE, validateSpeciesRecord, validateSharedSpecies, guardSpeciesRecordTransition, applySpeciesTaxonomyEdit,
   normalizeSpeciesManualValues, applySpeciesManualEdit, projectSpeciesRecordToCatalog } from "./species-record.mjs";
 import { emptySectionHash } from "../page-authoring/model.mjs";
 import { readerEditorialFromProjection } from "./species-editorial-data.mjs";
+import { speciesPageSourceHash } from "./species-editorial.mjs";
 
 function working(id = "fixture-owl") {
   return { type: SPECIES_RECORD_TYPE, schemaVersion: 1, id,
@@ -94,6 +95,44 @@ test("record2 preserves rich editorial and every original private field with exa
   checked.editorial.sections[2].emptyDecision.reason = "Andere Entscheidung";
   assert.notEqual(checked.editorial.gallery[0].asset.attribution, checked.editorial.gallery[1].asset.attribution);
   assert.deepEqual(original, before);
+});
+
+test("both record versions preserve rubrics across manual edits and reject removal or protected-source changes", () => {
+  for (const original of [working(), richWorking()]) {
+    const before = structuredClone(original), updated = { ...original, editorialRubrics: { habitat: { state: "in-preparation", text: "Entwurf" } } };
+    assert.deepEqual(validateSpeciesRecord(updated), updated);
+    assert.equal(guardSpeciesRecordTransition({ objectId: original.id, before: original, next: updated }), true);
+    assert.equal(speciesPageSourceHash(original), speciesPageSourceHash(updated));
+    const edited = applySpeciesManualEdit(updated, values(original, { weight: "150 g" }));
+    assert.deepEqual(edited.editorialRubrics, updated.editorialRubrics);
+    assert.deepEqual(edited.editorial, original.editorial);
+    assert.throws(() => guardSpeciesRecordTransition({ objectId: original.id, before: updated, next: original }), denied("species_record_protected"));
+    const protectedChange = structuredClone(updated); protectedChange.generated.Family = "Edited source";
+    assert.throws(() => guardSpeciesRecordTransition({ objectId: original.id, before: original, next: protectedChange }), denied("species_record_protected"));
+    assert.throws(() => validateSpeciesRecord({ ...updated, editorialRubrics: { habitat: { state: "active", text: "" } } }), denied("invalid_species_rubrics"));
+    assert.deepEqual(original, before);
+  }
+});
+
+test("taxonomy transitions match the reviewed six ranks and keep the automatic baseline and other bound fields", () => {
+  for (const original of [working(), richWorking()]) {
+    original.taxonomyOverride = null;
+    const edited = applySpeciesTaxonomyEdit(original, {
+      fields: { Kingdom: "animalia", Phylum: "Chordata", Subphylum: "", Class: "Aves", Order: "Strigiformes", Family: "Tytonidae" },
+      reason: "Taxonomie geprüft", updatedAt: "2026-11-20T18:00:00.000Z",
+    });
+    const check = (next) => guardSpeciesRecordTransition({ objectId: original.id, before: original, next });
+    assert.equal(check(edited), true);
+    for (const forged of [
+      { ...edited, taxonomyOverride: { ...edited.taxonomyOverride, automaticFields: { ...edited.taxonomyOverride.automaticFields, Family: "Tytonidae" } } },
+      { ...edited, generated: { ...edited.generated, Family: "Ungeprüft" } },
+      { ...edited, generated: { ...edited.generated, Species: "fremd" } },
+      { ...edited, assessmentBinding: { id: 6789 } },
+    ]) assert.throws(() => check(forged), denied("species_record_protected"));
+    const restored = applySpeciesTaxonomyEdit(edited, { restoreAutomatic: true });
+    assert.deepEqual(restored, original);
+    assert.equal(guardSpeciesRecordTransition({ objectId: original.id, before: edited, next: restored }), true);
+  }
 });
 
 test("record2 manual edits retain immutable historical adoption evidence without requiring old source hashes to match new input", () => {
@@ -353,6 +392,7 @@ test("two actual HTTP clients edit different typed species independently and pre
   second.input.species = "secunda"; second.input.german = "Zweiter Testkauz";
   second.generated["Wissenschaftlicher Name"] = "Strix secunda"; second.generated["Deutscher Name"] = second.input.german;
   second.generated.Species = "secunda"; second.assets.assetName = "Zweiter Testkauz";
+  second.editorial.websiteUrl = first.editorial.websiteUrl.replace(/[^/]+$/, second.id);
   for (const data of [first, second]) store.createObject(a.token, { kind: "species", id: data.id, data });
   const baseUrl = await network(), credentials = createMemoryCredentialStore(); let offline = false;
   const transport = async (...args) => { if (offline) throw new Error("Synthetic offline"); return fetch(...args); };

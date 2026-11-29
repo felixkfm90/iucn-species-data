@@ -6,11 +6,20 @@ import { canonical, fingerprint, fields, identifier, digest, text } from "../pag
 import { validateStoredDocument, encodePageAuthoringDraft, pageImagesHash, validatePageAuthoringObject,
   importPageAuthoringAsDraft,pageAuthoringObjectId,validatePageAuthoringServerEvidence } from "../page-authoring/shared.mjs";
 import { PAGE_AUTHORING_CORE_COLUMNS,PAGE_WORKSPACE_COLUMNS,PAGE_SCOPE_COLUMNS,pageWorkspaceScope,validatePageWorkspaceBinding,
-  canRecoverCmsSave } from "../page-authoring/repository.mjs";
+  canRecoverCmsSave, websiteTextRollbackMatches } from "../page-authoring/repository.mjs";
 import { collectPageMediaRequirements } from "./page-media-backup.mjs";
 import { composePage } from "../page-authoring/compose.mjs";
 import { createCmsReadbackExpectation, verifyCmsReadbackProof } from "../page-authoring/cms-readback.mjs";
 import { assertCmsSaveReadback, validateCmsSaveBinding } from "../page-authoring/cms-save-binding.mjs";
+import { assertCmsGallerySaveProgress, validateCmsGalleryProgress } from "../page-authoring/cms-gallery-progress.mjs";
+import { validateWebsiteUpdateApproval } from "../page-authoring/website-update-approval.mjs";
+import { WEBSITE_TEXT_DISPATCH, WEBSITE_TEXT_RECEIPT, WEBSITE_TEXT_RELEASE, validateWebsiteUpdateDispatch,
+  validateWebsiteUpdateReceipt, validateWebsiteUpdateRelease } from "../page-authoring/website-update-execution-record.mjs";
+import { WEBSITE_GALLERY_DISPATCH, WEBSITE_GALLERY_RECEIPT, WEBSITE_GALLERY_RELEASE, validateWebsiteGalleryDispatch,
+  validateWebsiteGalleryReceipt, validateWebsiteGalleryRelease } from "../page-authoring/website-gallery-reorder-record.mjs";
+import { WEBSITE_GALLERY_APPEND_DISPATCH, WEBSITE_GALLERY_APPEND_UPLOAD, WEBSITE_GALLERY_APPEND_RECEIPT, WEBSITE_GALLERY_APPEND_RELEASE,
+  validateWebsiteGalleryAppendDispatch, validateWebsiteGalleryAppendUpload, validateWebsiteGalleryAppendReceipt,
+  validateWebsiteGalleryAppendRelease } from "../page-authoring/website-gallery-append-record.mjs";
 
 const HASH = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -19,6 +28,9 @@ const sha = (value) => createHash("sha256").update(value).digest("hex");
 const check = (condition, message) => { if (!condition) throw new Error(message); };
 const equal = (a, b) => canonical(a) === canonical(b);
 const tuple = (...values) => JSON.stringify(values);
+const galleryAppendEvidenceKinds = [WEBSITE_GALLERY_APPEND_DISPATCH, WEBSITE_GALLERY_APPEND_UPLOAD, WEBSITE_GALLERY_APPEND_RECEIPT, WEBSITE_GALLERY_APPEND_RELEASE];
+const galleryEvidenceKinds = [WEBSITE_GALLERY_DISPATCH, WEBSITE_GALLERY_RECEIPT, WEBSITE_GALLERY_RELEASE, ...galleryAppendEvidenceKinds];
+const transferEvidenceKinds = [WEBSITE_TEXT_DISPATCH, WEBSITE_TEXT_RECEIPT, WEBSITE_TEXT_RELEASE, ...galleryEvidenceKinds];
 function tick(context) {
   context.signal?.throwIfAborted();
   check(context.deadline === undefined || Date.now() < context.deadline, "Die Journalprüfung hat ihr Zeitlimit erreicht.");
@@ -201,9 +213,22 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
     const body = db.prepare("SELECT body_json FROM versions WHERE project_id=? AND draft_id=? AND revision=?").get(projectId, draftId, revision).body_json;
     return draftValue(row, json(body, 2 * 1024 * 1024), heads.get(tuple(projectId, draftId)).head === revision);
   }
+  const usedWebsiteApprovals = new Set(), usedWebsiteOperations = new Set(), openWebsiteTransfers = new Map(), websiteReceipts = new Map();
+  const galleryUploads = new Map();
+  const latestWebsitePublications = new Map(), latestWebsiteApprovals = new Map(), latestCoreApprovals = new Map();
+  const artifactRef = row => row && { id: row.id, kind: row.kind, draftId: row.draft_id, revision: row.revision,
+    actorId: row.actor_id, createdAt: row.created_at, payload: row.payload };
+  function verifyWebsiteRollback(row, approval, baseline) {
+    if (approval.rollbackOf === undefined) return;
+    const key = tuple(row.project_id, row.draft_id), original = latestWebsitePublications.get(key);
+    const originalApproval = original && artifactRef(artifacts.get(tuple(row.project_id, original.dispatch.payload.approvalId)));
+    check(!openWebsiteTransfers.has(key) && websiteTextRollbackMatches(approval, original, originalApproval, baseline),
+      "Die Website-Rücknahme verweist auf keine passende letzte bestätigte Originalübertragung.");
+  }
   for (const row of db.prepare("SELECT * FROM artifacts ORDER BY rowid").iterate()) {
     tick(context); bindProject(row.project_id, context, projects); identifier(row.actor_id); date(row.created_at);
-    check(UUID.test(row.id) && ["preview", "approval", "cms-plan"].includes(row.kind), "Unbekannte Artseitenentscheidung.");
+    check(UUID.test(row.id) && ["preview", "approval", "cms-plan", "website-text-approval", ...transferEvidenceKinds].includes(row.kind),
+      "Unbekannte Artseitenentscheidung.");
     const value = version(row.project_id, row.draft_id, row.revision), payload = json(row.payload_json);
     const record = { ...row, payload_json: undefined, payload }; artifacts.set(tuple(row.project_id, row.id), record);
     if (row.kind === "preview") {
@@ -222,6 +247,79 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
       encodePageAuthoringDraft(value, { approval: payload });
       check([...artifacts.values()].some((other) => other.project_id === row.project_id && other.draft_id === row.draft_id && other.kind === "preview"
         && other.revision === row.revision && other.payload.reportHash === payload.reportHash && other.payload.previewHash === payload.previewHash), "Die menschliche Artseitenfreigabe besitzt keinen passenden gespeicherten Prüfbericht.");
+      latestCoreApprovals.set(tuple(row.project_id,row.draft_id,row.revision),row.id);
+    } else if (row.kind === "website-text-approval") {
+      const retained = artifacts.get(tuple(row.project_id, payload.coreApproval?.id));
+      check(scope?.actor_id === row.actor_id && retained?.kind === "approval" && retained.draft_id === row.draft_id && retained.revision === row.revision
+        && payload.sourceScope === fingerprint([scope.origin, row.project_id, row.actor_id])
+        && payload.remoteObjectId === pageAuthoringObjectId(row.draft_id),
+      "Die Website-Textfreigabe besitzt keine passende persönliche Freigabe und Projektbindung.");
+      validateWebsiteUpdateApproval(payload, { draft: value, actorId: row.actor_id, createdAt: row.created_at,
+        approval: artifactRef(retained) });
+      verifyWebsiteRollback(row, payload);
+      latestWebsiteApprovals.set(tuple(row.project_id,row.draft_id,row.revision), row.id);
+    } else if (transferEvidenceKinds.includes(row.kind)) {
+      const gallery = galleryEvidenceKinds.includes(row.kind);
+      const append = galleryAppendEvidenceKinds.includes(row.kind);
+      const starting = [WEBSITE_TEXT_DISPATCH,WEBSITE_GALLERY_DISPATCH,WEBSITE_GALLERY_APPEND_DISPATCH].includes(row.kind);
+      const expectedParentKind = gallery ? (starting ? "approval" : append ? WEBSITE_GALLERY_APPEND_DISPATCH : WEBSITE_GALLERY_DISPATCH)
+        : (starting ? "website-text-approval" : WEBSITE_TEXT_DISPATCH);
+      const parent = artifacts.get(tuple(row.project_id, starting ? payload.approvalId : payload.dispatchId));
+      const draftKey = tuple(row.project_id, row.draft_id), parentKey = tuple(row.project_id, parent?.id);
+      check(scope?.actor_id === row.actor_id && parent?.kind === expectedParentKind
+        && parent.actor_id === row.actor_id && parent.draft_id === row.draft_id && parent.revision === row.revision,
+      "Der Website-Übertragungsbeleg gehört zu keinem persönlichen Seitenauftrag.");
+      const reference = artifactRef(parent);
+      if (starting) {
+        const operationKey = gallery || payload.schemaVersion === 2 ? tuple(row.project_id,payload.operationId) : null;
+        check((gallery || !usedWebsiteApprovals.has(parentKey)) && !openWebsiteTransfers.has(draftKey) && !usedWebsiteOperations.has(operationKey)
+          && Date.parse(payload.startedAt) <= Date.parse(row.created_at),"Eine Website-Übertragung wurde wiederholt oder ist zeitlich widersprüchlich.");
+        if (gallery) {
+          check(latestCoreApprovals.get(tuple(row.project_id,row.draft_id,row.revision)) === parent.id,
+            "Der Galerieauftrag benötigt die jüngste persönliche Artseitenfreigabe seiner Fassung.");
+          const validate = append ? validateWebsiteGalleryAppendDispatch : validateWebsiteGalleryDispatch;
+          validate(payload,reference,{ draft:value, sourceScope:fingerprint([scope.origin,row.project_id,row.actor_id]) });
+        } else {
+          validateWebsiteUpdateDispatch(payload,reference);
+          if (reference.payload.rollbackOf !== undefined) {
+            check(latestWebsiteApprovals.get(tuple(row.project_id,row.draft_id,row.revision)) === parent.id,
+              "Eine Website-Rücknahme muss die jüngste persönliche Freigabe der gebundenen Artseite verwenden.");
+            verifyWebsiteRollback(row, reference.payload, payload.baseline);
+          }
+          usedWebsiteApprovals.add(parentKey);
+        }
+        openWebsiteTransfers.set(draftKey,row.id);
+        if (operationKey) usedWebsiteOperations.add(operationKey);
+      } else if (row.kind === WEBSITE_GALLERY_APPEND_UPLOAD) {
+        check(openWebsiteTransfers.get(draftKey) === parent.id && !websiteReceipts.has(parentKey)
+          && Date.parse(payload.confirmedAt) <= Date.parse(row.created_at), "Der Foto-Upload gehört zu keinem offenen Galerieauftrag.");
+        const uploads = galleryUploads.get(parentKey) ?? [];
+        validateWebsiteGalleryAppendUpload(payload,reference,uploads);
+        uploads.push(artifactRef(record));
+        galleryUploads.set(parentKey,uploads);
+      } else if ([WEBSITE_TEXT_RECEIPT,WEBSITE_GALLERY_RECEIPT,WEBSITE_GALLERY_APPEND_RECEIPT].includes(row.kind)) {
+        check(openWebsiteTransfers.get(draftKey) === parent.id && !websiteReceipts.has(parentKey)
+          && Date.parse(payload.checkedAt) <= Date.parse(row.created_at),
+          "Die Website-Rückprüfung gehört zu keinem offenen Zeitpunkt oder Übertragungsauftrag.");
+        if (append) validateWebsiteGalleryAppendReceipt(payload,reference,galleryUploads.get(parentKey) ?? []);
+        else if (gallery) validateWebsiteGalleryReceipt(payload,reference);
+        else validateWebsiteUpdateReceipt(payload,reference);
+        const receipt = artifactRef(record);
+        websiteReceipts.set(parentKey,receipt);
+        if (!gallery && reference.payload.schemaVersion === 1) {
+          openWebsiteTransfers.delete(draftKey);
+          if (payload.state === 'published') latestWebsitePublications.set(draftKey, { dispatch: reference, receipt });
+        }
+      } else {
+        check(openWebsiteTransfers.get(draftKey) === parent.id && websiteReceipts.has(parentKey)
+          && Date.parse(payload.confirmedAt) <= Date.parse(row.created_at),"Die gemeinsame Abschlussbestätigung ist nicht an den offenen Auftrag gebunden.");
+        const receipt = websiteReceipts.get(parentKey);
+        if (append) validateWebsiteGalleryAppendRelease(payload,reference,receipt);
+        else if (gallery) validateWebsiteGalleryRelease(payload,reference,receipt);
+        else validateWebsiteUpdateRelease(payload,reference,receipt);
+        openWebsiteTransfers.delete(draftKey);
+        if (!gallery && receipt.payload.state === 'published') latestWebsitePublications.set(draftKey, { dispatch: reference, receipt, release: artifactRef(record) });
+      }
     } else {
       const currentPlan = payload.schemaVersion === 2;
       fields(payload, ["schemaVersion", "draftId", "revision", "contentHash", "imagesHash", "approvalHash", "reportHash", "structureHash", "structure", "target", "publish", "automaticRetry", "requiresObservedEditorAdapter", "steps", "planHash", ...(currentPlan ? ["readback"] : [])]);
@@ -254,7 +352,7 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
     }
   }
   function attemptState(state, row) {
-    fields(state, ["id", "draftId", "revision", "planId", "actorId", "status", "createdAt", "receipt", "repeatAllowed", "dispatchedAt", "dispatchId", "receiptHash", "updatedAt", "uncertainty", "supersedesStateRevision", "saveBinding"]);
+    fields(state, ["id", "draftId", "revision", "planId", "actorId", "status", "createdAt", "receipt", "repeatAllowed", "dispatchedAt", "dispatchId", "receiptHash", "updatedAt", "uncertainty", "supersedesStateRevision", "saveBinding", "draftContinuation", "galleryProgress"]);
     date(state.createdAt);
     check(UUID.test(state.id) && state.id === row.id && state.draftId === row.draft_id && state.revision === row.revision
       && state.planId === row.plan_id && state.actorId === row.actor_id && CMS_STATES.has(state.status) && state.repeatAllowed === false,
@@ -270,6 +368,22 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
       check(state.status !== "prepared" && state.dispatchedAt !== undefined && plan.payload.schemaVersion === 2,
         "Die CMS-Speicherbindung benötigt einen gestarteten Auftrag mit vollständigem Rückleseplan.");
       validateCmsSaveBinding(state.saveBinding, { attempt: state, plan: plan.payload });
+    }
+    if (state.draftContinuation !== undefined) {
+      const value = state.draftContinuation;
+      fields(value, ["pageId", "startedAt", "previousReceiptHash"]);
+      date(value.startedAt); digest(value.previousReceiptHash);
+      check(typeof value.pageId === "string" && /^[a-f0-9]{24}$/.test(value.pageId)
+        && ["uncertain", "saved-unpublished"].includes(state.status) && state.dispatchedAt !== undefined
+        && (state.saveBinding === undefined || state.saveBinding.pageId === value.pageId),
+      "Die Fortsetzung gehört zu keinem eindeutig gestarteten Squarespace-Entwurf.");
+    }
+    if (state.galleryProgress !== undefined) {
+      check(state.status !== "prepared" && state.dispatchedAt !== undefined && (state.status !== "saved-unpublished" || state.saveBinding),
+        "Der gesicherte Bildfortschritt besitzt keinen gestarteten Auftrag oder keine vollständige Speicherbindung.");
+      const options = { attempt: state, plan: plan.payload };
+      if (state.saveBinding) assertCmsGallerySaveProgress(state.galleryProgress, state.saveBinding, options);
+      else validateCmsGalleryProgress(state.galleryProgress, options);
     }
     if (state.receipt !== null) { receipt(state.receipt, state, plan.payload, version(row.project_id, row.draft_id, row.revision).document);
       check(state.receiptHash === fingerprint(state.receipt), "Die CMS-Quittung wurde verändert."); date(state.updatedAt);
@@ -321,6 +435,14 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
     }
     check(state.status === status && (previous ? state.receiptHash === previous.hash && equal(state.receipt, previous.value) : state.receipt === null)
       && state.uncertainty === uncertainty, "Der letzte CMS-Zustand passt nicht zum erhaltenen Quittungsverlauf.");
+    if (state.draftContinuation) {
+      const { startedAt, previousReceiptHash } = state.draftContinuation;
+      const original = seen.find(item => item.hash === previousReceiptHash);
+      check(original?.value.status === "uncertain" && original.value.schemaVersion === 2 && original.value.recovery === undefined
+        && Date.parse(startedAt) >= Date.parse(original.value.observedAt)
+        && (state.status === "uncertain" ? state.receiptHash === previousReceiptHash : previous.value.recovery?.previousReceiptHash === previousReceiptHash),
+      "Der Fortsetzung fehlt die ursprüngliche unbestätigte CMS-Quittung.");
+    }
   }
   const committedVersions = new Set(), committedArtifacts = new Set(), preparedAttempts = new Map(), dispatchedAttempts = new Set();
   for (const row of db.prepare("SELECT * FROM mutations ORDER BY rowid").iterate()) {
@@ -344,7 +466,7 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
     } else {
       fields(result, ["attempt", "idempotentReplay"]); const { stateRevision, ...value } = result.attempt, saved = attempts.get(tuple(row.project_id, value.id));
       check(saved && value.actorId === row.actor_id && ["prepared", "dispatched"].includes(value.status)
-        && value.saveBinding === undefined && stateRevision === fingerprint(value), "Die CMS-Auftragsquittung ist verändert.");
+        && value.saveBinding === undefined && value.galleryProgress === undefined && stateRevision === fingerprint(value), "Die CMS-Auftragsquittung ist verändert.");
       attemptState(value, { ...saved, revision: value.revision, plan_id: value.planId });
       const key = tuple(row.project_id, value.id), previous = preparedAttempts.get(key);
       check(!dispatchedAttempts.has(key), "Doppelte oder fremde CMS-Ausführungsquittung.");
@@ -362,7 +484,7 @@ function validateAuthoringCore(database, input, {suffix='',schemaChecked=false,s
   }
   check([...versions.keys()].every((key) => committedVersions.has(key)) && [...artifacts.keys()].every((key) => committedArtifacts.has(key))
     && [...attempts.entries()].every(([key, value]) => {
-      const { status, receipt, dispatchId, dispatchedAt, receiptHash, updatedAt, uncertainty, saveBinding, ...binding } = value.state;
+      const { status, receipt, dispatchId, dispatchedAt, receiptHash, updatedAt, uncertainty, saveBinding, draftContinuation, galleryProgress, ...binding } = value.state;
       return equal(preparedAttempts.get(key)?.value ?? null, { ...binding, status: "prepared", receipt: null })
         && (dispatchedAt === undefined || dispatchedAttempts.has(key));
     }),

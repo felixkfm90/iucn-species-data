@@ -3,7 +3,17 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { check, canonical, fingerprint, fields, identifier, digest, clone, PageAuthoringError } from "./contract.mjs";
+import { pageAuthoringTargetPath } from "./model.mjs";
 import { assertCmsSaveReadback, validateCmsSaveBinding } from "./cms-save-binding.mjs";
+import { assertCmsGallerySaveProgress, validateCmsGalleryProgress } from "./cms-gallery-progress.mjs";
+import { validateWebsiteUpdateApproval } from "./website-update-approval.mjs";
+import { WEBSITE_TEXT_DISPATCH, WEBSITE_TEXT_RECEIPT, WEBSITE_TEXT_RELEASE, isWebsiteTextRollbackSource, validateWebsiteUpdateDispatch,
+  validateWebsiteUpdateReceipt, validateWebsiteUpdateRelease, websiteTextTransferSettled } from "./website-update-execution-record.mjs";
+import { WEBSITE_GALLERY_DISPATCH, WEBSITE_GALLERY_RECEIPT, WEBSITE_GALLERY_RELEASE, validateWebsiteGalleryDispatch,
+  validateWebsiteGalleryReceipt, validateWebsiteGalleryRelease, websiteGalleryTransferSettled } from './website-gallery-reorder-record.mjs';
+import { WEBSITE_GALLERY_APPEND_DISPATCH, WEBSITE_GALLERY_APPEND_UPLOAD, WEBSITE_GALLERY_APPEND_RECEIPT, WEBSITE_GALLERY_APPEND_RELEASE,
+  validateWebsiteGalleryAppendDispatch, validateWebsiteGalleryAppendUpload, validateWebsiteGalleryAppendReceipt, validateWebsiteGalleryAppendRelease,
+  websiteGalleryAppendTransferSettled } from './website-gallery-append-record.mjs';
 
 const APPLICATION_ID = 0x464e5041;
 export const PAGE_AUTHORING_REPOSITORY_VERSION = 1;
@@ -16,15 +26,61 @@ export const PAGE_AUTHORING_CORE_COLUMNS = Object.freeze({
 export const PAGE_WORKSPACE_COLUMNS = 'project_id,draft_id,state_revision,state_json';
 export const PAGE_SCOPE_COLUMNS = 'scope_id,origin,actor_id';
 export const pageWorkspaceScope = (origin, actorId) => fingerprint({ origin, actorId });
-export function canRecoverCmsSave(attempt) {
-  if (!attempt?.saveBinding || !attempt.dispatchId || !attempt.dispatchedAt || attempt.repeatAllowed !== false
-      || attempt.uncertainty !== undefined) return false;
+
+export function websiteTextRollbackMatches(approval, original, originalApproval, baseline) {
+  if (!isWebsiteTextRollbackSource(original)) return false;
+  const { dispatch, receipt } = original;
+  const forward = originalApproval?.payload, proof = receipt.payload.publicProof;
+  if (originalApproval?.kind !== 'website-text-approval'
+    || originalApproval.id !== dispatch.payload.approvalId || forward?.rollbackOf !== undefined
+    || dispatch.id !== approval.rollbackOf || receipt.payload.receiptHash !== approval.rollbackReceiptHash
+    || dispatch.actorId !== approval.actor.id || dispatch.draftId !== approval.draftId
+    || originalApproval.actorId !== dispatch.actorId || originalApproval.draftId !== dispatch.draftId || originalApproval.revision !== dispatch.revision
+    || receipt.actorId !== dispatch.actorId || receipt.draftId !== dispatch.draftId || receipt.revision !== dispatch.revision
+    || forward?.actor?.id !== approval.actor.id || forward.actor.projectId !== approval.actor.projectId || forward.sourceScope !== approval.sourceScope
+    || approval.target.url !== dispatch.payload.plan.target.url || approval.target.collectionId !== dispatch.payload.plan.target.collectionId
+    || approval.target.fingerprint !== proof?.afterFingerprint
+    || approval.selectedBlocks.length !== forward.selectedBlocks.length) return false;
+  if (baseline && (baseline.beforeFingerprint !== proof.afterFingerprint || baseline.unchangedFingerprint !== proof.unchangedFingerprint
+    || baseline.regionalOverviewObserved !== proof.regionalOverviewObserved)) return false;
+  return approval.selectedBlocks.every((block, index) => {
+    const prior = forward.selectedBlocks[index];
+    return block.rubricId === prior.rubricId && block.blockId === prior.blockId
+      && block.beforeHash === prior.afterHash && block.afterHash === prior.beforeHash;
+  });
+}
+
+function hasUncertainCmsReceipt(attempt) {
   const { receipt, receiptHash } = attempt;
-  if (attempt.status === "dispatched") return receipt === null && receiptHash === undefined;
-  return attempt.status === "uncertain" && receipt?.schemaVersion === 2 && receipt.status === "uncertain"
+  return attempt.uncertainty === undefined && attempt.status === "uncertain" && receipt?.schemaVersion === 2 && receipt.status === "uncertain"
     && receipt.recovery === undefined && receipt.pageId === null && receipt.unpublished === null && receipt.readback === null
     && Array.isArray(receipt.mediaBindings) && receipt.mediaBindings.length === 0 && receipt.readbackStructureHash === null
     && receipt.mediaBindingsHash === null && receiptHash === fingerprint(receipt);
+}
+function hasCmsDispatch(attempt) {
+  return Boolean(attempt?.dispatchId && attempt.dispatchedAt && attempt.repeatAllowed === false);
+}
+export function canRecoverCmsSave(attempt) {
+  if (!attempt?.saveBinding || !hasCmsDispatch(attempt) || attempt.uncertainty !== undefined) return false;
+  if (attempt.status === "dispatched") return attempt.receipt === null && attempt.receiptHash === undefined;
+  return hasUncertainCmsReceipt(attempt);
+}
+export function canContinueInterruptedCmsGallery(attempt) {
+  const progress = attempt?.galleryProgress;
+  return Boolean(hasCmsDispatch(attempt) && attempt.status === "dispatched" && attempt.receipt === null
+    && attempt.receiptHash === undefined && attempt.uncertainty === undefined && attempt.saveBinding === undefined
+    && attempt.draftContinuation === undefined && /^[a-f0-9]{24}$/.test(progress?.pageId || "")
+    && Array.isArray(progress.items) && progress.items.length > 0);
+}
+export function canContinueCmsDraft(attempt) {
+  if (canContinueInterruptedCmsGallery(attempt)) return true;
+  if (!hasCmsDispatch(attempt) || attempt.saveBinding !== undefined || !hasUncertainCmsReceipt(attempt)) return false;
+  const continuation = attempt.draftContinuation;
+  if (continuation === undefined) return true;
+  return Boolean(continuation && typeof continuation.pageId === "string" && /^[a-f0-9]{24}$/.test(continuation.pageId)
+    && (attempt.galleryProgress === undefined || continuation.pageId === attempt.galleryProgress.pageId)
+    && continuation.previousReceiptHash === attempt.receiptHash && Number.isFinite(Date.parse(attempt.updatedAt))
+    && Date.parse(continuation.startedAt) >= Date.parse(attempt.receipt.observedAt));
 }
 export function validatePageWorkspaceBinding(value) {
   fields(value, ['origin','actorId','projectId','draftId','baseLocalRevision','remoteRevision','remoteDataHash','remoteObject','confirmedObject',
@@ -166,6 +222,113 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
     open(); const row = db.prepare("SELECT * FROM artifacts WHERE project_id=? AND id=?").get(projectId, id);
     return row ? { id: row.id, kind: row.kind, draftId: row.draft_id, revision: row.revision, payload: JSON.parse(row.payload_json), actorId: row.actor_id, createdAt: row.created_at } : null;
   }
+  function artifactForDispatch(projectId, kind, dispatchId) {
+    const row = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND kind=? AND json_extract(payload_json,'$.dispatchId')=? LIMIT 1")
+      .get(projectId, kind, dispatchId);
+    return row ? artifact(projectId, row.id) : null;
+  }
+  const textReceipt = (projectId, dispatchId) => artifactForDispatch(projectId, WEBSITE_TEXT_RECEIPT, dispatchId);
+  const textRelease = (projectId, dispatchId) => artifactForDispatch(projectId, WEBSITE_TEXT_RELEASE, dispatchId);
+  const galleryReceipt = (projectId, dispatchId) => artifactForDispatch(projectId, WEBSITE_GALLERY_RECEIPT, dispatchId);
+  const galleryRelease = (projectId, dispatchId) => artifactForDispatch(projectId, WEBSITE_GALLERY_RELEASE, dispatchId);
+  function storedGalleryDispatch(projectId, dispatch, kind) {
+    const stored = dispatch?.kind === kind && artifact(projectId, dispatch.id);
+    return stored && stored.kind === kind && stored.payload.dispatchHash === dispatch.payload?.dispatchHash ? stored : null;
+  }
+  function websiteGalleryTransferFromDispatch(projectId, dispatch) {
+    const stored = storedGalleryDispatch(projectId,dispatch,WEBSITE_GALLERY_DISPATCH);
+    if (!stored) return null;
+    return { dispatch:stored, receipt:galleryReceipt(projectId,stored.id), release:galleryRelease(projectId,stored.id) };
+  }
+  function websiteGalleryAppendTransferFromDispatch(projectId, dispatch) {
+    const stored = storedGalleryDispatch(projectId,dispatch,WEBSITE_GALLERY_APPEND_DISPATCH);
+    if (!stored) return null;
+    const uploads = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND kind=? AND json_extract(payload_json,'$.dispatchId')=? ORDER BY rowid")
+      .all(projectId, WEBSITE_GALLERY_APPEND_UPLOAD, stored.id).map(({ id }) => artifact(projectId,id));
+    return { dispatch:stored, uploads, receipt:artifactForDispatch(projectId,WEBSITE_GALLERY_APPEND_RECEIPT,stored.id),
+      release:artifactForDispatch(projectId,WEBSITE_GALLERY_APPEND_RELEASE,stored.id) };
+  }
+  function websiteTextTransferFromDispatch(projectId, dispatch) {
+    return { dispatch, receipt:textReceipt(projectId,dispatch.id), release:textRelease(projectId,dispatch.id) };
+  }
+  function websiteTextTransfer(projectId, draftId, approvalId) {
+    open();
+    const rows = approvalId === undefined
+      ? db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? ORDER BY rowid DESC").all(projectId, draftId, WEBSITE_TEXT_DISPATCH)
+      : db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? AND json_extract(payload_json,'$.approvalId')=?")
+        .all(projectId, draftId, WEBSITE_TEXT_DISPATCH, approvalId);
+    let last = null;
+    for (const { id } of rows) {
+      const transfer = websiteTextTransferFromDispatch(projectId,artifact(projectId,id));
+      if (!websiteTextTransferSettled(transfer)) return transfer;
+      last ??= transfer;
+    }
+    return last;
+  }
+  function galleryTransfer(projectId, draftId, operationId, kind, fromDispatch, settled) {
+    open();
+    if (operationId !== undefined) {
+      const row = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? AND json_extract(payload_json,'$.operationId')=?")
+        .get(projectId, draftId, kind, operationId);
+      return row ? fromDispatch(projectId, artifact(projectId,row.id)) : null;
+    }
+    const rows = db.prepare('SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? ORDER BY rowid DESC')
+      .iterate(projectId, draftId, kind);
+    let latest = null;
+    for (const { id } of rows) {
+      const transfer = fromDispatch(projectId, artifact(projectId,id));
+      if (!settled(transfer)) return transfer;
+      latest ??= transfer;
+    }
+    return latest;
+  }
+  function websiteGalleryTransfer(projectId,draftId,operationId) {
+    return galleryTransfer(projectId,draftId,operationId,WEBSITE_GALLERY_DISPATCH,websiteGalleryTransferFromDispatch,websiteGalleryTransferSettled);
+  }
+  function websiteGalleryAppendTransfer(projectId,draftId,operationId) {
+    return galleryTransfer(projectId,draftId,operationId,WEBSITE_GALLERY_APPEND_DISPATCH,websiteGalleryAppendTransferFromDispatch,websiteGalleryAppendTransferSettled);
+  }
+  function galleryTransferPending(projectId,draftId) {
+    const transfer = websiteGalleryTransfer(projectId,draftId);
+    if (transfer && !websiteGalleryTransferSettled(transfer)) return true;
+    const append = websiteGalleryAppendTransfer(projectId,draftId);
+    return Boolean(append && !websiteGalleryAppendTransferSettled(append));
+  }
+  function requireUnusedWebsiteOperation(projectId, operationId) {
+    if (operationId === undefined) return;
+    const prior = db.prepare("SELECT 1 FROM artifacts WHERE project_id=? AND kind IN (?,?,?) AND json_extract(payload_json,'$.operationId')=? LIMIT 1")
+      .get(projectId, WEBSITE_TEXT_DISPATCH, WEBSITE_GALLERY_DISPATCH, WEBSITE_GALLERY_APPEND_DISPATCH, operationId);
+    check(!prior, 'website_update_repeat_blocked', 'Diese Website-Auftragskennung wurde bereits verwendet.', 409);
+  }
+  function websiteTextRollbackCandidate(projectId, draftId, { ongoingApprovalId } = {}) {
+    open();
+    if (galleryTransferPending(projectId,draftId)) return null;
+    const rows = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? ORDER BY rowid DESC")
+      .iterate(projectId, draftId, WEBSITE_TEXT_DISPATCH);
+    let candidate = null;
+    let foundPublication = false;
+    let skippedOngoing = false;
+    for (const { id } of rows) {
+      const transfer = websiteTextTransferFromDispatch(projectId, artifact(projectId,id));
+      if (!websiteTextTransferSettled(transfer)) {
+        const { approvalId, rollbackOf } = transfer.dispatch.payload;
+        if (skippedOngoing || rollbackOf === undefined || approvalId !== ongoingApprovalId) return null;
+        skippedOngoing = true;
+        continue;
+      }
+      if (foundPublication || transfer.receipt.payload.state !== 'published') continue;
+      foundPublication = true;
+      if (isWebsiteTextRollbackSource(transfer)) candidate = transfer;
+    }
+    return candidate;
+  }
+  function requireWebsiteTextRollback(projectId, draftId, payload, baseline) {
+    if (payload.rollbackOf === undefined) return;
+    const original = websiteTextRollbackCandidate(projectId, draftId);
+    const originalApproval = original && artifact(projectId, original.dispatch.payload.approvalId);
+    check(websiteTextRollbackMatches(payload, original, originalApproval, baseline),
+      'website_update_rollback_changed','Die Rücknahme gehört nicht mehr zur letzten bestätigten Website-Übertragung.',409);
+  }
   function workspaceLink(projectId,id) {
     open();const row=db.prepare('SELECT * FROM workspace_links WHERE project_id=? AND draft_id=?').get(projectId,id);
     if(!row)return null;const binding=validatePageWorkspaceBinding(JSON.parse(row.state_json));
@@ -196,6 +359,7 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
     return Boolean(value?.status === "prepared" && value.repeatAllowed === false && value.actorId === actorId && value.revision !== revision
       && value.receipt === null && value.dispatchId === undefined && value.dispatchedAt === undefined
       && value.receiptHash === undefined && value.updatedAt === undefined && value.uncertainty === undefined && value.saveBinding === undefined
+      && value.galleryProgress === undefined
       && !db.prepare("SELECT 1 FROM cms_receipts WHERE project_id=? AND attempt_id=? LIMIT 1").get(projectId, value.id));
   }
   function saveAttempt(projectId, state, expectedStateRevision) {
@@ -265,6 +429,13 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
     read,
     assertCurrent: current,
     artifact,
+    websiteTextTransfer,
+    websiteTextRollbackCandidate,
+    websiteTextTransferFromDispatch,
+    websiteGalleryTransfer,
+    websiteGalleryTransferFromDispatch,
+    websiteGalleryAppendTransfer,
+    websiteGalleryAppendTransferFromDispatch,
     latestArtifact(projectId, draftId, kind, revision) {
       open(); const row = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND kind=? AND revision=? ORDER BY rowid DESC LIMIT 1")
         .get(projectId, draftId, kind, revision); return row ? artifact(projectId, row.id) : null;
@@ -280,7 +451,7 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
         if (prior?.contentHash === bodyHash && input.forceRevision !== true) return bind({ draft: prior, unchanged: true });
         const sequence = (prior?.sequence ?? 0) + 1, createdAt = now();
         const revision = fingerprint({ projectId: input.projectId, id: input.id, sequence, parent: prior?.revision ?? null, bodyHash, actorId: input.actorId });
-        const targetPath = `${input.document.parentPath}/${input.document.slug}`;
+        const targetPath = pageAuthoringTargetPath(input.document);
         const duplicate = db.prepare("SELECT id FROM drafts WHERE project_id=? AND path=?").get(input.projectId, targetPath);
         check(!duplicate || duplicate.id === input.id, "page_path_reserved", "Für diesen Zielpfad ist bereits ein Entwurf vorhanden.", 409);
         db.prepare("INSERT INTO versions VALUES (?,?,?,?,?,?,?,?,?)").run(input.projectId, input.id, revision, sequence, prior?.revision ?? null,
@@ -292,10 +463,124 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
     },
     recordArtifact(input) {
       return mutation(input, () => {
-        current(input.projectId, input.draftId, input.expectedRevision);
-        const id = randomUUID();
+        const draft = [WEBSITE_TEXT_RECEIPT,WEBSITE_TEXT_RELEASE,WEBSITE_GALLERY_RECEIPT,WEBSITE_GALLERY_RELEASE,
+          WEBSITE_GALLERY_APPEND_UPLOAD,WEBSITE_GALLERY_APPEND_RECEIPT,WEBSITE_GALLERY_APPEND_RELEASE].includes(input.kind)
+          ? read(input.projectId,input.draftId,input.expectedRevision)
+          : current(input.projectId, input.draftId, input.expectedRevision);
+        const id = randomUUID(), createdAt = now();
+        if (input.kind === 'website-text-approval') {
+          check(scopeId && typeof input.payload?.coreApproval?.id === 'string','website_update_approval_invalid',
+            'Die Website-Textfreigabe benötigt eine persönliche Ablage und eine gespeicherte Freigabe.',409);
+          const workspace = workspaceLink(input.projectId, input.draftId), binding = workspace?.binding;
+          const approval = artifact(input.projectId, input.payload.coreApproval?.id);
+          const payload = validateWebsiteUpdateApproval(input.payload, {draft,approval,actorId:input.actorId,createdAt});
+          check(typeof input.expectedBindingRevision === 'string' && workspace?.bindingRevision === input.expectedBindingRevision
+            && payload.bindingRevision === workspace.bindingRevision && binding.state === 'synced'
+            && binding.baseLocalRevision === input.expectedRevision && !binding.frameLocalRevision && !binding.frameHash
+            && binding.confirmedObject?.id === payload.remoteObjectId && binding.remoteRevision === payload.remoteRevision
+            && binding.remoteDataHash === payload.remoteDataHash && binding.confirmedObject.pageAuthoringEvidence?.trusted === true
+            && binding.confirmedObject.data.approval?.approvalHash === payload.coreApproval.approvalHash
+            && binding.actorId === input.actorId && payload.sourceScope === fingerprint([binding.origin,input.projectId,input.actorId]),
+          'workspace_conflict','Die gemeinsame Seitenbasis wurde vor dem Speichern der Website-Freigabe geändert.',409);
+          requireWebsiteTextRollback(input.projectId, input.draftId, payload);
+        }
+        if (input.kind === WEBSITE_TEXT_DISPATCH) {
+          const approval = artifact(input.projectId, identifier(input.payload.approvalId));
+          const workspace = workspaceLink(input.projectId, input.draftId);
+          const latest = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND revision=? AND kind='website-text-approval' ORDER BY rowid DESC LIMIT 1")
+            .get(input.projectId,input.draftId,input.expectedRevision);
+          check(scopeId && latest?.id === approval?.id && approval?.actorId === input.actorId
+            && approval.revision === draft.revision && approval.payload.bindingRevision === workspace?.bindingRevision
+            && workspace.binding.state === 'synced','website_update_approval_changed','Die Website-Freigabe ist nicht mehr aktuell.',409);
+          const last = websiteTextTransfer(input.projectId,input.draftId);
+          check((!last || websiteTextTransferSettled(last)) && !galleryTransferPending(input.projectId,input.draftId),'website_update_recheck_required',
+          'Eine frühere Website-Übertragung muss zuerst geprüft werden.',409);
+          check(!websiteTextTransfer(input.projectId,input.draftId,approval.id),'website_update_repeat_blocked',
+            'Diese Website-Freigabe wurde bereits verwendet.',409);
+          validateWebsiteUpdateDispatch(input.payload, approval);
+          requireUnusedWebsiteOperation(input.projectId, input.payload.operationId);
+          requireWebsiteTextRollback(input.projectId, input.draftId, approval.payload, input.payload.baseline);
+          check(Date.parse(input.payload.startedAt) <= Date.parse(createdAt),'website_update_evidence_invalid','Der Übertragungszeitpunkt ist ungültig.',409);
+        }
+        if (input.kind === WEBSITE_TEXT_RECEIPT) {
+          const dispatch = artifact(input.projectId, identifier(input.payload.dispatchId));
+          check(scopeId && draft && dispatch?.draftId === draft.id && dispatch.revision === draft.revision
+            && dispatch.actorId === input.actorId && !textReceipt(input.projectId,dispatch.id),
+          'website_update_evidence_invalid','Der Beleg passt nicht zum offenen persönlichen Übertragungsauftrag.',409);
+          validateWebsiteUpdateReceipt(input.payload,dispatch);
+          check(Date.parse(input.payload.checkedAt) <= Date.parse(createdAt),'website_update_evidence_invalid','Der Prüfzeitpunkt ist ungültig.',409);
+        }
+        if (input.kind === WEBSITE_TEXT_RELEASE) {
+          const dispatch = artifact(input.projectId, identifier(input.payload.dispatchId));
+          const receipt = textReceipt(input.projectId, input.payload.dispatchId);
+          check(scopeId && draft && dispatch?.draftId === draft.id && dispatch.revision === draft.revision
+            && dispatch.actorId === input.actorId && !textRelease(input.projectId,dispatch.id),
+          'website_update_evidence_invalid','Die gemeinsame Abschlussbestätigung gehört zu keinem offenen Übertragungsauftrag.',409);
+          validateWebsiteUpdateRelease(input.payload,dispatch,receipt);
+          check(Date.parse(input.payload.confirmedAt) <= Date.parse(createdAt),'website_update_evidence_invalid','Der Bestätigungszeitpunkt ist ungültig.',409);
+        }
+        if ([WEBSITE_GALLERY_DISPATCH,WEBSITE_GALLERY_APPEND_DISPATCH].includes(input.kind)) {
+          const approval = artifact(input.projectId, identifier(input.payload.approvalId));
+          const workspace = workspaceLink(input.projectId,input.draftId), binding = workspace?.binding, confirmed = binding?.confirmedObject;
+          const latest = db.prepare("SELECT id FROM artifacts WHERE project_id=? AND draft_id=? AND revision=? AND kind='approval' ORDER BY rowid DESC LIMIT 1")
+            .get(input.projectId,input.draftId,input.expectedRevision);
+          check(scopeId && latest && latest.id === approval?.id && approval.actorId === input.actorId
+            && binding?.actorId === input.actorId && binding.state === 'synced' && binding.baseLocalRevision === draft.revision
+            && !binding.frameLocalRevision && !binding.frameHash && confirmed?.pageAuthoringEvidence?.trusted === true
+            && !confirmed.localPending && !confirmed.localConflict && confirmed.revision === binding.remoteRevision
+            && confirmed.data?.contentHash === draft.contentHash && fingerprint(confirmed.data) === binding.remoteDataHash
+            && confirmed.data.approval?.approvalHash === approval.payload.approvalHash
+            && workspace.bindingRevision === input.payload.bindingRevision
+            && (input.expectedBindingRevision === undefined || input.expectedBindingRevision === workspace.bindingRevision)
+            && confirmed.id === input.payload.remoteObjectId && binding.remoteRevision === input.payload.remoteRevision
+            && binding.remoteDataHash === input.payload.remoteDataHash,
+          'website_gallery_approval_changed', 'Die Galeriefreigabe gehört nicht mehr zur aktuellen gemeinsamen Artseitenfassung.', 409);
+          const validate = input.kind === WEBSITE_GALLERY_DISPATCH ? validateWebsiteGalleryDispatch : validateWebsiteGalleryAppendDispatch;
+          const payload = validate(input.payload,approval,
+            { draft, sourceScope:fingerprint([binding.origin,input.projectId,input.actorId]) });
+          const lastText = websiteTextTransfer(input.projectId,input.draftId);
+          requireUnusedWebsiteOperation(input.projectId,payload.operationId);
+          check((!lastText || websiteTextTransferSettled(lastText)) && !galleryTransferPending(input.projectId,input.draftId),
+            'website_update_recheck_required','Eine frühere Website-Übertragung muss zuerst geprüft werden.',409);
+          check(Date.parse(payload.startedAt) <= Date.parse(createdAt),'website_gallery_evidence_invalid','Der Übertragungszeitpunkt ist ungültig.',409);
+        }
+        if ([WEBSITE_GALLERY_APPEND_UPLOAD,WEBSITE_GALLERY_APPEND_RECEIPT,WEBSITE_GALLERY_APPEND_RELEASE].includes(input.kind)) {
+          const dispatch = artifact(input.projectId,identifier(input.payload.dispatchId));
+          const transfer = websiteGalleryAppendTransferFromDispatch(input.projectId,dispatch);
+          check(scopeId && draft && transfer && dispatch.draftId === draft.id && dispatch.revision === draft.revision
+            && dispatch.actorId === input.actorId && !transfer.release,
+          'website_gallery_append_evidence_invalid','Der Uploadbeleg gehört zu keinem offenen persönlichen Galerieauftrag.',409);
+          if (input.kind === WEBSITE_GALLERY_APPEND_RELEASE) {
+            validateWebsiteGalleryAppendRelease(input.payload,dispatch,transfer.receipt);
+            check(Date.parse(input.payload.confirmedAt) <= Date.parse(createdAt),'website_gallery_append_evidence_invalid','Der Galerie-Bestätigungszeitpunkt ist ungültig.',409);
+          } else {
+            check(!transfer.receipt,'website_gallery_append_evidence_invalid','Der Galerieauftrag besitzt bereits einen Prüfabschluss.',409);
+            if (input.kind === WEBSITE_GALLERY_APPEND_UPLOAD) {
+              validateWebsiteGalleryAppendUpload(input.payload,dispatch,transfer.uploads);
+              check(Date.parse(input.payload.confirmedAt) <= Date.parse(createdAt),'website_gallery_append_evidence_invalid','Der Upload-Bestätigungszeitpunkt ist ungültig.',409);
+            } else {
+              validateWebsiteGalleryAppendReceipt(input.payload,dispatch,transfer.uploads);
+              check(Date.parse(input.payload.checkedAt) <= Date.parse(createdAt),'website_gallery_append_evidence_invalid','Der Galerie-Prüfzeitpunkt ist ungültig.',409);
+            }
+          }
+        }
+        if ([WEBSITE_GALLERY_RECEIPT,WEBSITE_GALLERY_RELEASE].includes(input.kind)) {
+          const dispatch = artifact(input.projectId,identifier(input.payload.dispatchId));
+          const transfer = websiteGalleryTransferFromDispatch(input.projectId,dispatch);
+          check(scopeId && draft && transfer && dispatch.draftId === draft.id && dispatch.revision === draft.revision
+            && dispatch.actorId === input.actorId && !transfer.release,
+          'website_gallery_evidence_invalid','Der Galeriebeleg gehört zu keinem offenen persönlichen Übertragungsauftrag.',409);
+          if (input.kind === WEBSITE_GALLERY_RECEIPT) {
+            check(!transfer.receipt,'website_gallery_evidence_invalid','Der Galerieauftrag enthält bereits einen bestätigten Prüfbeleg.',409);
+            validateWebsiteGalleryReceipt(input.payload,dispatch);
+            check(Date.parse(input.payload.checkedAt) <= Date.parse(createdAt),'website_gallery_evidence_invalid','Der Galerie-Prüfzeitpunkt ist ungültig.',409);
+          } else {
+            validateWebsiteGalleryRelease(input.payload,dispatch,transfer.receipt);
+            check(Date.parse(input.payload.confirmedAt) <= Date.parse(createdAt),'website_gallery_evidence_invalid','Der Galerie-Bestätigungszeitpunkt ist ungültig.',409);
+          }
+        }
         db.prepare("INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?)").run(input.projectId, input.draftId, id, input.kind, input.expectedRevision,
-          canonical(input.payload), input.actorId, now());
+          canonical(input.payload), input.actorId, createdAt);
         return { artifact: artifact(input.projectId, id) };
       });
     },
@@ -337,6 +622,70 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
         return { attempt: saveAttempt(input.projectId, { ...state, status: "dispatched", dispatchedAt: now(), dispatchId: input.dispatchId }, stateRevision) };
       });
     },
+    continueCmsDraft({ projectId, actorId, attemptId, expectedStateRevision, pageId }) {
+      return transaction(() => {
+        const value = attempt(projectId, attemptId);
+        check(value?.actorId === actorId, "cms_attempt_not_found", "Dieser CMS-Auftrag gehört nicht zu diesem Ausführungskontext.", 404);
+        current(projectId, value.draftId, value.revision);
+        const { stateRevision, ...state } = value;
+        check(stateRevision === expectedStateRevision && stateRevision === fingerprint(state) && hasUncertainCmsReceipt(value) && canContinueCmsDraft(value)
+          && typeof pageId === "string" && /^[a-f0-9]{24}$/.test(pageId)
+          && (value.draftContinuation === undefined || value.draftContinuation.pageId === pageId)
+          && (value.galleryProgress === undefined || value.galleryProgress.pageId === pageId), "cms_continuation_unavailable",
+        "Der begonnene Squarespace-Auftrag kann nicht eindeutig fortgesetzt werden.", 409);
+        const receipt = db.prepare("SELECT receipt_id,payload_hash,payload_json FROM cms_receipts WHERE project_id=? AND attempt_id=? ORDER BY rowid DESC LIMIT 1")
+          .get(projectId, attemptId);
+        check(receipt?.receipt_id === value.receipt.id && receipt.payload_hash === value.receiptHash && receipt.payload_json === canonical(value.receipt),
+          "cms_continuation_unavailable", "Die ursprüngliche Quittung für die Fortsetzung ist nicht eindeutig gebunden.", 409);
+        if (value.draftContinuation) {
+          // Each explicit write claim changes the revision, including when the clock has not advanced.
+          const updatedAt = new Date(Math.max(Date.parse(now()), Date.parse(value.updatedAt) + 1)).toISOString();
+          return saveAttempt(projectId, { ...state, updatedAt }, stateRevision);
+        }
+        return saveAttempt(projectId, { ...state, draftContinuation: { pageId, startedAt: now(), previousReceiptHash: value.receiptHash } }, stateRevision);
+      });
+    },
+    recordCmsGalleryProgress({ projectId, actorId, attemptId, expectedStateRevision, pageId, index, fileName, receipt }) {
+      return transaction(() => {
+        const value = attempt(projectId, attemptId);
+        check(value?.actorId === actorId, "cms_attempt_not_found", "Dieser CMS-Auftrag gehört nicht zu diesem Ausführungskontext.", 404);
+        if (scopeId) check(database.prepare('SELECT actor_id FROM workspace_scopes WHERE scope_id=?').get(scopeId)?.actor_id === actorId,
+          'invalid_workspace_scope', 'Die Änderung gehört nicht zur Person dieser lokalen Arbeitsablage.', 403);
+        current(projectId, value.draftId, value.revision);
+        const { stateRevision, ...state } = value;
+        const continued = value.draftContinuation && canContinueCmsDraft(value);
+        check(stateRevision === fingerprint(state) && value.saveBinding === undefined && value.uncertainty === undefined && hasCmsDispatch(value)
+          && (continued || value.status === "dispatched" && value.receipt === null && value.receiptHash === undefined), "cms_repeat_blocked",
+        "Der Bildfortschritt benötigt genau denselben gestarteten oder fortgesetzten Squarespace-Auftrag.", 409);
+        const artifactPlan = artifact(projectId, value.planId);
+        check(artifactPlan?.kind === "cms-plan" && artifactPlan.draftId === value.draftId && artifactPlan.revision === value.revision,
+          "stale_cms_plan", "Der Bildfortschritt gehört zu keinem passenden aktuellen CMS-Plan.", 409);
+        const options = { attempt: value, plan: artifactPlan.payload };
+        const progress = value.galleryProgress === undefined ? undefined : validateCmsGalleryProgress(value.galleryProgress, options);
+        check(progress === undefined || progress.pageId === pageId, "cms_gallery_progress_changed",
+          "Der Bildfortschritt ist bereits an einen anderen Entwurf gebunden.", 409);
+        const rows = progress?.items ?? [], last = rows.at(-1), confirmed = receipt !== undefined;
+        let galleryProgress;
+        if (confirmed) {
+          check(last && index === rows.length - 1 && last.fileName === fileName, "cms_gallery_progress_changed",
+            "Der Bildupload wurde für diese Bildposition nicht vorgemerkt.", 409);
+          galleryProgress = validateCmsGalleryProgress({ pageId, items: [...rows.slice(0, -1), { fileName, receipt }] }, options);
+          if (last.receipt) {
+            const previous = { ...state, galleryProgress: { pageId, items: [...rows.slice(0, -1), { fileName }] } };
+            check(canonical(progress) === canonical(galleryProgress) && (expectedStateRevision === stateRevision
+              || expectedStateRevision === fingerprint(previous)), "cms_gallery_progress_changed",
+            "Für diese Bildposition wurde bereits ein anderer Upload bestätigt.", 409);
+            return value;
+          }
+        } else {
+          check(index === rows.length && (!last || last.receipt), "cms_gallery_progress_changed",
+            "Ein bereits vorgemerkter Bildupload muss zuerst in der Squarespace-Inhaltsbibliothek geklärt werden.", 409);
+          galleryProgress = validateCmsGalleryProgress({ pageId, items: [...rows, { fileName }] }, options);
+        }
+        check(expectedStateRevision === stateRevision, "cms_repeat_blocked", "Der gestartete CMS-Auftrag wurde inzwischen geändert.", 409);
+        return saveAttempt(projectId, { ...state, galleryProgress }, stateRevision);
+      });
+    },
     recordCmsSaveBinding({ projectId, actorId, attemptId, expectedStateRevision, binding }) {
       return transaction(() => {
         const value = attempt(projectId, attemptId);
@@ -344,12 +693,16 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
         if (scopeId) check(database.prepare('SELECT actor_id FROM workspace_scopes WHERE scope_id=?').get(scopeId)?.actor_id === actorId,
           'invalid_workspace_scope', 'Die Änderung gehört nicht zur Person dieser lokalen Arbeitsablage.', 403);
         current(projectId, value.draftId, value.revision);
-        check(value.status === "dispatched" && value.dispatchId && value.receipt === null, "cms_repeat_blocked",
-          "Nur ein gestarteter CMS-Auftrag ohne Quittung kann die Speicherbindung aufnehmen.", 409);
+        const continued = value.draftContinuation && value.draftContinuation.previousReceiptHash === value.receiptHash && hasUncertainCmsReceipt(value);
+        check(value.dispatchId && (continued || value.status === "dispatched" && value.receipt === null), "cms_repeat_blocked",
+          "Die Speicherbindung benötigt einen gestarteten oder eindeutig fortgesetzten Squarespace-Auftrag.", 409);
         const plan = artifact(projectId, value.planId);
         check(plan?.kind === "cms-plan" && plan.draftId === value.draftId && plan.revision === value.revision && plan.payload.schemaVersion === 2,
           "stale_cms_plan", "Die Speicherbindung gehört zu keinem passenden aktuellen CMS-Plan.", 409);
         const normalized = validateCmsSaveBinding(binding, { attempt: value, plan: plan.payload });
+        if (value.galleryProgress !== undefined) assertCmsGallerySaveProgress(value.galleryProgress, normalized, { attempt: value, plan: plan.payload });
+        check(!continued || normalized.pageId === value.draftContinuation.pageId, "cms_save_binding_conflict",
+          "Die Speicherbindung gehört nicht zum fortgesetzten Squarespace-Entwurf.", 409);
         const { stateRevision, saveBinding, ...state } = value;
         if (saveBinding !== undefined) {
           check(canonical(saveBinding) === canonical(normalized), "cms_save_binding_conflict",
@@ -376,6 +729,7 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
         check(plan?.kind === "cms-plan" && plan.draftId === value.draftId && plan.revision === value.revision && plan.payload.schemaVersion === 2,
           "stale_cms_plan", "Die Speicherbindung gehört zu keinem passenden aktuellen CMS-Plan.", 409);
         const binding = validateCmsSaveBinding(value.saveBinding, { attempt: value, plan: plan.payload });
+        if (value.galleryProgress !== undefined) assertCmsGallerySaveProgress(value.galleryProgress, binding, { attempt: value, plan: plan.payload });
         check(receipt?.schemaVersion === 2 && receipt.status === "saved-unpublished" && !Object.hasOwn(receipt, "recovery")
           && receipt.attemptId === attemptId && receipt.planHash === plan.payload.planHash && receipt.unpublished === true
           && receipt.contentHash === plan.payload.contentHash && receipt.imagesHash === plan.payload.imagesHash
@@ -410,6 +764,11 @@ export function createSqlitePageAuthoringRepository({ filename, localStorageConf
         const conflict = rows.some(row => row.receipt_id === input.receipt.id && row.payload_hash !== payloadHash)
           || state.receipt && fingerprint(state.receipt) !== fingerprint(input.receipt) && (state.status === "saved-unpublished" || success);
         const status = conflict || success && state.status !== "dispatched" ? "uncertain" : input.receipt.status;
+        if (status === "saved-unpublished" && state.galleryProgress !== undefined) {
+          const plan = artifact(input.projectId, state.planId);
+          check(state.saveBinding, "cms_save_binding_mismatch", "Für die bestätigten Galerieuploads fehlt die Speicherbindung.", 409);
+          assertCmsGallerySaveProgress(state.galleryProgress, state.saveBinding, { attempt: state, plan: plan?.payload });
+        }
         if (status === "saved-unpublished" && state.saveBinding) {
           assertCmsSaveReadback(state.saveBinding, input.receipt.readback, input.receipt.mediaBindings);
         }

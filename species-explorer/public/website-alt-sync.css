@@ -1,6 +1,4 @@
 .website-alt-sync-dialog { width: min(1100px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; }
-.website-alt-sync-header { display: flex; align-items: start; justify-content: space-between; gap: 20px; }
-.website-alt-sync-header h2 { margin-top: 0; }
 .website-alt-sync-status { padding: 10px 12px; border-left: 3px solid #29694b; background: #edf4ef; white-space: pre-wrap; }
 .website-alt-sync-comparisons { display: grid; gap: 16px; margin-top: 18px; }
 .website-alt-sync-card { display: grid; grid-template-columns: minmax(150px, 230px) minmax(0, 1fr); gap: 18px; padding: 14px; border: 1px solid #d2dcd6; border-radius: 8px; background: white; }

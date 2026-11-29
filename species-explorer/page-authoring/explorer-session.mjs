@@ -9,10 +9,18 @@ import { check,fields,text,identifier,fingerprint,normalizeActor,sha256,PageAuth
 
 const MAX_IMAGE_BYTES=20*1024*1024,MAX_BASE64=4*Math.ceil(MAX_IMAGE_BYTES/3);
 const writers=['admin','publisher','contributor'],publishers=['admin','publisher'];
-const actions=Object.freeze({create:'create',save:'save','confirm-empty':'confirmEmpty',preview:'preview',approve:'approve',
+const actions=Object.freeze({create:'create',save:'save','upgrade-template':'upgradeTemplate','confirm-empty':'confirmEmpty',preview:'preview',approve:'approve',
   'refresh-species':'refreshSpecies',refresh:'refreshFromProject',sync:'sync','prepare-cms-plan':'prepareCmsPlan',
+  'select-squarespace-pilot':'selectSquarespacePilot',
   'begin-cms-attempt':'beginCmsAttempt','create-unpublished-page':'createUnpublishedPage','recheck-squarespace-save':'recheckSquarespaceSave',
-  'reader-preview':'readerPreview','reader-adopt':'readerAdopt','conflict-preview':'conflictPreview','conflict-adopt':'conflictAdopt'});
+  'continue-squarespace-draft':'continueSquarespaceDraft',
+  'reader-preview':'readerPreview','reader-adopt':'readerAdopt','conflict-preview':'conflictPreview','conflict-adopt':'conflictAdopt',
+  'art-texts-preview':'draftRubricPreview','art-texts-apply':'draftRubricApply',
+  'website-update-preview':'websiteUpdatePreview','website-gallery-probe':'websiteGalleryProbe','website-text-update-approve':'websiteTextUpdateApprove',
+  'website-gallery-reorder-apply':'applyWebsiteGalleryReorder','website-gallery-reorder-recheck':'recheckWebsiteGalleryReorder',
+  'website-gallery-append-apply':'applyWebsiteGalleryAppend','website-gallery-append-recheck':'recheckWebsiteGalleryAppend',
+  'website-text-update-apply':'applyWebsiteTextUpdate','website-text-update-recheck':'recheckWebsiteTextUpdate',
+  'website-text-rollback-preview':'websiteTextRollbackPreview','website-text-rollback-approve':'websiteTextRollbackApprove'});
 const scopeOf=status=>status?.baseUrl && status.projectId && status.user?.id?fingerprint([status.baseUrl,status.projectId,status.user.id]):null;
 function permissions(state) {
   const status=state?.status||{},active=Boolean(status.user?.id)&&!['disconnected','authentication-required','closed','forbidden'].includes(status.connection);
@@ -66,7 +74,7 @@ export function createExplorerPageAuthoringSession({withClient,filename,localSto
   try {
     repository=injectedRepository||createRepository({filename,localStorageConfirmed});
     authorities=injectedAuthorities||createAuthorities({repoRoot});
-    const targetAuthority=cmsAdapter?.pageAuthoringAvailable===true&&typeof cmsAdapter.checkNewTarget==='function'
+    const targetAuthority=(cmsAdapter?.pageAuthoringAvailable===true||typeof cmsAdapter?.selectPilot==='function')&&typeof cmsAdapter.checkNewTarget==='function'
       ?{checkNew:(_context,path)=>cmsAdapter.checkNewTarget(path)}:null;
     workspace=createWorkspace({withClient,repository,speciesAuthority:authorities.speciesAuthority,mediaFacade:authorities.mediaFacade,targetAuthority,cmsAdapter});
     aiReader=createAiReader({withClient,repository,mediaFacade:authorities.mediaFacade,run,assertOpen:ensureOpen});
@@ -143,6 +151,12 @@ export function createExplorerPageAuthoringSession({withClient,filename,localSto
     if(action==='status')return snapshot();
     return run(async()=>{
       if(action==='templates')return {templates:listPageTemplates(),externalPublication:'not-performed'};
+      if(action==='website-preview'||action==='website-adopt') {
+        fields(payload,action==='website-preview'?['sourceScope','draftId','expectedRevision']:['sourceScope','token','confirmed']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Die Website-Übernahme benötigt ihre persönliche Projektbindung.');
+        const body={...payload,speciesId:identifier(id)};
+        return action==='website-preview'?workspace.websitePreview(body):workspace.websiteAdopt(body);
+      }
       if(['import-image','refresh-image','download-image','image-metadata'].includes(action))return mediaOperation(action,id,payload,searchParams);
       if(action==='list'){fields(payload,[]);return workspace.list();}
       if(action==='get') {
@@ -152,14 +166,45 @@ export function createExplorerPageAuthoringSession({withClient,filename,localSto
         check(wantedScope===undefined||result.sourceScope===wantedScope,'workspace_changed','Die Projektanmeldung wurde geändert.',409);return result;
       }
       check(Object.hasOwn(actions,action),'invalid_action','Diese Artseitenaktion ist nicht verfügbar.');
-      if(['begin-cms-attempt','create-unpublished-page','recheck-squarespace-save'].includes(action)) {
+      if(action==='select-squarespace-pilot') {
+        fields(payload,['sourceScope','draftId','expectedRevision']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Der Pilot benötigt die gespeicherte persönliche Projektbindung.');
+      }
+      if(['begin-cms-attempt','create-unpublished-page','continue-squarespace-draft','recheck-squarespace-save'].includes(action)) {
         fields(payload,action==='begin-cms-attempt'?['sourceScope','draftId','expectedRevision','planId','mutationId']
           :['sourceScope','draftId','attemptId','expectedStateRevision']);
         check(queryScope(searchParams)===undefined,'invalid_scope','Die Websitevorbereitung benötigt ihre gespeicherte persönliche Projektbindung.');
       }
       if(action==='reader-preview'||action==='reader-adopt') {
-        fields(payload,action==='reader-preview'?['sourceScope','draftId','expectedRevision','expectedBindingRevision']:['sourceScope','draftId','token']);
+        fields(payload,action==='reader-preview'?['sourceScope','draftId','expectedRevision','expectedBindingRevision']:['sourceScope','draftId','token','rubricChoices']);
         check(queryScope(searchParams)===undefined,'invalid_scope','Die Artübernahme bindet ihre Projektquelle ausschließlich über die gespeicherte Anfrage.');
+      }
+      if(action==='art-texts-preview'||action==='art-texts-apply') {
+        fields(payload,action==='art-texts-preview'?['sourceScope','draftId','expectedRevision','expectedBindingRevision']
+          :['sourceScope','draftId','token','selectedSectionIds','mutationId','confirmed']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Der Arttextvergleich benötigt die Projektbindung in der Anfrage.');
+      }
+      if(action==='website-update-preview'||action==='website-text-update-approve') {
+        fields(payload,action==='website-update-preview'?['sourceScope','expectedRevision','expectedBindingRevision']
+          :['sourceScope','token','rubricIds','confirmed']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Der Website-Vergleich benötigt die Projektbindung in der Anfrage.');
+      }
+      if(action==='website-gallery-probe') {
+        fields(payload,['sourceScope','expectedRevision','expectedBindingRevision','expectedGalleryFingerprint']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Die Galerieprüfung benötigt die Projektbindung in der Anfrage.');
+      }
+      if(['website-gallery-reorder-apply','website-gallery-reorder-recheck','website-gallery-append-apply','website-gallery-append-recheck'].includes(action)) {
+        fields(payload,action.endsWith('-apply')?['sourceScope','token','confirmed']:['sourceScope','dispatchId']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Die Galerieübertragung benötigt ihre persönliche Projektbindung.');
+      }
+      if(action==='website-text-update-apply'||action==='website-text-update-recheck') {
+        fields(payload,action==='website-text-update-apply'?['sourceScope','approvalId','confirmed']:['sourceScope','dispatchId']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Die Website-Übertragung benötigt die persönliche Projektbindung in der Anfrage.');
+      }
+      if(action==='website-text-rollback-preview'||action==='website-text-rollback-approve') {
+        fields(payload,action==='website-text-rollback-preview'?['sourceScope','dispatchId','expectedRevision','expectedBindingRevision']
+          :['sourceScope','dispatchId','token','confirmed']);
+        check(queryScope(searchParams)===undefined,'invalid_scope','Die Website-Rücknahme benötigt die persönliche Projektbindung in der Anfrage.');
       }
       if(action==='conflict-preview'||action==='conflict-adopt') {
         fields(payload,['sourceScope','draftId','expectedRevision','expectedBindingRevision',...(action==='conflict-adopt'

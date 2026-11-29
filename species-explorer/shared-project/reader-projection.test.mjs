@@ -7,6 +7,7 @@ import { validateSpeciesRecord, projectSpeciesRecordToCatalog } from './species-
 import { buildPageEditorialAdoption } from './species-editorial-adoption.mjs';
 import { speciesPageSourceHash } from './species-editorial.mjs';
 import { projectSpeciesRecordToReader, readerMediaRequirements } from './reader-projection.mjs';
+import { readSpeciesRubrics } from './species-rubrics.mjs';
 import { initialDocument, normalizeSpeciesSnapshot, NORMAL_ASSET_FILES, emptySectionHash } from '../page-authoring/model.mjs';
 import { encodePageAuthoringDraft, pageAuthoringObjectId } from '../page-authoring/shared.mjs';
 
@@ -117,7 +118,7 @@ test('already public legacy embedded assessment prose stays exact, while new gen
   assert.ok(!JSON.stringify(result).includes('PRIVATE_ASSESSMENT_BINDING'));
 });
 
-test('Record2 preserves rich blocks, sources and genuine empty decisions without serializing editorial provenance or actors', () => {
+test('Record2 preserves rich blocks and sources and leaves the saved decisions for empty sections in the original', () => {
   const source = rich(record(), document => {
     const habitat = document.sections.find(section => section.id === 'habitat'); habitat.blocks = [];
     document.emptyConfirmations[habitat.id] = { sectionHash: emptySectionHash(habitat), actorId: 'PRIVATE_EMPTY_ACTOR', confirmedAt: '2026-11-01T12:00:00.000Z', reason: 'Bewusst nicht erforderlich' };
@@ -125,13 +126,67 @@ test('Record2 preserves rich blocks, sources and genuine empty decisions without
   const before = structuredClone(source), result = projectSpeciesRecordToReader(source, { resolveMedia: imageResolver });
   assert.equal(result.content.kind, 'structured'); assert.equal(result.content.title, source.editorial.title);
   assert.deepEqual(result.content.introduction, source.editorial.introduction); assert.deepEqual(result.content.sources, source.editorial.sources);
-  for (const section of source.editorial.sections) {
+  assert.deepEqual(result.content.sections.map(({ id }) => id), ['general', 'appearance', 'map']);
+  assert.equal(source.editorial.sections.find(({ id }) => id === 'habitat').emptyDecision.reason, 'Bewusst nicht erforderlich');
+  for (const section of source.editorial.sections.filter(({ id }) => ['general', 'appearance', 'map'].includes(id))) {
     const actual = result.content.sections.find(item => item.id === section.id);
     assert.deepEqual(actual.blocks, section.blocks); assert.deepEqual(actual.sources, section.sources);
     assert.equal(actual.requested, section.requested); assert.equal(actual.intentionallyEmpty, section.emptyDecision !== null);
   }
   assert.deepEqual(forbiddenKeys(result), []); assert.ok(!JSON.stringify(result).includes('PRIVATE_')); assert.deepEqual(source, before);
   result.content.introduction[0].text = 'Nur DTO geändert'; assert.deepEqual(source, before);
+});
+
+test('legacy reader and app content exclude draft rubric data while retaining technical rows and unknown original text', () => {
+  const source = record();
+  source.editorial.sections.unshift({ id: 'intro', title: 'Testkauz – Untersuchte Art', text: '', intentionallyEmpty: true });
+  for (const [id, title, text] of [['appearance', 'Aussehen', 'Alter Text'], ['habitat', 'Lebensraum', 'Unterdrückter Import'], ['food', 'Nahrung', 'Anderer unterdrückter Import']])
+    source.editorial.sections.push({ id, title, text, intentionallyEmpty: false });
+  source.editorial.sections.push({ id: 'map', title: 'Verbreitungskarte', text: '', intentionallyEmpty: true });
+  source.editorialRubrics = { appearance: { state: 'active', text: 'Neuer Text' }, habitat: { state: 'in-preparation', text: 'PRIVATE_DRAFT' },
+    food: { state: 'not-relevant', text: 'PRIVATE_INACTIVE' }, migration: { state: 'missing', text: 'PRIVATE_MISSING' } };
+  const before = structuredClone(source), catalog = projectSpeciesRecordToCatalog(source), reader = projectSpeciesRecordToReader(source);
+  assert.deepEqual(catalog.sections, reader.content.sections);
+  assert.deepEqual(catalog.sections.map(({ title }) => title), ['Allgemein', 'Testkauz – Untersuchte Art', 'Vorhandener Fachtext', 'Aussehen', 'Verbreitungskarte']);
+  assert.equal(catalog.sections.find(({ id }) => id === 'appearance').text, 'Neuer Text');
+  for (const output of [catalog, reader]) assert.doesNotMatch(JSON.stringify(output), /PRIVATE_DRAFT|PRIVATE_INACTIVE|PRIVATE_MISSING|Unterdrückter Import|Anderer unterdrückter Import|editorialRubrics|in-preparation/);
+  assert.deepEqual(source, before);
+});
+
+test('active structured rubrics retain unchanged rich blocks and omit draft content while preserving the reader module boundaries', () => {
+  const source = rich(record(), document => {
+    document.sections.find(({ id }) => id === 'habitat').blocks = [{ type: 'paragraph', text: 'Nicht mehr verfügbarer Import' }];
+  });
+  const imported = readSpeciesRubrics(source), appearance = imported.find(({ id }) => id === 'appearance');
+  source.editorialRubrics = { appearance: { state: 'active', text: appearance.text }, habitat: { state: 'in-preparation', text: 'PRIVATE_DRAFT' },
+    migration: { state: 'active', text: 'Neuer Zugtext' }, food: { state: 'active', text: 'Neuer Text\n\nZweiter Absatz' } };
+  const before = structuredClone(source), result = projectSpeciesRecordToReader(source, { resolveMedia: imageResolver });
+  assert.deepEqual(result.content.sections.map(({ id }) => id), ['general', 'appearance', 'rubric-migration', 'food', 'map']);
+  const originalAppearance = before.editorial.sections.find(({ id }) => id === 'appearance');
+  assert.deepEqual(result.content.sections[1].blocks, originalAppearance.blocks);
+  assert.deepEqual(result.content.sections[1].sources, originalAppearance.sources);
+  assert.deepEqual(result.content.sections[3].blocks, [{ type: 'paragraph', text: 'Neuer Text\n\nZweiter Absatz' }]);
+  assert.equal(result.content.sections[0].kind, 'general-module');
+  assert.equal(result.content.sections.at(-1).kind, 'map-module');
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_DRAFT|Nicht mehr verfügbarer Import|editorialRubrics/);
+  assert.deepEqual(source, before);
+});
+
+test('rich rubric overlays preserve bound sources of edited and source-only sections and deduplicate exact usages', () => {
+  const source = rich(), sections = source.editorial.sections;
+  const appearance = sections.find(({ id }) => id === 'appearance'), observation = sections.find(({ id }) => id === 'observation');
+  const additionalSource = { id: 'other-source', label: 'Weitere Fachquelle', url: 'https://example.org/another' };
+  sections.splice(-1, 0, { ...structuredClone(appearance), id: 'appearance-2', blocks: [{ type: 'paragraph', text: 'Anderes Aussehen' }],
+    sources: [...appearance.sources, additionalSource] });
+  observation.sources.push({ id: 'reference-only', label: 'Quellennachweis ohne Prosa' });
+  source.editorialRubrics = { appearance: { state: 'active', text: 'Überarbeitetes Aussehen' } };
+
+  const { content } = projectSpeciesRecordToReader(source, { resolveMedia: imageResolver });
+  assert.deepEqual(content.sections.map(({ id }) => id), ['general', 'appearance', 'observation', 'map']);
+  assert.deepEqual(content.sections.find(({ id }) => id === 'appearance').sources, [...appearance.sources, additionalSource]);
+  const visibleOnlyAsSources = content.sections.find(({ id }) => id === 'observation');
+  assert.deepEqual(visibleOnlyAsSources.blocks, []);
+  assert.deepEqual(visibleOnlyAsSources.sources, observation.sources);
 });
 
 test('Record2 gallery retains usage identities, repeated asset, ordering, exact alt/caption and decorative choice', () => {

@@ -100,7 +100,7 @@ function exactObject(object, preview) {
   return record;
 }
 
-/** A reviewed online draft over the existing client. No local mutation, importer, media generation, sync or approval. */
+/** A reviewed online draft over the existing client with a personal resume reference. */
 export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation, isSourceReady = () => true,
   clock = Date.now, tokenId = randomUUID, ttlMs = 15 * 60 * 1000 } = {}) {
   check(typeof withClient === "function" && typeof prepareLocalCreation === "function" && typeof clock === "function" && typeof tokenId === "function"
@@ -126,11 +126,35 @@ export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation
     check(value?.speciesCreation === 1, 409, "species_creation_server_required", "Der Projektdienst benötigt zuerst die gebundene gemeinsame Artanlage. Es wurde nichts angelegt.");
     check(value.projectId === expected.binding.projectId && value.user?.id === expected.binding.userId && value.user.role === expected.binding.role,
       409, "species_creation_changed", changed);
+    return value;
   }
   async function prepare(input) {
     sourceReady();
     const { sourceScope: ignoredScope, ...local } = input;
     const value = await prepareLocalCreation(copy(local)); active(); sourceReady(); return preparedSource(value, input);
+  }
+  async function findArchivedIdentity(client, state, initial, record) {
+    // Start just before the exact slug in the archive's sorted listing.
+    let after = record.id.slice(0, -1).replace(/-$/, "") || undefined;
+    for (;;) {
+      const page = await client.readSpeciesLifecycle(null, after, { requiredBinding: initial.binding });
+      await current(client, state, initial);
+      check(Array.isArray(page?.archives), 502, "invalid_response", "Das Archiv des gemeinsamen Bestands konnte nicht geprüft werden.");
+      const archived = page.archives.find(item => item?.id === record.id);
+      if (archived) {
+        const scientificName = `${record.input.genus} ${record.input.species}`;
+        check(typeof archived.scientificName === "string" && archived.scientificName.toLowerCase() === scientificName.toLowerCase(),
+          409, "species_archived", "Diese Kennung ist im Archiv bereits für eine Art belegt. Bitte die Art unter „Archivierte Arten“ prüfen.");
+        check(UUID.test(archived.revision || "") && typeof archived.germanName === "string",
+          502, "invalid_response", "Der archivierte Artstand konnte nicht eindeutig geprüft werden.");
+        return { id: archived.id, germanName: archived.germanName, scientificName: archived.scientificName, revision: archived.revision };
+      }
+      if (page.nextAfter === null) return null;
+      check(typeof page.nextAfter === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(page.nextAfter)
+        && page.nextAfter > (after ?? ""), 502, "invalid_response", "Die Archivliste konnte nicht vollständig geprüft werden.");
+      if (page.nextAfter >= record.id) return null;
+      after = page.nextAfter;
+    }
   }
   function confirmed(preview, object, recovered) {
     const record = exactObject(object, preview);
@@ -142,10 +166,47 @@ export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation
         : "Die Art ist als gemeinsamer Entwurf angelegt. Fachdaten, Artdateien, Freigabe und Website bleiben eigene Schritte." };
   }
   function reviewedToken(payload, state) {
-    active(); const input = copy(payload); fields(input, ["token"], ["token"]); invalid(typeof input.token === "string" && ID.test(input.token));
+    active(); const input = copy(payload); fields(input, ["token", "guided"], ["token"]);
+    invalid(typeof input.token === "string" && ID.test(input.token) && (input.guided === undefined || input.guided === true));
     const preview = previews.get(input.token); check(preview, 409, "review_required", "Bitte die neue Art zuerst prüfen. Abgelaufene oder geschlossene Vorschauen senden keinen Anlageauftrag.");
     const initial = authority(state); check(initial.sha256 === preview.authority.sha256, 409, "species_creation_changed", changed);
     return { input, preview, initial };
+  }
+  const journalAvailable = client => typeof client.readSpeciesCreation === "function" && typeof client.writeSpeciesCreation === "function";
+  const readJournal = (client, initial) => client.readSpeciesCreation(initial.binding);
+  const writeJournal = (client, initial, expected, next) => client.writeSpeciesCreation(initial.binding, expected, next);
+  const journalStamp = entry => digest(canonicalJson(entry));
+  const ownUnapprovedDraft = (object, initial) => object?.kind === "species" && UUID.test(object.revision || "")
+    && object.authorId === initial.binding.userId && object.approval === "draft" && object.approvedRevision === null
+    && !object.localPending && !object.localConflict;
+  function initialDraft(object, entry, initial) {
+    return ownUnapprovedDraft(object, initial) && object.ordinal === 1 && object.parentRevision === null
+      && digest(objectJson(object.data)) === entry.recordHash;
+  }
+  async function journalObject(client, entry, initial) {
+    try { return await client.getObject("species", entry.id, { serverOnly: true, requiredBinding: initial.binding }); }
+    catch (error) {
+      if (error?.status === 404 || error?.statusCode === 404 || ["not_found", "object_not_cached"].includes(error?.code)) return null;
+      throw error;
+    }
+  }
+  function confirmedEntry(entry, object, abort) {
+    return { id: entry.id, revision: object.revision, step: entry.step, abort };
+  }
+  async function resumeReference(client, state, initial) {
+    const entry = await readJournal(client, initial);
+    if (!entry) return null;
+    await client.refresh(); await current(client, state, initial);
+    const object = await journalObject(client, entry, initial);
+    await current(client, state, initial);
+    // A fresh server read can identify an uncertain reference without changing the saved checkpoint.
+    const resumable = ownUnapprovedDraft(object, initial) && (object.revision === entry.revision
+      || entry.recordHash && initialDraft(object, entry, initial));
+    const reference = { id: entry.id, stamp: journalStamp(entry) };
+    if (!resumable) return { ...reference, state: object ? "changed" : "missing" };
+    const record = validateSpeciesRecord(object.data, entry.id);
+    return { ...reference, state: "confirmed", name: record.input.german, revision: object.revision, step: entry.step,
+      abortRevision: entry.abort ? object.revision : "", ...(entry.recordHash ? { needsCheckpoint: true } : {}) };
   }
   async function recoverReviewed(client, state, { input, preview, initial }) {
     // This is a read-only decision even when the original create request never reached this adapter.
@@ -160,22 +221,39 @@ export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation
       throw error;
     }
     await current(client, state, initial);
-    const result = confirmed(preview, object, true); previews.delete(input.token); return result;
+    const result = confirmed(preview, object, true);
+    let journal;
+    if (journalAvailable(client)) {
+      const entry = await readJournal(client, initial);
+      if (entry?.id === preview.record.id && entry.recordHash === preview.recordHash && initialDraft(object, entry, initial)) {
+        journal = confirmedEntry(entry, object, false);
+        await writeJournal(client, initial, entry, journal);
+      }
+    }
+    previews.delete(input.token);
+    return { ...result, ...(journal ? { creationJournal: journalStamp(journal) } : {}) };
   }
   return Object.freeze({
     availability: () => withClient(async (client, state) => {
       active(); sourceReady(); const initial = authority(state);
       await support(client, state, initial); await current(client, state, initial); sourceReady();
-      return { available: true, source, sourceScope: initial.sourceScope };
+      const supported = journalAvailable(client), resume = supported ? await resumeReference(client, state, initial) : null;
+      return { available: true, source, sourceScope: initial.sourceScope, ...(supported ? { creationJournalAvailable: true } : {}),
+        ...(resume ? { resume } : {}) };
     }),
     preview: payload => withClient(async (client, state) => {
       active(); sourceReady(); const input = request(payload), initial = authority(state);
       check(input.sourceScope === initial.sourceScope, 409, "species_creation_changed", changed);
-      await support(client, state, initial); await client.refresh(); await current(client, state, initial);
+      const capabilities = await support(client, state, initial); await client.refresh(); await current(client, state, initial);
       const value = await prepare(input); await current(client, state, initial);
       collides(await client.listObjects(), value.record); await current(client, state, initial);
       check(![...previews.values()].some(entry => entry.state === "uncertain" && entry.authority.sourceScope === initial.sourceScope && entry.record.id === value.record.id),
         409, "species_creation_unconfirmed", "Für diese Art ist eine frühere Anlageantwort noch offen. Bitte zuerst mit deren bestehender Vorschau den tatsächlichen Serverstand prüfen; es wird kein weiterer Anlageauftrag vorbereitet.");
+      if (capabilities.speciesLifecycle === 1) {
+        const archivedSpecies = await findArchivedIdentity(client, state, initial, value.record);
+        sourceReady();
+        if (archivedSpecies) return { source, sourceScope: initial.sourceScope, archivedSpecies };
+      }
       const now = active(); check(previews.size < 100, 429, "species_creation_limit", "Es sind bereits 100 Artvorschauen oder offene Anlageausgänge vorhanden. Bitte diese zuerst gezielt prüfen.");
       const token = tokenId(); invalid(typeof token === "string" && ID.test(token));
       check(!previews.has(token), 500, "species_creation_unavailable", "Die Artvorschau konnte nicht eindeutig gebunden werden.");
@@ -184,7 +262,7 @@ export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation
       return { source, sourceScope: initial.sourceScope, token, expiresAt: new Date(now + ttlMs).toISOString(), species: speciesView(value.record),
         warnings: ["Die Bestätigung legt genau diese Art als Entwurf im gemeinsamen Dienst an. Sie schreibt keine lokale Artenliste und startet keine Pipeline oder Veröffentlichung.",
           "Artdateien und erzeugte Fachdaten sind noch nicht bereitgestellt. Die geprüfte manuelle Taxonomieauswahl bleibt vollständig am Entwurf erhalten.",
-          "Bei einer unklaren Antwort wird nicht erneut angelegt. Offene Anlageausgänge sind nur in dieser Sitzung gebunden; nach einem Neustart zuerst den gemeinsamen Bestand prüfen."] };
+          "Bei einer unklaren Antwort wird der vorhandene Serverstand geprüft. Es wird keine zweite Anlage gesendet."] };
     }),
     recover: payload => withClient(async (client, state) => recoverReviewed(client, state, reviewedToken(payload, state))),
     create: payload => withClient(async (client, state) => {
@@ -194,15 +272,65 @@ export function createExplorerSpeciesCreation({ withClient, prepareLocalCreation
       const fresh = await prepare(preview.input); await current(client, state, initial);
       check(fresh.sha256 === preview.sha256 && fresh.recordHash === preview.recordHash, 409, "species_creation_changed", changed);
       collides(await client.listObjects(), preview.record); await current(client, state, initial);
-      await support(client, state, initial);
+      const capabilities = await support(client, state, initial);
       const last = await prepare(preview.input); await current(client, state, initial);
       check(last.sha256 === preview.sha256 && last.recordHash === preview.recordHash, 409, "species_creation_changed", changed);
       check(previews.get(input.token) === preview && active() < preview.expiresAt, 409, "review_required", "Die Artvorschau ist abgelaufen. Bitte erneut prüfen.");
+      const entry = input.guided && journalAvailable(client) ? { id: preview.record.id, recordHash: preview.recordHash, step: 2 } : null;
+      if (entry) await writeJournal(client, initial, null, entry);
       // A failed POST, including a lost response or failed pull, is never repeated by this token.
       preview.state = "uncertain";
       const object = await client.createObject({ kind: "species", id: preview.record.id, data: copy(preview.record), boundSpeciesCreation: true,
         requiredBinding: { ...initial.binding } });
-      await current(client, state, initial); const result = confirmed(preview, object, false); previews.delete(input.token); return result;
+      await current(client, state, initial); const result = confirmed(preview, object, false);
+      const abort = capabilities.speciesCreationCancellation === 1;
+      let journal;
+      if (entry && initialDraft(object, entry, initial)) {
+        journal = confirmedEntry(entry, object, abort);
+        await writeJournal(client, initial, entry, journal);
+      }
+      previews.delete(input.token);
+      return { ...result, ...(abort ? { creationCancellationAvailable: true } : {}),
+        ...(journal ? { creationJournal: journalStamp(journal) } : {}) };
+    }),
+    journal: payload => withClient(async (client, state) => {
+      active();
+      const input = copy(payload), initial = authority(state);
+      fields(input, ["sourceScope", "id", "stamp", "action", "revision", "step"], ["sourceScope", "id", "stamp", "action"]);
+      invalid(input.sourceScope === initial.sourceScope && typeof input.id === "string" && ID.test(input.id)
+        && typeof input.stamp === "string" && HASH.test(input.stamp) && ["progress", "finish", "dismiss", "disable-abort"].includes(input.action));
+      check(journalAvailable(client), 409, "species_creation_unavailable", "Auf diesem Arbeitsplatz kann kein Artanlagestand gespeichert werden.");
+      const entry = await readJournal(client, initial);
+      check(entry && entry.id === input.id && journalStamp(entry) === input.stamp, 409,
+        "species_creation_journal_changed", "Der gespeicherte Stand gehört zu einer anderen oder neueren Artanlage. Bitte „Neue Art“ erneut öffnen.");
+      if (input.action === "dismiss") {
+        invalid(input.revision === undefined && input.step === undefined);
+        await writeJournal(client, initial, entry, null);
+        return { sourceScope: initial.sourceScope, id: entry.id, cleared: true };
+      }
+      invalid(typeof input.revision === "string" && UUID.test(input.revision));
+      const object = await journalObject(client, entry, initial);
+      await current(client, state, initial);
+      const matched = entry.revision ? object?.revision === entry.revision || object?.parentRevision === entry.revision
+        : entry.recordHash && initialDraft(object, entry, initial);
+      check(matched && ownUnapprovedDraft(object, initial) && object.revision === input.revision, 409,
+      "species_creation_journal_changed", "Diese Artfassung wurde außerhalb der geführten Anlage verändert oder wartet auf einen Abgleich. Die Art bleibt erhalten.");
+      if (input.action === "finish") {
+        invalid(input.step === undefined);
+        await writeJournal(client, initial, entry, null);
+        return { sourceScope: initial.sourceScope, id: entry.id, cleared: true };
+      }
+      if (input.action === "disable-abort") {
+        invalid(input.step === undefined);
+        check(entry.abort && entry.revision === object.revision, 409, "species_creation_journal_changed", "Der Artanlageabbruch ist für diese Fassung nicht vorgemerkt.");
+        const next = { ...entry, abort: false };
+        await writeJournal(client, initial, entry, next);
+        return { sourceScope: initial.sourceScope, id: entry.id, stamp: journalStamp(next) };
+      }
+      invalid(Number.isInteger(input.step) && input.step >= 2 && input.step <= 4);
+      const next = { ...confirmedEntry(entry, object, entry.abort === true), step: input.step };
+      await writeJournal(client, initial, entry, next);
+      return { sourceScope: initial.sourceScope, id: entry.id, stamp: journalStamp(next) };
     }),
     close() { closed = true; previews.clear(); },
   });

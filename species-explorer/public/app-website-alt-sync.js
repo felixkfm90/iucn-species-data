@@ -24,8 +24,9 @@
     if (typeof fetchJson !== "function" || typeof createDialogController !== "function" || typeof safeImageUrl !== "function"
       || !documentRef?.createElement || !documentRef.body || apiPrefix !== BASE) throw new TypeError("Gemeinsame Bildtexte benötigen den vorhandenen Dialog-, Vorschau- und API-Anschluss.");
     const make = (tag, text = "", className = "") => { const node = documentRef.createElement(tag); node.textContent = text; if (className) node.className = className; return node; };
-    const dialog = make("dialog", "", "website-alt-dialog website-alt-sync-dialog"), shell = make("div", "", "website-alt-shell"), header = make("header", "", "website-alt-sync-header");
-    const heading = make("h2", "Gemeinsame Bildtexte"), closeButton = make("button", "Schließen"); closeButton.type = "button";
+    const dialog = make("dialog", "", "edit-dialog website-alt-dialog website-alt-sync-dialog"), shell = make("div", "", "website-alt-shell"), header = make("header", "", "website-alt-header");
+    const heading = make("h2", "Gemeinsame Bildtexte"), closeButton = make("button", "×", "edit-close");
+    closeButton.type = "button"; closeButton.setAttribute("aria-label", "Gemeinsame Bildtexte schließen");
     heading.id = `website-alt-sync-title-${Math.random().toString(36).slice(2)}`; dialog.setAttribute("aria-labelledby", heading.id); header.append(heading, closeButton);
     const intro = make("p", "Hier teilt ihr gespeicherte Bildtexte und Prüfstände. Die Übernahme in Squarespace bleibt ein eigener Schritt.", "website-alt-note");
     const status = make("p", "", "website-alt-sync-status"), summary = make("p", "", "website-alt-note"), actions = make("div", "", "website-alt-actions");
@@ -35,7 +36,8 @@
     const comparisons = make("div", "", "website-alt-sync-comparisons"), buttons = {};
     for (const [id, text] of Object.entries({ refresh: "Stand neu lesen", link: "Seite gemeinsam verwenden", send: "Meine gespeicherten Änderungen senden", pull: "Gemeinsamen Stand laden",
       import: "Geladene Fassung auf diesem PC übernehmen", current: "Gemeinsame Fassung wählen", local: "Meine Fassung wählen" })) {
-      const node = make("button", text); node.type = "button"; buttons[id] = node; actions.append(node);
+      const style = ["link", "send", "import", "current", "local"].includes(id) ? "website-alt-primary" : "edit-preview-button";
+      const node = make("button", text, style); node.type = "button"; buttons[id] = node; actions.append(node);
     }
     shell.append(header, intro, status, summary, adoptLabel, actions, comparisons); dialog.append(shell); documentRef.body.append(dialog);
     let selection = null, snapshot = null, record = null, conflicts = [], busy = false, disposed = false, uncertain = false, epoch = 0, message = "", adoption = false;
@@ -107,7 +109,7 @@
       const canAct = canEdit() && !busy && !uncertain && !unavailable && permission("canEdit") && Boolean(record?.pageRevision) && !snapshot?.busy;
       heading.textContent = selection?.title ? `${selection.title} · gemeinsame Bildtexte` : "Gemeinsame Bildtexte";
       status.textContent = message;
-      summary.textContent = unavailable ? "Gemeinsames Projekt in der Desktop-App einrichten." : snapshot && !permission("canEdit") ? "Zuerst unter Datenbank-Aktionen → Weitere Aktionen → Backup und Einstellungen → Gemeinsames Projekt anmelden."
+      summary.textContent = unavailable ? "Gemeinsames Projekt in der Desktop-App einrichten." : snapshot && !permission("canEdit") ? "Zuerst unter Einstellungen → Projektverbindung anmelden."
         : record ? `${STATES[record.state] || (linked ? "Seitenstand geladen" : "Nur auf diesem PC · noch nicht verknüpft")}${record.pageRevision ? ` · lokal ${record.pageRevision.slice(0, 8)}` : ""}${remoteRevision() ? ` · gemeinsam ${remoteRevision().slice(0, 8)}` : ""}` : "";
       const activeApprovals = record?.page?.images?.some(image => image.approval);
       adoptLabel.hidden = !permission("canApprove") || !activeApprovals; adopt.disabled = !canAct; adopt.checked = adoption;

@@ -29,6 +29,8 @@
       renderAssetReviewList,
       soundSearchOutcome,
       loadData,
+      selectSpecies,
+      openSpeciesPage,
       showQuickConfirm,
       iucnDistributionMapUrl,
       safeUrl,
@@ -56,7 +58,11 @@
       const nextButton = dialog.querySelector(".new-species-next-button");
       const backButton = dialog.querySelector(".new-species-back-button");
       const saveButton = dialog.querySelector(".new-species-save-button");
+      const pageButton = dialog.querySelector(".new-species-page-button");
       const abortButton = dialog.querySelector(".new-species-abort-button");
+      const sharedAbortMessage = dialog.querySelector(".new-species-shared-abort-message");
+      const sharedNameMessage = dialog.querySelector(".new-species-shared-name-message");
+      const sharedNameRetry = dialog.querySelector(".new-species-shared-name-retry");
       const jsonPreview = dialog.querySelector(".new-species-json");
       const derivedFields = [...dialog.querySelectorAll("[data-derived]")];
       const portraitInstructions = dialog.querySelector(".new-species-portrait-instructions");
@@ -108,22 +114,127 @@
       let dialogGeneration = 0;
       const isCurrentDialog = (generation) => generation === dialogGeneration;
       let creationWorkspace = "local", sharedScope = "", sharedEpoch = 0, sharedSignature = "", sharedCandidate = null, sharedAttempted = false;
-      let sharedControlValues = [];
+      let sharedControlValues = [], sharedAbortRevision = "", sharedNamePreference = null;
+      let sharedGeneralBaseline = "", sharedGeneralOrigin = "", sharedGeneralChanges = null, sharedGeneralReceipt = null, archivedIdentity = null;
+      let sharedJournalAvailable = false, sharedJournal = null, sharedJournalWrites = Promise.resolve(), sharedJournalPending = 0;
+      let sharedAutomaticLookups = null;
       const pendingSharedCreations = new Map();
+      const confirmedSharedCreations = new Map();
       const pendingSharedNotice = "Die letzte gemeinsame Artanlage ist noch nicht bestätigt. Über „Neue Art“ kann die Serverprüfung wieder geöffnet werden.";
       const introduction = dialog.querySelector(".new-species-introduction"), previewWarning = preview.querySelector(".edit-warning");
       const jsonLabel = dialog.querySelector(".new-species-json-label");
       const sharedFields = dialog.querySelector(".new-species-fields");
-      const sameSharedSource = () => creationWorkspace === "shared-project" && state.workspace === "shared-project"
-        && (state.workspaceEpoch || 0) === sharedEpoch && state.workspaceStatus?.sourceScope === sharedScope;
+      const derivedPreview = preview.querySelector(".new-species-derived");
+      const generalChangesList = dialog.querySelector(".new-species-general-changes");
+      const restoreArchivedButton = dialog.querySelector(".new-species-restore-archived");
+      const sharedMediaPanel = dialog.querySelector(".new-species-shared-media");
+      let sharedMedia = null, sharedMediaBusy = false, sharedMediaBinding = "", sharedMediaRetry = null, sharedMediaProgress = null;
+      let sharedPortraitPending = false;
+      let sharedMediaRetryNotice = "", sharedMediaUnconfirmed = false;
+      const sharedMediaInputs = new Map();
+      const mediaBinding = item => JSON.stringify([item.id, item.sourceScope, item.revision, item.editRevision]);
+      const sameSharedWorkspace = () => creationWorkspace === "shared-project" && state.workspace === "shared-project"
+        && (state.workspaceEpoch || 0) === sharedEpoch;
+      const sameSharedSource = () => sameSharedWorkspace() && state.workspaceStatus?.sourceScope === sharedScope;
       const sharedAllowed = (recovery = false) => sameSharedSource() && state.editMode === true && !state.dataLoading
         && state.workspaceStatus?.available !== false && state.workspaceStatus?.permissions?.canRead === true
         && state.workspaceStatus?.permissions?.canEdit === true && (recovery || state.workspaceStatus?.connection === "online"
           && state.workspaceStatus?.permissions?.canCreate === true);
-      const currentInputSignature = () => JSON.stringify([speciesValues(), selectedTaxonomyMasterId(), selectedTaxonomyReference()]);
+      const findSharedSpecies = (id, sourceScope, revision) => state.species.find(entry => entry.id === id
+        && entry.source === "shared-project" && entry.sourceScope === sourceScope && entry.sourcePermissions?.canEditManual === true
+        && (!revision || entry.revision === revision && entry.approval === "draft" && entry.approvedRevision === null
+          && !entry.localPending && !entry.localConflict));
+      const currentSharedSpecies = () => savedSpeciesId && sharedAllowed(true)
+        ? findSharedSpecies(savedSpeciesId, sharedScope, sharedJournal?.revision) ?? null : null;
+      const hasSharedFacts = species => /^[1-9]\d*$/.test(String(species?.iucn?.assessmentId ?? ""));
+      const mayAbortSharedCreation = () => {
+        if (!sharedAbortRevision || completed || !sharedAllowed()) return false;
+        const species = currentSharedSpecies();
+        return species?.revision === sharedAbortRevision && species.approval === "draft" && species.approvedRevision === null
+          && !species.localPending && !species.localConflict;
+      };
+      const setSharedAbortMessage = createMessageSetter(sharedAbortMessage, "edit-message new-species-shared-abort-message");
+      const changeSharedJournal = ({ sourceScope, id, stamp, action, revision, step }) => fetchJson("/api/shared-project/species/new/journal", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceScope, id, stamp, action, revision, step }),
+      });
+      const saveSharedJournal = (action, { revision, step } = {}) => {
+        const generation = dialogGeneration, sourceScope = sharedScope, id = savedSpeciesId;
+        const current = () => isCurrentDialog(generation) && sameSharedSource() && state.editMode === true;
+        const keepsJournal = action === "progress" || action === "disable-abort";
+        sharedJournalPending++;
+        const work = async () => {
+          if (!sharedJournal || !current()) return current();
+          const result = await changeSharedJournal({ sourceScope, id, stamp: sharedJournal.stamp, action,
+            revision: action === "dismiss" ? undefined : revision || sharedJournal.revision, step });
+          if (!current()) return false;
+          if (result?.sourceScope !== sourceScope || result.id !== id || (keepsJournal
+            ? !/^[a-f0-9]{64}$/.test(result.stamp || "") : result.cleared !== true))
+            throw new Error("Der gespeicherte Artanlagestand wurde nicht eindeutig bestätigt.");
+          sharedJournal = keepsJournal ? { stamp: result.stamp, revision: revision || sharedJournal.revision } : null;
+          return true;
+        };
+        const result = sharedJournalWrites.then(work).catch(error => {
+          if (current()) setSharedAbortMessage(error.message, "error");
+          return false;
+        }).finally(() => { if (isCurrentDialog(generation)) sharedJournalPending--; });
+        sharedJournalWrites = result;
+        return result;
+      };
+      const persistMediaProgress = async () => {
+        const progress = sharedMediaProgress;
+        if (!progress) return true;
+        if (!await saveSharedJournal("progress", progress)) return false;
+        if (sharedMediaProgress === progress) sharedMediaProgress = null;
+        return true;
+      };
+      const advanceSharedStep = async (step) => {
+        if (sharedMediaRetry || step > 2 && sharedPortraitPending) return;
+        const finish = step > 4, generation = dialogGeneration;
+        if (sharedJournal) {
+          const outgoing = sharedMedia;
+          setBusy(true);
+          outgoing?.setNavigationBusy?.(true);
+          try {
+            if (sharedMediaProgress) {
+              await sharedJournalWrites;
+              if (!isCurrentDialog(generation) || !await persistMediaProgress()) return;
+            }
+            if (!await saveSharedJournal(finish ? "finish" : "progress", finish ? {} : { step: Math.max(2, step) })) return;
+          } finally {
+            if (isCurrentDialog(generation)) {
+              setBusy(false);
+              if (outgoing === sharedMedia && !sharedMediaRetry) outgoing?.setNavigationBusy?.(false);
+            }
+          }
+          if (!isCurrentDialog(generation) || !sharedAllowed(true)) return;
+        }
+        if (finish) { completed = true; confirmedSharedCreations.delete(sharedScope); }
+        showStep(Math.min(4, step));
+      };
+      const setSharedNameMessage = createMessageSetter(sharedNameMessage, "edit-message new-species-shared-name-message");
+      const speciesForPage = () => completed && typeof openSpeciesPage === "function" ? currentSharedSpecies() : null;
+      const currentInputSignature = () => JSON.stringify([speciesValues(), selectedTaxonomyMasterId(), selectedTaxonomyReference(), taxonomyReference.getNamePreference?.()]);
+      const generalValues = () => {
+        const { german, english, scientificName, size, weight, lifeExpectancy } = speciesValues();
+        const normalized = value => String(value ?? "").trim();
+        const [genus = "", epithet = "", ...rest] = normalized(scientificName).split(/\s+/u);
+        const name = rest.length ? normalized(scientificName) : [genus.charAt(0).toLocaleUpperCase("de") + genus.slice(1).toLocaleLowerCase("de"),
+          epithet.toLocaleLowerCase("de")].filter(Boolean).join(" ");
+        return { germanName: normalized(german), englishName: normalized(english), scientificName: name,
+          size: normalized(size), weight: normalized(weight), lifeExpectancy: normalized(lifeExpectancy) };
+      };
+      const storedGeneralValues = item => ({ germanName: item.germanName, englishName: item.englishName,
+        scientificName: item.scientificName, size: item.manual?.size, weight: item.manual?.weight, lifeExpectancy: item.manual?.lifeExpectancy });
+      const generalChanged = () => Boolean(sharedGeneralBaseline && JSON.stringify(generalValues()) !== sharedGeneralBaseline);
       const rememberSharedAttempt = () => {
         if (!sharedAttempted || !previewToken || !sharedCandidate) return;
-        pendingSharedCreations.set(sharedScope, { token: previewToken, candidate: { ...sharedCandidate }, signature: sharedSignature, controls: sharedControlValues });
+        pendingSharedCreations.set(sharedScope, { token: previewToken, candidate: { ...sharedCandidate }, signature: sharedSignature,
+          controls: sharedControlValues, namePreference: sharedNamePreference, journalAvailable: sharedJournalAvailable });
+      };
+
+      const renderSharedNamePreference = () => {
+        if (!sameSharedSource()) { setSharedNameMessage(); return; }
+        setSharedNameMessage(sharedNamePreference?.message || "", sharedNamePreference?.type || "info");
       };
 
       const setMessage = createMessageSetter(message, "edit-message new-species-message");
@@ -169,6 +280,11 @@
 
       const markSpeciesInputsChanged = () => {
         if (savedSpeciesId) {
+          if (creationWorkspace === "shared-project" && currentStep === 1 && !sharedGeneralReceipt) {
+            previewToken = ""; sharedGeneralChanges = null; preview.hidden = true;
+            setMessage(generalChanged() ? "Geänderte Grunddaten bitte prüfen." : "", "info");
+            updateButtons(); return;
+          }
           setMessage("Diese Art ist bereits gespeichert. Namen und Grunddaten können in der normalen Artbearbeitung korrigiert werden.", "info");
           updateButtons(); return;
         }
@@ -177,6 +293,7 @@
           updateButtons(); return;
         }
         discardDraft();
+        archivedIdentity = null;
         previewToken = "";
         maxStepReached = 1;
         preview.hidden = true;
@@ -265,9 +382,7 @@
 
       const newSpeciesData = () => state.species.find((entry) => entry.id === savedSpeciesId) ?? null;
 
-      const restoreSavedCreation = () => {
-        const species = newSpeciesData();
-        if (!species) throw new Error("Die gespeicherte Art konnte nicht geladen werden. Bitte das Fenster schließen und den Projektstatus erneut prüfen.");
+      const fillSavedGeneralFields = species => {
         const setValue = (name, value) => { if (form.elements[name]) form.elements[name].value = value ?? ""; };
         setValue("german", species.germanName);
         setValue("english", species.englishName);
@@ -286,7 +401,13 @@
             setValue(`${field}${sex}Unit`, value[`${sex.toLowerCase()}Unit`]);
           }
         }
-        updateMeasurementMode("size"); updateMeasurementMode("weight");
+        for (const kind of ["size", "weight", "lifeExpectancy"]) updateMeasurementMode(kind);
+      };
+
+      const restoreSavedCreation = () => {
+        const species = newSpeciesData();
+        if (!species) throw new Error("Die gespeicherte Art konnte nicht geladen werden. Bitte das Fenster schließen und den Projektstatus erneut prüfen.");
+        fillSavedGeneralFields(species);
         setMessage("Gespeicherte Artdaten. Änderungen sind nach Abschluss in der normalen Artbearbeitung möglich.", "info");
         const portrait = species.assets?.portrait;
         if (portrait?.exists && portrait.url) {
@@ -568,6 +689,13 @@
         renderInlineSoundPlayback(soundReview);
       };
 
+      const canJumpToStep = targetStep => Number.isInteger(targetStep) && targetStep >= 1
+        && targetStep <= maxStepReached && targetStep !== currentStep && !busy && !pipelineBusy
+        && (creationWorkspace !== "shared-project" || targetStep <= 4
+          && (targetStep <= 2 || !sharedPortraitPending) && Boolean(savedSpeciesId)
+          && !(currentStep === 1 && (generalChanged() || sharedGeneralReceipt))
+          && !completed && !sharedMediaBusy && !sharedMediaRetry && sharedAllowed(true));
+
       const updateButtons = () => {
         const shared = creationWorkspace === "shared-project";
         abortButton.hidden = !creationId || !abortAvailable;
@@ -577,6 +705,7 @@
         backButton.hidden = currentStep === 1 || currentStep >= 3 || completed;
         nextButton.hidden = currentStep >= 3 || completed;
         saveButton.hidden = !completed;
+        pageButton.hidden = !speciesForPage();
         resetSoundsButton.hidden = !savedSpeciesId || currentStep !== 4
           || (inlineReviewAssets.length > 0 && !inlineReviewAssets.some((asset) => asset.type === "sound"));
         resetSoundsButton.disabled = busy || pipelineBusy || namePreferencePreparing;
@@ -584,6 +713,7 @@
         backButton.disabled = busy || pipelineBusy;
         nextButton.disabled = busy || pipelineBusy || (!savedSpeciesId && (currentStep === 1 ? !previewToken : !canAdvanceFromPortrait()));
         saveButton.disabled = busy || pipelineBusy;
+        pageButton.disabled = busy || pipelineBusy;
         portraitPromptButton.disabled = busy || pipelineBusy || !previewToken;
         portraitCopyButton.disabled = busy || pipelineBusy || !portraitPromptText;
         portraitPreviewButton.disabled = busy || pipelineBusy || !previewToken;
@@ -595,35 +725,67 @@
         if (state.workspace === "shared-project") openButton.disabled ||= checkingAvailability || state.dataLoading || state.editMode !== true
           || state.workspaceStatus?.available === false || state.workspaceStatus?.connection !== "online" || state.workspaceStatus?.permissions?.canCreate !== true;
         if (shared) {
-          previewButton.hidden = completed || sharedAttempted;
-          previewButton.disabled ||= !sharedAllowed();
+          previewButton.hidden = currentStep !== 1 || completed || sharedAttempted;
+          previewButton.disabled ||= !sharedAllowed() || sharedMediaBusy || Boolean(sharedGeneralReceipt) || Boolean(savedSpeciesId && (!generalChanged() || !currentSharedSpecies()));
           nextButton.hidden = completed;
-          nextButton.textContent = sharedAttempted ? "Serverstand prüfen" : "Art im gemeinsamen Projekt anlegen";
-          nextButton.disabled = busy || pipelineBusy || !previewToken || !sharedAllowed(sharedAttempted);
-          backButton.hidden = true; abortButton.hidden = true; resetSoundsButton.hidden = true;
+          nextButton.textContent = currentStep === 1 && !savedSpeciesId ? (sharedAttempted ? "Serverstand prüfen" : "Art anlegen und weiter")
+            : currentStep === 1 && sharedGeneralReceipt ? "Abgleich prüfen und weiter"
+            : currentStep === 1 && generalChanged() ? "Änderungen speichern und weiter"
+            : currentStep === 4 ? "Artanlage abschließen" : "Weiter";
+          nextButton.disabled = busy || sharedMediaBusy || Boolean(sharedMediaRetry) || pipelineBusy
+            || currentStep === 2 && sharedPortraitPending
+            || currentStep === 1 && savedSpeciesId && (sharedGeneralReceipt || generalChanged())
+              && (!sharedAllowed() || !sharedGeneralReceipt && (!previewToken || !currentSharedSpecies()))
+            || (currentStep === 1 && !savedSpeciesId ? !previewToken || !sharedAllowed(sharedAttempted) : !sharedAllowed(true));
+          restoreArchivedButton.hidden = !archivedIdentity || currentStep !== 1;
+          restoreArchivedButton.disabled = busy || !sharedAllowed();
+          backButton.hidden = currentStep <= 1 || completed; backButton.disabled ||= sharedMediaBusy || Boolean(sharedMediaRetry);
+          abortButton.hidden = !mayAbortSharedCreation();
+          abortButton.disabled ||= sharedMediaBusy;
+          sharedNameRetry.hidden = !savedSpeciesId || !sharedNamePreference?.review || !sharedAllowed();
+          sharedNameRetry.disabled = busy || sharedMediaBusy;
+          resetSoundsButton.hidden = true;
           saveButton.hidden = !completed;
-          if (sharedFields) sharedFields.inert = busy || sharedAttempted || completed || !sharedAllowed();
+          if (sharedFields) sharedFields.inert = busy || completed || sharedAttempted || Boolean(sharedGeneralReceipt) || !sharedAllowed()
+            || Boolean(savedSpeciesId && !currentSharedSpecies());
+          if (currentStep === 1 && !sharedMediaRetry) sharedMedia?.setNavigationBusy?.(busy || generalChanged() || Boolean(sharedGeneralReceipt));
         } else {
           nextButton.textContent = "Nächster Schritt";
+          sharedNameRetry.hidden = true;
           if (sharedFields) sharedFields.inert = Boolean(savedSpeciesId);
         }
         for (const input of mapReview.querySelectorAll("input, textarea, select, button")) input.disabled = busy || pipelineBusy;
         const saveMap = mapReview.querySelector('[data-new-species-map-action="save"]');
         if (saveMap) saveMap.disabled = busy || pipelineBusy || !inlineManualMapPreviewToken;
         for (const button of closeButtons) {
-          button.disabled = busy || pipelineBusy || namePreferencePreparing;
+          button.disabled = busy || sharedMediaBusy || pipelineBusy || namePreferencePreparing;
           if (button.textContent !== "×") {
             button.textContent = savedSpeciesId ? "Fenster schließen" : "Abbrechen";
             button.hidden = completed;
           }
         }
+        for (const indicator of stepIndicators) {
+          indicator.classList.toggle("reachable", canJumpToStep(Number(indicator.dataset.newSpeciesStepIndicator)));
+        }
       };
 
       const showStep = (step) => {
+        if (completed || !sameSharedSource()) sharedMediaInputs.clear();
+        else if (sharedMedia) {
+          const inputs = sharedMedia.captureInlineInputs?.();
+          if (inputs) sharedMediaInputs.set(currentStep, { binding: sharedMediaBinding, inputs });
+          else sharedMediaInputs.delete(currentStep);
+        }
+        const enteringGeneral = creationWorkspace === "shared-project" && savedSpeciesId && step === 1 && currentStep !== 1;
+        if (enteringGeneral) {
+          setMessage();
+          preview.hidden = true;
+        }
         currentStep = step;
         maxStepReached = Math.max(maxStepReached, step);
         for (const section of steps) {
-          const active = Number(section.dataset.newSpeciesStep) === step;
+          const active = Number(section.dataset.newSpeciesStep) === step
+            && (creationWorkspace !== "shared-project" || step === 1);
           section.hidden = !active;
           section.classList.toggle("active", active);
         }
@@ -632,11 +794,211 @@
           const active = indicatorStep === step;
           indicator.classList.toggle("active", active);
           indicator.classList.toggle("done", indicatorStep < step);
-          indicator.classList.toggle("reachable", indicatorStep <= maxStepReached && !active);
-          indicator.hidden = creationWorkspace === "shared-project" && indicatorStep !== 1;
+          indicator.hidden = false;
+        }
+        sharedMedia?.dispose(); sharedMedia = null;
+        sharedMediaRetry = null;
+        sharedMediaRetryNotice = ""; sharedMediaUnconfirmed = false;
+        if (sharedMediaPanel) {
+          sharedMediaPanel.hidden = creationWorkspace !== "shared-project" || !savedSpeciesId;
+          sharedMediaPanel.replaceChildren();
+          if (!sharedMediaPanel.hidden) {
+            const heading = document.createElement("h4");
+            heading.textContent = completed ? `${savedSpeciesName} · Artanlage abgeschlossen`
+              : ["", "Allgemeine Daten", "Artporträt optional vorbereiten", "Verbreitungskarte prüfen", "Tierstimme prüfen und abschließen"][step];
+            const hint = document.createElement("p");
+            const species = currentSharedSpecies();
+            if (step === 1 && species && !sharedGeneralReceipt && (enteringGeneral || !sharedGeneralBaseline)) {
+              fillSavedGeneralFields(species);
+              sharedGeneralBaseline = JSON.stringify(generalValues());
+              sharedGeneralOrigin = species.editRevision;
+              previewToken = ""; preview.hidden = true;
+              setMessage();
+            }
+            const role = ["", "", "portrait", "map", "sound"][step];
+            const available = item => item?.assets?.[role]?.exists || item?.assets?.[role]?.projectFileBound || item?.assets?.[role]?.availableOnline;
+            function updateHint(item) {
+              if (completed) {
+                hint.textContent = "Die Art liegt im Artbestand. Du kannst ihre Website-Artseite jetzt vorbereiten."
+                  + (item && !hasSharedFacts(item) ? " Die IUCN-Fachdaten fehlen noch. Du kannst sie unter „Art aktualisieren“ ergänzen." : "");
+              } else if (!item) {
+                const actual = findSharedSpecies(savedSpeciesId, sharedScope);
+                hint.textContent = sharedJournal && actual && actual.revision !== sharedJournal.revision
+                  ? "Die Artfassung hat sich geändert. Öffne die gespeicherte Anlage erneut, um den aktuellen Stand zu prüfen."
+                  : "Bitte lade den Artbestand erneut. Die angelegte Art bleibt erhalten.";
+              } else if (step === 2) {
+                hint.textContent = "Prompt aus den geprüften Artdaten erstellen, Bild extern erzeugen und hier prüfen.";
+              } else {
+                hint.textContent = available(item) ? "Eine Datei ist vorhanden und kann ersetzt werden." : "";
+              }
+            }
+            updateHint(species);
+            let mediaHost = sharedMediaPanel, factsSummary;
+            if (step === 1 && species && !completed) {
+              mediaHost = document.createElement("details");
+              mediaHost.className = "edit-preview";
+              factsSummary = document.createElement("summary");
+              factsSummary.textContent = hasSharedFacts(species) ? "IUCN-Fachdaten ansehen" : "IUCN-Fachdaten prüfen und ergänzen";
+              mediaHost.append(factsSummary);
+              sharedMediaPanel.append(mediaHost);
+            } else {
+              sharedMediaPanel.append(heading, hint);
+            }
+            if (species && !completed) {
+              sharedMediaBinding = mediaBinding(species);
+              const savedInputs = sharedMediaInputs.get(step);
+              const inlineInputs = savedInputs?.binding === sharedMediaBinding ? savedInputs.inputs : undefined;
+              if (!inlineInputs) sharedMediaInputs.delete(step);
+              const inlineModes = step === 1 ? ["data-only"] : step === 2 ? ["portrait-file"]
+                : step === 3 ? ["map-file", "manual-maps"] : ["sound-file", "nc-sounds", "sound-trim"];
+              let inlineAutomaticMode;
+              if (!inlineInputs && sharedAutomaticLookups && !sharedAutomaticLookups.has(step) && !species.localPending && !species.localConflict
+                  && state.workspaceStatus?.connection === "online"
+                  && (step === 1 && !hasSharedFacts(species) || step === 3 && !available(species) && hasSharedFacts(species)
+                    || step === 4 && !available(species))) {
+                inlineAutomaticMode = step === 1 ? "data-only" : inlineModes[1];
+              }
+              let mediaRevision = species.revision;
+              sharedMedia = global.SpeciesExplorerEnrichment?.createSpeciesEnrichmentController({ state, detailPanel: mediaHost,
+                species, fetchJson, loadData, releaseMediaWithin, inlineModes, inlineAutomaticMode, inlineInputs,
+                inlinePortraitTaxonomyClass: step === 2 ? selectedTaxonomyClass() : "",
+                openSharedMapLightbox,
+                onAutomaticLookupStarted: () => sharedAutomaticLookups?.add(step),
+                ...(step === 2 && {
+                  onInlinePortraitPending(value) {
+                    sharedPortraitPending = value;
+                    updateButtons();
+                  },
+                  onInlinePortraitSkip() {
+                    if (currentStep === step && !busy && !sharedMediaBusy && sharedAllowed(true)) void advanceSharedStep(step + 1);
+                  },
+                }),
+                ...(step >= 3 && { onInlineSkip: () => {
+                  if (currentStep === step && !busy && !sharedMediaBusy && sharedAllowed(true)) void advanceSharedStep(step + 1);
+                } }),
+                ...(step === 4 && { showQuickConfirm }),
+                onReadbackRequired: options => offerSharedMediaRetry(options),
+                onBusyChange(value) { sharedMediaBusy = value; updateButtons(); },
+                onSynced(fresh, receipt) {
+                  const nextBinding = mediaBinding(fresh);
+                  if (typeof fresh.revision === "string" && receipt?.acceptedRevision === fresh.revision && receipt.currentRevision === fresh.revision) {
+                    for (const [savedStep, saved] of sharedMediaInputs) {
+                      if (saved.binding === sharedMediaBinding) {
+                        sharedMediaInputs.set(savedStep, { binding: nextBinding,
+                          inputs: { ...saved.inputs, candidateId: null } });
+                      }
+                    }
+                  }
+                  sharedMediaInputs.delete(step);
+                  sharedMediaBinding = nextBinding;
+                  if (sharedAbortRevision && mediaRevision === sharedAbortRevision && typeof fresh.revision === "string"
+                    && receipt?.acceptedRevision === fresh.revision && receipt.currentRevision === fresh.revision) {
+                    sharedAbortRevision = fresh.revision;
+                  }
+                  let progressSaved;
+                  if (sharedJournal && typeof fresh.revision === "string" && receipt?.acceptedRevision === fresh.revision
+                    && receipt.currentRevision === fresh.revision) {
+                    sharedMediaProgress = { revision: fresh.revision, step: Math.max(2, step) };
+                    progressSaved = persistMediaProgress();
+                  }
+                  mediaRevision = fresh.revision;
+                  if (step === 1) {
+                    sharedGeneralOrigin = fresh.editRevision;
+                    if (factsSummary && hasSharedFacts(fresh)) factsSummary.textContent = "IUCN-Fachdaten ansehen";
+                  }
+                  updateHint(fresh);
+                  updateButtons();
+                  return progressSaved;
+                } });
+            } else if (!species && !completed) {
+              const reload = document.createElement("button");
+              reload.type = "button"; reload.textContent = "Artbestand neu laden";
+              reload.addEventListener("click", async () => {
+                if (busy || !sameSharedSource()) return;
+                const generation = dialogGeneration; setBusy(true);
+                try {
+                  await loadData({ reload: true });
+                  if (isCurrentDialog(generation) && sameSharedSource()) showStep(step);
+                } catch (error) {
+                  if (isCurrentDialog(generation) && sameSharedSource()) hint.textContent = error.message;
+                } finally { if (isCurrentDialog(generation)) setBusy(false); }
+              });
+              sharedMediaPanel.append(reload);
+            }
+          }
         }
         updateFinalPortraitState();
-        if (step === 2) portraitOptions?.setClassName?.(selectedTaxonomyClass());
+        if (step === 2 && creationWorkspace !== "shared-project") portraitOptions?.setClassName?.(selectedTaxonomyClass());
+        updateButtons();
+      };
+
+      function offerSharedMediaRetry({ hideEditor = false, notice = "", unconfirmed = false } = {}) {
+        if (!sharedMedia || !sharedMediaPanel || !sameSharedWorkspace()) return;
+        sharedMedia.setNavigationBusy?.(true, hideEditor);
+        if (notice) sharedMediaRetryNotice = notice;
+        sharedMediaUnconfirmed ||= unconfirmed;
+        if (sharedMediaRetry) return;
+        const retry = document.createElement("button");
+        retry.type = "button"; retry.textContent = "Artbestand erneut laden";
+        sharedMediaRetry = retry;
+        sharedMediaPanel.append(retry);
+        retry.addEventListener("click", async () => {
+          if (busy || sharedMediaBusy || !sameSharedWorkspace() || !state.editMode || sharedMediaRetry !== retry) return;
+          const generation = dialogGeneration;
+          retry.disabled = true; setBusy(true);
+          try {
+            await loadData({ reload: true });
+            if (!isCurrentDialog(generation) || !sharedAllowed(true)) return;
+            const fresh = findSharedSpecies(savedSpeciesId, sharedScope);
+            if (fresh) state.selectedId = savedSpeciesId;
+            if (sharedMediaUnconfirmed && (!fresh || state.workspaceStatus?.connection !== "online"
+                || fresh.localPending || fresh.localConflict || mediaBinding(fresh) !== sharedMediaBinding)) {
+              setSharedAbortMessage("Die Tonänderung ist nicht eindeutig bestätigt. Prüfe die aktuelle Artfassung im Artbestand, bevor du die gespeicherte Anlage fortsetzt.", "info");
+              return;
+            }
+            const hadReceipt = sharedMedia?.hasPendingReadback?.();
+            const confirmed = await sharedMedia?.confirmInlineSync?.();
+            if (!isCurrentDialog(generation) || !sharedAllowed(true)) return;
+            if (!confirmed && hadReceipt) {
+              if (!sharedMedia?.hasPendingReadback?.()) return;
+              setSharedAbortMessage("Die gespeicherte Artfassung ist noch nicht bestätigt. Prüfe den Serverstand erneut oder setze die gespeicherte Anlage später fort.", "info");
+              return;
+            }
+            if (!confirmed && !await persistMediaProgress()) return;
+            if (isCurrentDialog(generation) && sharedAllowed(true)) {
+              const resumedNotice = sharedMediaRetryNotice;
+              showStep(currentStep);
+              setSharedAbortMessage(resumedNotice, "info");
+            }
+          } catch (error) {
+            if (isCurrentDialog(generation) && sameSharedWorkspace() && sharedMediaRetry === retry) setSharedAbortMessage(error.message, "error");
+          } finally {
+            if (isCurrentDialog(generation)) { retry.disabled = false; setBusy(false); }
+          }
+        });
+        updateButtons();
+      }
+
+      state.newSpeciesWorkspaceChanged = () => {
+        if (creationWorkspace !== "shared-project") return;
+        if (sameSharedSource() && state.editMode === true
+            && state.workspaceStatus?.permissions?.canRead === true && state.workspaceStatus?.permissions?.canEdit === true) {
+          if (!sharedMediaRetry) sharedMedia?.setNavigationBusy?.(busy || currentStep === 1 && (generalChanged() || Boolean(sharedGeneralReceipt)));
+          return;
+        }
+        if (sameSharedWorkspace() && state.editMode === true && !state.workspaceStatus?.sourceScope
+            && (state.dataLoading || state.dataLoadError)) {
+          offerSharedMediaRetry({ hideEditor: true });
+          updateButtons();
+          return;
+        }
+        sharedMediaInputs.clear();
+        sharedMedia?.dispose();
+        sharedMedia = null; sharedMediaRetry = null; sharedMediaProgress = null;
+        sharedMediaBusy = false; sharedPortraitPending = false;
+        if (savedSpeciesId && !completed && sharedMediaPanel) {
+          sharedMediaPanel.textContent = "Der Projektzugriff hat sich geändert. Öffne den Assistenten erneut, um die gespeicherte Anlage fortzusetzen.";
+        }
         updateButtons();
       };
 
@@ -644,6 +1006,7 @@
         portraitPromptText = "";
         portraitPrompt.textContent = "";
         portraitPromptDetails.hidden = true;
+        portraitPromptDetails.open = false;
         portraitCopyButton.disabled = true;
       };
 
@@ -661,6 +1024,8 @@
 
       const resetAll = () => {
         dialogGeneration += 1;
+        sharedMedia?.dispose(); sharedMedia = null; sharedMediaBusy = false; sharedPortraitPending = false;
+        sharedMediaInputs.clear(); sharedMediaBinding = ""; sharedMediaRetry = null; sharedMediaProgress = null;
         stopInlinePipelinePolling();
         clearTimeout(abortRetryTimer);
         abortRetryTimer = null;
@@ -669,7 +1034,11 @@
         abortAvailable = false;
         previewToken = "";
         creationWorkspace = "local"; sharedScope = ""; sharedEpoch = 0; sharedSignature = ""; sharedCandidate = null; sharedAttempted = false;
-        sharedControlValues = [];
+        sharedControlValues = []; sharedAbortRevision = ""; sharedNamePreference = null;
+        sharedGeneralBaseline = ""; sharedGeneralOrigin = ""; sharedGeneralChanges = null; sharedGeneralReceipt = null; archivedIdentity = null;
+        generalChangesList.hidden = true; derivedPreview.hidden = false; restoreArchivedButton.hidden = true;
+        sharedJournalAvailable = false; sharedJournal = null; sharedJournalWrites = Promise.resolve(); sharedJournalPending = 0;
+        sharedAutomaticLookups = null;
         if (introduction) introduction.textContent = "Erst allgemeine Daten prüfen, danach optional ein Artportrait vorbereiten.";
         if (previewWarning) previewWarning.textContent = "Nach dem Artportrait-Schritt wird die Art lokal angelegt und der Suchlauf gestartet.";
         if (jsonLabel) jsonLabel.hidden = false;
@@ -710,33 +1079,45 @@
         setPortraitMessage();
         setPipelineMessage();
         setFinishMessage();
+        setSharedAbortMessage();
+        setSharedNameMessage();
         clearFieldErrors();
-        updateMeasurementMode("size");
-        updateMeasurementMode("weight");
+        for (const kind of ["size", "weight", "lifeExpectancy"]) updateMeasurementMode(kind);
         showStep(1);
       };
 
-      const showSharedDialog = (sourceScope, epoch, pending = null) => {
+      const showSharedDialog = (sourceScope, epoch, pending = null, confirmed = null, journalAvailable = false) => {
         form.reset(); resetAll(); creationWorkspace = "shared-project"; sharedScope = sourceScope; sharedEpoch = epoch;
-        if (introduction) introduction.textContent = "Allgemeine Daten prüfen und anschließend als Entwurf im gemeinsamen Projekt anlegen. Fachinformationen und Artdateien folgen separat.";
-        if (previewWarning) previewWarning.textContent = "Die Bestätigung legt einen gemeinsamen Entwurf an. Fachinformationen und Artdateien sind noch offen; die Website bleibt unverändert.";
+        sharedJournalAvailable = journalAvailable || pending?.journalAvailable === true;
+        if (introduction) introduction.textContent = "Allgemeine Daten im Projekt prüfen, danach die Artdateien ergänzen.";
+        if (previewWarning) previewWarning.textContent = "Mit „Art anlegen und weiter“ speicherst du den Entwurf.";
         if (jsonLabel) jsonLabel.hidden = true;
         jsonPreview.hidden = true;
         if (pending) {
           previewToken = pending.token; sharedCandidate = { ...pending.candidate }; sharedSignature = pending.signature;
-          sharedAttempted = true; sharedControlValues = pending.controls;
+          sharedAttempted = true; sharedControlValues = pending.controls; sharedNamePreference = pending.namePreference;
           for (const item of sharedControlValues) {
             if (item.control.isConnected === false) continue;
             item.control.value = item.value; item.control.checked = item.checked;
           }
-          updateMeasurementMode("size"); updateMeasurementMode("weight");
+          for (const kind of ["size", "weight", "lifeExpectancy"]) updateMeasurementMode(kind);
           for (const field of derivedFields) field.textContent = ({ scientificName: sharedCandidate.scientificName, slug: sharedCandidate.id,
             assetDirectory: `${sharedCandidate.assetName} · noch keine Dateien` })[field.dataset.derived] ?? "";
           preview.hidden = false;
           setMessage("Die frühere Speicherantwort ist noch offen. „Serverstand prüfen“ vergleicht ausschließlich den vorhandenen Stand; es wird nichts angelegt.", "info");
         }
-        state.holdNewSpeciesBackground = true; showStep(1); dialogController.open();
-        if (!pending) { void taxonomyReference.initialize(); form.elements.german.focus(); }
+        if (confirmed) {
+          savedSpeciesId = confirmed.id; savedSpeciesName = confirmed.name; state.selectedId = confirmed.id;
+          sharedAbortRevision = confirmed.abortRevision;
+          sharedNamePreference = confirmed.namePreference;
+          sharedGeneralReceipt = confirmed.generalReceipt ?? null;
+          sharedAutomaticLookups = confirmed.automaticLookups ?? null;
+          if (confirmed.stamp) sharedJournal = { stamp: confirmed.stamp, revision: confirmed.revision };
+          renderSharedNamePreference();
+          setMessage(`Die Art „${savedSpeciesName}“ liegt im Artbestand. Hier kannst du die Medienpflege fortsetzen.`, "info");
+        }
+        state.holdNewSpeciesBackground = true; showStep(sharedGeneralReceipt ? 1 : confirmed?.step || 1); dialogController.open();
+        if (!pending && !confirmed) { void taxonomyReference.initialize(); form.elements.german.focus(); }
         else nextButton.focus();
       };
 
@@ -923,6 +1304,51 @@
         }
       }
 
+      const prepareNamePreference = async (choice, current) => {
+        const review = await fetchJson("/api/taxonomy/name-preference/preview", {
+          method: "POST", body: JSON.stringify(choice),
+        });
+        if (!current()) throw new Error("Eingaben oder Berechtigung wurden geändert. Bitte erneut prüfen.");
+        const expectedName = choice.germanName.normalize("NFKC").trim().replace(/\s+/gu, " ");
+        if (review?.masterTaxonId !== choice.masterTaxonId || review.germanName !== expectedName
+          || typeof review.token !== "string" || !review.token || typeof review.previousGermanName !== "string"
+          || typeof review.unchanged !== "boolean" || typeof review.requiresConfirmation !== "boolean") {
+          throw new Error("Die geprüfte Namenswahl stimmt nicht mit der Auswahl überein.");
+        }
+        if (review.requiresConfirmation && !await showQuickConfirm({
+          title: "Bevorzugten deutschen Namen ändern?",
+          message: `Bisher: ${review.previousGermanName}\nNeu: ${review.germanName}\nDer bevorzugte Name gilt in der Taxonomiedatenbank dieses PCs und in Lightroom.`,
+          confirmLabel: "Namenswahl übernehmen",
+        })) return null;
+        if (!current()) throw new Error("Eingaben oder Berechtigung wurden geändert. Bitte erneut prüfen.");
+        return review;
+      };
+
+      const saveSharedNamePreference = async (current) => {
+        const pending = sharedNamePreference;
+        if (!savedSpeciesId || !pending?.review || !current()) return;
+        pending.message = "Namenswahl für Taxonomie und Lightroom auf diesem PC wird gespeichert …";
+        pending.type = "info";
+        renderSharedNamePreference();
+        try {
+          const result = await fetchJson("/api/taxonomy/name-preference/save", {
+            method: "POST", body: JSON.stringify({ ...pending.review, confirmed: true }),
+          });
+          if (result?.saved === true && (result.unchanged === true || result.germanName === pending.review.germanName)) {
+            pending.review = null;
+            pending.message = "Die Namenswahl ist in der Taxonomie dieses PCs und in Lightroom übernommen.";
+            pending.type = "success";
+          } else {
+            pending.message = `Die gemeinsame Art ist gespeichert. Die Namenswahl auf diesem PC ist offen.${result?.message ? ` ${result.message}` : ""}`;
+            pending.type = "error";
+          }
+        } catch (error) {
+          pending.message = `Die gemeinsame Art ist gespeichert. Die Namenswahl auf diesem PC ist offen. ${error.message}`;
+          pending.type = "error";
+        }
+        if (current()) renderSharedNamePreference();
+      };
+
       const saveSharedSpecies = async () => {
         if (busy || pipelineBusy || completed || !previewToken || !sharedCandidate || !sharedAllowed(sharedAttempted)) return;
         if (!sharedAttempted && currentInputSignature() !== sharedSignature) {
@@ -931,17 +1357,28 @@
         const generation = dialogGeneration, candidate = sharedCandidate, token = previewToken;
         const recovery = sharedAttempted;
         const current = () => isCurrentDialog(generation) && sameSharedSource() && state.editMode === true;
+        const currentPreference = () => current() && sharedAllowed();
         setBusy(true);
         setMessage(sharedAttempted ? "Serverstand wird gelesen und mit deiner geprüften Fassung verglichen…" : "Art wird als gemeinsamer Entwurf angelegt…", "info");
         try {
           if (recovery) {
             await fetchJson("/api/shared-project/refresh", { method: "POST", body: "{}" });
             if (!current()) throw new Error("Projekt oder Berechtigung wurden geändert. Bitte den Bestand im ursprünglichen Projekt prüfen.");
+          } else {
+            const choice = taxonomyReference.getNamePreference?.();
+            if (choice) {
+              const review = await prepareNamePreference(choice, () => currentPreference() && currentInputSignature() === sharedSignature);
+              if (!review) {
+                setMessage("Die Namenswahl wurde nicht bestätigt. Du kannst die Auswahl ändern oder erneut prüfen.", "info");
+                return;
+              }
+              if (!review.unchanged) sharedNamePreference = { review, message: "Die Namenswahl auf diesem PC wartet auf die bestätigte Artanlage.", type: "info" };
+            }
           }
-          if (!current()) throw new Error("Das gemeinsame Projekt wurde geändert. Es wurde kein Anlageauftrag gesendet.");
+          if (!current() || !recovery && !sharedAllowed()) throw new Error("Das Projekt wurde geändert. Es wurde kein Anlageauftrag gesendet.");
           sharedAttempted = true; updateButtons();
           const result = await fetchJson(`/api/shared-project/species/new/${recovery ? "recover" : "create"}`, { method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token }) });
+            body: JSON.stringify({ token, ...(!recovery && sharedJournalAvailable ? { guided: true } : {}) }) });
           if (!current()) throw new Error("Die Antwort gehört zum zuvor gewählten Projekt. Bitte dessen Bestand prüfen; es wird kein weiterer Auftrag gesendet.");
           if (result.source !== "shared-project" || result.sourceScope !== sharedScope || result.serverConfirmed !== true
               || result.approvalPerformed !== false || result.externalPublication !== "not-performed"
@@ -951,24 +1388,153 @@
               || typeof result.species.revision !== "string" || result.created && result.species.approval !== "draft")
             throw new Error("Die Artanlage ist noch nicht eindeutig bestätigt.");
           savedSpeciesId = candidate.id; savedSpeciesName = candidate.germanName;
+          sharedAbortRevision = result.created && result.creationCancellationAvailable === true && result.species.approvedRevision === null
+            && result.species.hasNewerLocalChanges === false ? result.species.revision : "";
+          if (/^[a-f0-9]{64}$/.test(result.creationJournal || "")) sharedJournal = { stamp: result.creationJournal, revision: result.species.revision };
+          if (result.created) sharedAutomaticLookups = new Set();
+          confirmedSharedCreations.set(sharedScope, { id: savedSpeciesId, name: savedSpeciesName, step: 2,
+            abortRevision: sharedAbortRevision, namePreference: sharedNamePreference, durable: Boolean(sharedJournal), automaticLookups: sharedAutomaticLookups });
           pendingSharedCreations.delete(sharedScope);
           if (state.notice === pendingSharedNotice) state.notice = "";
-          previewToken = ""; completed = true; sharedAttempted = false;
-          setMessage(result.recovered ? "Die geprüfte Artfassung ist im gemeinsamen Projekt vorhanden. Es wurde keine zweite Anlage gesendet."
-            : "Art als Entwurf im gemeinsamen Projekt angelegt. Fachinformationen, Artdateien und Freigabe sind noch offen.", "success");
+          previewToken = ""; sharedAttempted = false;
+          setMessage(result.recovered ? "Die geprüfte Artfassung ist im Projekt vorhanden. Es wurde keine zweite Anlage gesendet."
+            : "Art als Entwurf im Projekt angelegt. Fachinformationen, Artdateien und Freigabe sind noch offen.", "success");
+          if (sharedNamePreference?.review && !recovery) await saveSharedNamePreference(currentPreference);
+          else renderSharedNamePreference();
+          if (!current()) return;
           state.selectedId = candidate.id;
           elements.search.value = ""; elements.statusFilter.value = ""; elements.flagFilter.value = "";
           const snapshot = await loadData({ reload: true });
           if (!current()) return;
+          const sharedSpecies = currentSharedSpecies();
+          showStep(result.created && sharedSpecies && !hasSharedFacts(sharedSpecies) ? 1 : 2);
           if (snapshot === null || state.workspaceStatus?.available === false)
             setMessage("Die Artanlage ist bestätigt. Die Ansicht konnte anschließend nicht aktualisiert werden. Bitte später den Serverstand laden; nicht erneut anlegen.", "info");
         } catch (error) {
           rememberSharedAttempt();
-          if (isCurrentDialog(generation)) setMessage(`${error.message} ${sharedAttempted
+          if (isCurrentDialog(generation) && savedSpeciesId && current()) {
+            showStep(2);
+            setMessage("Die Artanlage ist bestätigt. Bitte den Artbestand erneut laden, um die Artdateien zu bearbeiten.", "info");
+          } else if (isCurrentDialog(generation)) setMessage(`${error.message} ${sharedAttempted
             ? "Über „Serverstand prüfen“ wird ausschließlich die vorhandene Fassung verglichen. Bei geänderter Anmeldung bitte im ursprünglichen Projekt nachsehen."
             : "Bitte die Eingaben und Projektverbindung prüfen."}`, "error");
         } finally { if (isCurrentDialog(generation)) setBusy(false); }
       };
+
+      const saveSharedGeneral = async () => {
+        const original = currentSharedSpecies(), id = savedSpeciesId, scope = sharedScope, generation = dialogGeneration;
+        if (!sharedAllowed() || (!sharedGeneralReceipt && (!original || !previewToken || !sharedGeneralChanges))) return;
+        const current = () => isCurrentDialog(generation) && sameSharedSource() && state.editMode === true;
+        const base = `/api/shared-project/species/${encodeURIComponent(id)}`;
+        const post = (url, body) => fetchJson(url, { method: "POST", body: JSON.stringify(body) });
+        const matches = item => item?.id === id && item?.sourceScope === scope && item?.source === "shared-project";
+        setBusy(true);
+        setMessage("Grunddaten werden gespeichert und abgeglichen …", "info");
+        try {
+          if (!sharedGeneralReceipt) {
+            const values = generalValues();
+            const result = await post(`${base}/save`, { token: previewToken });
+            if (!current()) return;
+            if (result?.source !== "shared-project" || result.externalPublication !== "not-performed"
+                || !(result.renameApplied === true || result.queued === true && matches(result.species) && result.species.editRevision))
+              throw new Error("Die Speicherung konnte nicht eindeutig bestätigt werden.");
+            sharedGeneralReceipt = { values: matches(result.species) ? storedGeneralValues(result.species) : values,
+              previous: original, ...(result.queued ? { editRevision: result.species.editRevision }
+                : { revision: result.revision || result.species?.revision }) };
+            previewToken = "";
+          }
+          const receipt = sharedGeneralReceipt;
+          let readback;
+          if (receipt.editRevision) {
+            const synced = await post(`${base}/sync`, { sourceScope: scope, expectedEditRevision: receipt.editRevision });
+            if (!current()) return;
+            if (synced?.source !== "shared-project" || synced.externalPublication !== "not-performed")
+              throw new Error("Der Server hat den Abgleich noch nicht bestätigt.");
+            readback = synced.species;
+            receipt.revision ||= readback?.revision;
+          } else {
+            if (!receipt.confirmed) await post("/api/shared-project/refresh", {});
+            if (!current()) return;
+            readback = await fetchJson(base);
+          }
+          if (!current()) return;
+          if (!matches(readback) || !receipt.revision || readback.revision !== receipt.revision || readback.localPending || readback.localConflict
+              || JSON.stringify(storedGeneralValues(readback)) !== JSON.stringify(receipt.values))
+            throw new Error("Die Serverfassung stimmt noch nicht mit den gespeicherten Grunddaten überein.");
+          state.selectedId = id;
+          await loadData({ reload: true });
+          if (!current()) return;
+          const fresh = findSharedSpecies(id, scope);
+          if (!matches(fresh) || fresh.revision !== readback.revision || fresh.localPending || fresh.localConflict)
+            throw new Error("Die angezeigte Fassung stimmt noch nicht mit den gespeicherten Grunddaten überein.");
+          receipt.confirmed = true;
+          if (sharedJournal && sharedJournal.revision !== fresh.revision) {
+            sharedMediaProgress = { revision: fresh.revision, step: 2 };
+            if (!await persistMediaProgress() || !current()) return;
+          }
+          const previousBinding = mediaBinding(receipt.previous);
+          for (const [step, saved] of sharedMediaInputs) {
+            if (saved.binding === previousBinding) sharedMediaInputs.set(step, { binding: mediaBinding(fresh), inputs: { ...saved.inputs, candidateId: null } });
+          }
+          sharedMediaBinding = "";
+          if (sharedAbortRevision === receipt.previous.revision) sharedAbortRevision = fresh.revision;
+          savedSpeciesName = fresh.germanName;
+          fillSavedGeneralFields(readback);
+          sharedGeneralBaseline = JSON.stringify(generalValues()); sharedGeneralOrigin = fresh.editRevision;
+          sharedGeneralReceipt = null; sharedGeneralChanges = null; preview.hidden = true;
+          setMessage();
+        } catch (error) {
+          if (current()) setMessage(`${error.message}${sharedGeneralReceipt ? " Deine gespeicherten Angaben bleiben erhalten. Prüfe den Abgleich erneut." : ""}`, "error");
+        } finally { if (isCurrentDialog(generation)) setBusy(false); }
+        if (current() && !sharedGeneralReceipt && !generalChanged()) await advanceSharedStep(2);
+      };
+
+      const restoreArchivedIdentity = async () => {
+        if (!archivedIdentity || busy || !sharedAllowed()) return;
+        const candidate = archivedIdentity, scope = sharedScope, generation = dialogGeneration;
+        const current = () => isCurrentDialog(generation) && sharedAllowed() && archivedIdentity === candidate;
+        const url = `/api/shared-project/species/${encodeURIComponent(candidate.id)}/lifecycle`;
+        const post = (action, body) => fetchJson(`${url}/${action}`, { method: "POST", body: JSON.stringify(body) });
+        setBusy(true);
+        let restored = false;
+        try {
+          const review = await post("preview", { action: "restore-archive", sourceScope: scope, expectedRevision: candidate.revision });
+          if (!current()) return;
+          if (review?.sourceScope !== scope || review.action !== "restore-archive" || review.species?.id !== candidate.id
+              || review.species.revision !== candidate.revision || review.applicable !== true || typeof review.token !== "string"
+              || !review.token || !Array.isArray(review.effects) || !review.effects.every(value => typeof value === "string"))
+            throw new Error("Die Wiederherstellungsvorschau passt nicht zur archivierten Art.");
+          if (!await showQuickConfirm({ title: `„${candidate.germanName}“ wiederherstellen?`,
+            message: review.effects.join(" "), confirmLabel: "Art wiederherstellen" }) || !current()) return;
+          const result = await post("apply", { token: review.token });
+          if (!current()) return;
+          if (result?.action !== "restore-archive" || result.id !== candidate.id || result.externalPublication !== "not-performed")
+            throw new Error("Die Wiederherstellung wurde nicht eindeutig bestätigt. Bitte den Artbestand prüfen.");
+          archivedIdentity = null;
+          state.selectedId = candidate.id;
+          elements.search.value = ""; elements.statusFilter.value = ""; elements.flagFilter.value = "";
+          await loadData({ reload: true });
+          if (!isCurrentDialog(generation) || !sameSharedSource()) return;
+          const entry = findSharedSpecies(candidate.id, scope);
+          if (!entry) throw new Error("Die Wiederherstellung wurde gespeichert. Bitte den Artbestand erneut laden.");
+          savedSpeciesId = candidate.id;
+          state.notice = `„${candidate.germanName}“ wurde als Arbeitsfassung wiederhergestellt.`;
+          completed = true; restored = true;
+        } catch (error) {
+          if (isCurrentDialog(generation)) setMessage(error.message, "error");
+        } finally {
+          if (isCurrentDialog(generation)) { setBusy(false); if (restored) close(); }
+        }
+      };
+      restoreArchivedButton.addEventListener("click", restoreArchivedIdentity);
+
+      sharedNameRetry.addEventListener("click", async () => {
+        if (busy || sharedMediaBusy || !sharedAllowed() || !savedSpeciesId || !sharedNamePreference?.review) return;
+        const generation = dialogGeneration;
+        setBusy(true);
+        try { await saveSharedNamePreference(() => isCurrentDialog(generation) && sharedAllowed()); }
+        finally { if (isCurrentDialog(generation)) setBusy(false); }
+      });
 
       const saveAndStartPipeline = async () => {
         if (creationWorkspace === "shared-project" || state.workspace === "shared-project") return;
@@ -980,14 +1546,9 @@
         try {
           if (preferenceChoice) {
             try {
-              namePreference = await fetchJson("/api/taxonomy/name-preference/preview", {
-                method: "POST", body: JSON.stringify(preferenceChoice),
-              });
-              if (namePreference.requiresConfirmation && !await showQuickConfirm({
-                title: "Bevorzugten deutschen Namen ändern?",
-                message: `Bisher: ${namePreference.previousGermanName}\nNeu: ${namePreference.germanName}\nDie Namenswahl gilt künftig auch in Lightroom. Bestehende Projektdateien werden nicht umbenannt.`,
-                confirmLabel: "Namenswahl übernehmen",
-              })) return;
+              namePreference = await prepareNamePreference(preferenceChoice, () => creationWorkspace === "local" && state.workspace !== "shared-project"
+                && previewToken === speciesPreviewToken && JSON.stringify(taxonomyReference.getNamePreference?.()) === JSON.stringify(preferenceChoice));
+              if (!namePreference) return;
             } catch (error) { setPortraitMessage(error.message, "error"); return; }
           }
         } finally { namePreferencePreparing = false; }
@@ -1083,19 +1644,45 @@
         }
       };
 
+      let sharedSelectionOnClose = null, discardGeneralConfirmed = false, discardGeneralAsked = false;
       const dialogController = createDialogController({
         dialog,
         closeButtons,
         beforeClose: () => {
-          if (busy || pipelineBusy || namePreferencePreparing || abortPending) return false;
+          if (busy || sharedMediaBusy || sharedJournalPending || pipelineBusy || namePreferencePreparing || abortPending) return false;
+          if (creationWorkspace === "shared-project" && !completed && !sharedGeneralReceipt && generalChanged() && !discardGeneralConfirmed) {
+            if (!discardGeneralAsked) {
+              const generation = dialogGeneration;
+              discardGeneralAsked = true;
+              void showQuickConfirm({ title: "Ungespeicherte Grunddaten verwerfen?",
+                message: "Die bereits gespeicherte Art bleibt erhalten.", confirmLabel: "Eingaben verwerfen" })
+                .then(confirmed => {
+                  if (!confirmed || !isCurrentDialog(generation)) return;
+                  discardGeneralConfirmed = true;
+                  close();
+                }).finally(() => { discardGeneralAsked = false; discardGeneralConfirmed = false; });
+            }
+            return false;
+          }
+          sharedSelectionOnClose = savedSpeciesId && sameSharedSource() ? { id: savedSpeciesId, scope: sharedScope, epoch: sharedEpoch } : null;
           if (creationWorkspace === "shared-project" && sharedAttempted && !completed) {
             rememberSharedAttempt(); state.notice = pendingSharedNotice;
+          } else if (creationWorkspace === "shared-project" && savedSpeciesId && !completed) {
+            confirmedSharedCreations.set(sharedScope, { id: savedSpeciesId, name: savedSpeciesName, step: Math.max(2, currentStep),
+              abortRevision: sharedAbortRevision, namePreference: sharedNamePreference, durable: Boolean(sharedJournal), automaticLookups: sharedAutomaticLookups,
+              generalReceipt: sharedGeneralReceipt, stamp: sharedJournal?.stamp, revision: sharedJournal?.revision });
           }
           discardDraft();
           form.reset();
           state.holdNewSpeciesBackground = false;
           resetAll();
           return true;
+        },
+        afterClose: () => {
+          const selection = sharedSelectionOnClose;
+          sharedSelectionOnClose = null;
+          if (selection && state.workspace === "shared-project" && state.workspaceStatus?.sourceScope === selection.scope
+              && (state.workspaceEpoch || 0) === selection.epoch) selectSpecies?.(selection.id);
         },
       });
       const close = () => dialogController.close("programmatic");
@@ -1134,7 +1721,53 @@
           setFinishMessage(error.message, "error");
         }
       };
+      const abortSharedCreation = async () => {
+        if (busy || sharedMediaBusy || abortPending || !mayAbortSharedCreation()) return;
+        const scope = sharedScope, id = savedSpeciesId, revision = sharedAbortRevision, generation = dialogGeneration;
+        const root = `/api/shared-project/species/${encodeURIComponent(id)}/lifecycle`;
+        const sameDialog = () => isCurrentDialog(generation) && sameSharedSource();
+        const current = () => sameDialog() && sharedAbortRevision === revision && mayAbortSharedCreation();
+        const post = (action, payload) => fetchJson(`${root}/${action}`, { method: "POST", body: JSON.stringify(payload) });
+        let attempted = false, archived = false;
+        abortPending = true; setBusy(true); setSharedAbortMessage("Artfassung und Auswirkungen werden geprüft…", "info");
+        try {
+          const review = await post("preview", { sourceScope: scope, expectedRevision: revision, action: "abort-creation" });
+          if (!current()) return;
+          if (review?.sourceScope !== scope || review.action !== "abort-creation" || review.species?.id !== id
+            || review.species.revision !== revision || review.applicable !== true || typeof review.token !== "string" || !review.token
+            || !Array.isArray(review.effects) || !review.effects.every(effect => typeof effect === "string"))
+            throw new Error("Die Vorschau passt nicht zur angelegten Artfassung.");
+          const confirmed = await showQuickConfirm({ title: `Artanlage „${savedSpeciesName}“ abbrechen?`,
+            message: review.effects.join(" "), confirmLabel: "Artanlage abbrechen" });
+          if (!confirmed || !current()) { if (sameDialog()) setSharedAbortMessage(); return; }
+          if (sharedJournal && (!await saveSharedJournal("disable-abort", { revision }) || !current())) return;
+          attempted = true; sharedAbortRevision = "";
+          const remembered = confirmedSharedCreations.get(scope);
+          if (remembered?.id === id) remembered.abortRevision = "";
+          setSharedAbortMessage("Die Artanlage wird aus dem aktiven Bestand genommen…", "info");
+          const result = await post("apply", { token: review.token });
+          if (result?.id !== id || result.action !== "abort-creation" || result.externalPublication !== "not-performed")
+            throw new Error("Der Rückzug der Artanlage wurde nicht eindeutig bestätigt.");
+          archived = true; confirmedSharedCreations.delete(scope);
+          if (!sameDialog()) return;
+          if (sharedJournal) await saveSharedJournal("dismiss");
+          completed = true;
+          state.notice = `Die Artanlage „${savedSpeciesName}“ wurde abgebrochen. Sie kann unter „Gelöschte Arten“ wiederhergestellt werden.`;
+          if (result.warning) state.notice += ` ${result.warning}`;
+          try { await loadData({ reload: true }); }
+          catch { state.notice += " Bitte den Artbestand erneut laden."; }
+        } catch (error) {
+          if (sameDialog()) setSharedAbortMessage(`${error.message}${attempted
+            ? " Bitte den Serverstand und die Liste „Gelöschte Arten“ prüfen." : ""}`, "error");
+        } finally {
+          if (isCurrentDialog(generation)) {
+            abortPending = false; setBusy(false);
+            if (archived && sameDialog()) close();
+          }
+        }
+      };
       abortButton.addEventListener("click", async () => {
+        if (creationWorkspace === "shared-project") return abortSharedCreation();
         if (abortPending || !creationId) return;
         if (!await showQuickConfirm({ title: "Artanlage abbrechen?",
           message: `Die unveröffentlichte Anlage „${savedSpeciesName}“ und ihre eigenen Dateien werden zurückgenommen. Fenster schließen erhält sie zum Fortsetzen.`,
@@ -1157,12 +1790,52 @@
           try {
             const pending = pendingSharedCreations.get(sourceScope);
             if (pending) { showSharedDialog(sourceScope, epoch, pending); return; }
+            const confirmed = confirmedSharedCreations.get(sourceScope);
+            if (confirmed && (!confirmed.durable || confirmed.generalReceipt)) { showSharedDialog(sourceScope, epoch, null, confirmed); return; }
             if (pendingSharedCreations.size >= 100) throw new Error("Bitte offene Artanlageprüfungen zuerst abschließen.");
             const result = await fetchJson("/api/shared-project/species/new/availability");
             if (!current()) throw new Error("Projekt oder Berechtigung wurden während der Prüfung geändert. Bitte erneut öffnen.");
             if (result.available !== true || result.source !== "shared-project" || result.sourceScope !== sourceScope)
               throw new Error("Der gemeinsame Dienst hat die Artanlage nicht eindeutig bestätigt.");
-            showSharedDialog(sourceScope, epoch);
+            const resume = result.resume, journalAvailable = result.creationJournalAvailable === true;
+            if (resume) {
+              if (!journalAvailable || typeof resume.id !== "string" || !/^[a-f0-9]{64}$/.test(resume.stamp || ""))
+                throw new Error("Der gespeicherte Artanlagestand konnte nicht eindeutig gelesen werden.");
+              if (resume.state === "confirmed" && typeof resume.name === "string" && typeof resume.revision === "string"
+                && [2, 3, 4].includes(resume.step)) {
+                let stamp = resume.stamp;
+                if (resume.needsCheckpoint === true) {
+                  const recorded = await changeSharedJournal({ sourceScope, id: resume.id, stamp, action: "progress",
+                    revision: resume.revision, step: resume.step });
+                  if (recorded?.sourceScope !== sourceScope || recorded.id !== resume.id || !/^[a-f0-9]{64}$/.test(recorded.stamp || ""))
+                    throw new Error("Die Anfangsfassung der Artanlage konnte nicht eindeutig gespeichert werden.");
+                  stamp = recorded.stamp;
+                }
+                if (!current()) return;
+                await loadData({ reload: true });
+                if (!current()) return;
+                if (!findSharedSpecies(resume.id, sourceScope, resume.revision))
+                  throw new Error("Die Artfassung wurde beim Laden geändert. Bitte öffne „Neue Art“ erneut oder prüfe den aktuellen Stand in der Artenliste.");
+                const sameCreation = confirmed?.id === resume.id;
+                showSharedDialog(sourceScope, epoch, null, { ...resume, stamp,
+                  namePreference: sameCreation ? confirmed.namePreference : null,
+                  automaticLookups: sameCreation ? confirmed.automaticLookups : null }, true);
+                return;
+              }
+              if (!["changed", "missing"].includes(resume.state)) throw new Error("Der gespeicherte Artanlagestand konnte nicht eindeutig gelesen werden.");
+              const forget = await showQuickConfirm({ title: "Frühere gemeinsame Artanlage prüfen",
+                message: resume.state === "changed" ? `Die Art „${resume.id}“ wurde geändert, freigegeben oder wartet auf einen Abgleich. Du findest den aktuellen Stand in der Artenliste.`
+                  : `Die frühere Anlage „${resume.id}“ ist im aktuellen Bestand nicht bestätigt. Prüfe bei Bedarf auch „Gelöschte Arten“. Deine gespeicherten Arten bleiben erhalten.`,
+                confirmLabel: "Hinweis entfernen", cancelLabel: "Fenster schließen" });
+              if (forget && current()) {
+                const result = await changeSharedJournal({ sourceScope, id: resume.id, stamp: resume.stamp, action: "dismiss" });
+                if (result?.sourceScope !== sourceScope || result.id !== resume.id || result.cleared !== true)
+                  throw new Error("Der gespeicherte Artanlagehinweis konnte nicht eindeutig entfernt werden.");
+                confirmedSharedCreations.delete(sourceScope);
+              }
+              return;
+            }
+            showSharedDialog(sourceScope, epoch, null, null, journalAvailable);
           } catch (error) {
             await showQuickConfirm({ title: "Gemeinsame Artanlage nicht verfügbar", message: error.message, confirmLabel: "Verstanden", cancelLabel: "" });
           } finally { checkingAvailability = false; updateButtons(); }
@@ -1292,14 +1965,12 @@
           targets: pending.targets.map((target) => ({ ...target })) });
       };
 
-      form.elements.sizeSexed?.addEventListener("change", () => {
-        updateMeasurementMode("size");
-        markSpeciesInputsChanged();
-      });
-      form.elements.weightSexed?.addEventListener("change", () => {
-        updateMeasurementMode("weight");
-        markSpeciesInputsChanged();
-      });
+      for (const kind of ["size", "weight", "lifeExpectancy"]) {
+        form.elements[`${kind}Sexed`]?.addEventListener("change", () => {
+          updateMeasurementMode(kind);
+          markSpeciesInputsChanged();
+        });
+      }
 
       form.addEventListener("change", (event) => {
         if (event.target.closest(".new-species-map-review") || event.target.closest(".new-species-sound-review")) return;
@@ -1318,7 +1989,7 @@
           return;
         }
         if (event.target.closest(".new-species-sound-review")) return;
-        if (savedSpeciesId) return;
+        if (savedSpeciesId && (creationWorkspace !== "shared-project" || currentStep !== 1)) return;
         if (event.target.closest(".new-species-portrait")) {
           if (event.target === portraitInstructions) resetPortraitPrompt();
           resetPortraitPreview();
@@ -1340,7 +2011,8 @@
 
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
-        if (savedSpeciesId) return;
+        const shared = creationWorkspace === "shared-project";
+        if (savedSpeciesId && (!shared || !generalChanged() || sharedMediaBusy || sharedGeneralReceipt)) return;
         if (currentStep !== 1) return;
         if ((state.workspace || "local") !== creationWorkspace) {
           setMessage("Der Artbestand wurde gewechselt. Bitte das Fenster schließen und im gewünschten Bestand erneut öffnen.", "error"); return;
@@ -1353,13 +2025,50 @@
           return;
         }
         clearFieldErrors();
+        if (shared && savedSpeciesId) {
+          const species = currentSharedSpecies();
+          if (!species?.editRevision || sharedGeneralOrigin !== species.editRevision) {
+            setMessage("Die Artfassung wurde inzwischen geändert. Bitte öffne den Assistenten mit dem aktuellen Stand erneut.", "error");
+            return;
+          }
+          previewToken = ""; sharedGeneralChanges = null; preview.hidden = true;
+          const generation = dialogGeneration, values = generalValues();
+          setBusy(true);
+          setMessage("Änderungen werden geprüft …", "info");
+          try {
+            const result = await fetchJson(`/api/shared-project/species/${encodeURIComponent(species.id)}/preview`, {
+              method: "POST", body: JSON.stringify({ values, sourceScope: sharedScope, expectedEditRevision: species.editRevision }),
+            });
+            if (!isCurrentDialog(generation) || !sharedAllowed() || JSON.stringify(generalValues()) !== JSON.stringify(values)) return;
+            if (result?.source !== "shared-project" || result.species?.id !== species.id || result.species.sourceScope !== sharedScope
+                || result.species.editRevision !== species.editRevision || !result.token || !Array.isArray(result.changes) || !result.changes.length)
+              throw new Error("Die Vorschau der Grunddaten passt nicht zur angezeigten Artfassung.");
+            previewToken = result.token;
+            sharedGeneralChanges = result.changes;
+            generalChangesList.replaceChildren(...result.changes.map(change => {
+              const row = document.createElement("li");
+              row.textContent = `${change.field}: ${change.before || "–"} → ${change.after || "–"}`;
+              return row;
+            }));
+            generalChangesList.hidden = false;
+            derivedPreview.hidden = true;
+            if (previewWarning) previewWarning.textContent = result.rename && Array.isArray(result.warnings)
+              ? result.warnings.filter(warning => typeof warning === "string").join(" ") : "";
+            preview.hidden = false;
+            setMessage("Eingaben geprüft.", "success");
+          } catch (error) {
+            if (isCurrentDialog(generation) && sameSharedSource()) setMessage([error.message, ...(error.details || [])].join(" · "), "error");
+          } finally { if (isCurrentDialog(generation)) setBusy(false); }
+          return;
+        }
         discardDraft();
+        archivedIdentity = null;
         resetPortraitPrompt();
         resetPortraitPreview();
         setBusy(true);
         setMessage("Neue Art und mögliche Kollisionen werden geprüft…", "info");
         try {
-          const shared = creationWorkspace === "shared-project", generation = dialogGeneration, signature = shared ? currentInputSignature() : "";
+          const generation = dialogGeneration, signature = shared ? currentInputSignature() : "";
           const result = await fetchJson(shared ? "/api/shared-project/species/new/preview" : "/api/species/new/preview", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1368,6 +2077,16 @@
           if (shared) {
             if (!isCurrentDialog(generation) || !sharedAllowed() || signature !== currentInputSignature()) {
               setMessage("Eingaben oder Projekt wurden während der Prüfung geändert. Bitte erneut prüfen.", "info"); return;
+            }
+            if (result.source === "shared-project" && result.sourceScope === sharedScope && result.archivedSpecies && !result.token) {
+              const item = result.archivedSpecies;
+              if (typeof item.id !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id)
+                  || typeof item.revision !== "string" || !item.revision || typeof item.germanName !== "string" || !item.germanName.trim())
+                throw new Error("Die archivierte Art konnte nicht eindeutig zugeordnet werden.");
+              archivedIdentity = item;
+              preview.hidden = true;
+              setMessage(`„${item.germanName}“ ist bereits archiviert. Du kannst die vorhandene Art wiederherstellen.`, "info");
+              return;
             }
             if (result.source !== "shared-project" || result.sourceScope !== sharedScope || typeof result.token !== "string"
                 || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}$/.test(result.token)
@@ -1382,7 +2101,7 @@
             for (const field of derivedFields) field.textContent = ({ scientificName: result.species.scientificName, slug: result.species.id,
               assetDirectory: `${result.species.assetName} · noch keine Dateien` })[field.dataset.derived] ?? "";
             preview.hidden = false;
-            setMessage("Eingaben geprüft. Mit „Art im gemeinsamen Projekt anlegen“ bestätigst du diesen Entwurf.", "success");
+            setMessage("Eingaben geprüft. Mit „Art im Projekt anlegen“ bestätigst du diesen Entwurf.", "success");
             showStep(1); return;
           }
           previewToken = result.token;
@@ -1403,7 +2122,13 @@
       });
 
       nextButton.addEventListener("click", () => {
-        if (creationWorkspace === "shared-project") { void saveSharedSpecies(); return; }
+        if (creationWorkspace === "shared-project") {
+          if (busy || sharedMediaBusy || completed || !sharedAllowed(true)) return;
+          if (currentStep === 1 && !savedSpeciesId) void saveSharedSpecies();
+          else if (currentStep === 1 && (sharedGeneralReceipt || generalChanged())) void saveSharedGeneral();
+          else void advanceSharedStep(currentStep + 1);
+          return;
+        }
         if (state.workspace === "shared-project") return;
         if (savedSpeciesId && currentStep < 3 && !busy && !pipelineBusy) { showStep(currentStep + 1); return; }
         if (currentStep === 1 && previewToken) showStep(2);
@@ -1411,14 +2136,19 @@
       });
 
       backButton.addEventListener("click", () => {
+        if (creationWorkspace === "shared-project") {
+          if (canJumpToStep(currentStep - 1)) void advanceSharedStep(currentStep - 1);
+          return;
+        }
         if (currentStep > 1) showStep(currentStep - 1);
       });
 
       for (const indicator of stepIndicators) {
         indicator.addEventListener("click", () => {
           const targetStep = Number(indicator.dataset.newSpeciesStepIndicator);
-          if (!targetStep || targetStep > maxStepReached || busy || pipelineBusy || creationWorkspace === "shared-project") return;
-          showStep(targetStep);
+          if (!canJumpToStep(targetStep)) return;
+          if (creationWorkspace === "shared-project") void advanceSharedStep(targetStep);
+          else showStep(targetStep);
         });
       }
 
@@ -1464,6 +2194,7 @@
           await navigator.clipboard.writeText(portraitPromptText);
           setPortraitMessage("Prompt wurde in die Zwischenablage kopiert.", "success");
         } catch {
+          portraitPromptDetails.open = true;
           const selection = window.getSelection();
           const range = document.createRange();
           range.selectNodeContents(portraitPrompt);
@@ -1658,6 +2389,14 @@
 
       saveButton.addEventListener("click", () => {
         close();
+      });
+
+      pageButton.addEventListener("click", async () => {
+        if (busy || pipelineBusy) return;
+        const species = speciesForPage();
+        if (!species) return;
+        close();
+        if (!dialog.open) await openSpeciesPage(species);
       });
 
       resetSoundsButton.addEventListener("click", async () => {

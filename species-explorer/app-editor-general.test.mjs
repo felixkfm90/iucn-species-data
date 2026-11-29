@@ -10,14 +10,18 @@ class Node {
   replaceChildren() { this.children = []; }
   append(value) { this.children.push(value); }
   setAttribute() {}
+  focus() { this.focused = true; }
 }
-async function fixture({ shared = false, fetchJson } = {}) {
+async function fixture({ shared = false, online = false, fetchJson } = {}) {
   const document = { createElement: () => new Node() }, context = { document, FormData: class {} };
   vm.runInNewContext(await fs.readFile(new URL("./public/app-editor-general.js", import.meta.url), "utf8"), context);
   const nodes = Object.fromEntries(["form", "preview", "previewRows", "message", "previewButton", "saveButton", "scientificNameInput", "scientificNameUnlockButton"].map((key) => [key, new Node()]));
+  const previewNote = new Node();
+  nodes.preview.querySelector = (selector) => selector === ".manual-preview-note" ? previewNote : null;
+  previewNote.textContent = "Vorgemerkt nach Speichern";
   nodes.form.elements = {};
   const input = new Node(); nodes.form.querySelectorAll = () => [input];
-  const state = { workspace: shared ? "shared-project" : "local" }, calls = [];
+  const state = { workspace: shared ? "shared-project" : "local", ...(online ? { workspaceStatus: { connection: "online" } } : {}) }, calls = [];
   const values = { germanName: "Testkauz", englishName: "Synthetic owl", scientificName: "Strix fixture", size: "20 cm", weight: "400 g", lifeExpectancy: "10 Jahre" };
   const species = { id: "fixture-owl", scientificName: values.scientificName, ...(shared ? { source: "shared-project", sourceScope: "project-person", editRevision: "displayed" } : {}) };
   let closed = 0, reloaded = 0, confirmations = 0;
@@ -25,13 +29,14 @@ async function fixture({ shared = false, fetchJson } = {}) {
     ...nodes, species, state, closeButtons: [new Node()],
     createMessageSetter: (node) => (text) => { node.textContent = text; },
     createFieldFeedbackController: () => ({ clearFieldErrors() {}, applyFieldErrors() {}, updateMeasurementMode() {} }),
-    createEditorFormModel: () => ({ editableValues: () => ({ ...values }), validateEditableFields: () => ({}) }),
+    createEditorFormModel: () => ({ editableValues: () => ({ ...values, scientificNameUnlocked: nodes.scientificNameInput.dataset.unlocked === "true" }),
+      validateEditableFields: () => ({}) }),
     fetchJson: async (url, options) => { calls.push([url, JSON.parse(options.body)]); return fetchJson(url, options); },
     escapeHtml: (value) => String(value), backupRetentionText: () => "Backups preserved.",
     showQuickConfirm: async () => { confirmations++; return true; },
     closeEditDialog: () => { assert.equal(input.disabled, false, "a successful save must release its own busy barrier before regular close"); closed++; }, loadData: async () => { reloaded++; },
   });
-  return { ...nodes, input, state, values, calls, controller, stats: () => ({ closed, reloaded, confirmations }) };
+  return { ...nodes, previewNote, input, state, values, calls, controller, stats: () => ({ closed, reloaded, confirmations }) };
 }
 const preview = { token: "reviewed", changes: [{ field: "Größe", before: "19 cm", after: "20 cm" }] };
 
@@ -53,6 +58,30 @@ test("local basic-data editor retains its original preview/save and backup flow"
   await f.form.emit("submit"); await f.saveButton.emit("click");
   assert.equal(f.calls[0][0], "/api/species/fixture-owl/preview"); assert.equal(f.calls[1][0], "/api/species/fixture-owl/save");
   assert.equal(f.calls[0][1].sourceScope, undefined); assert.match(f.state.notice, /Sicherung: own-backup/);
+});
+
+test("online shared scientific rename needs the unlock and shows server-reviewed effects before saving", async () => {
+  const f = await fixture({ shared: true, online: true, fetchJson: async (url) => url.endsWith("/preview") ? {
+    token: "rename-review", rename: true,
+    changes: [{ key: "slug", field: "Artseiten-Slug", before: "strixfixture", after: "strixcorrecta" }],
+    warnings: ["IUCN-Zuordnung erneut prüfen. Die vorhandene Website bleibt erreichbar."],
+  } : { renameApplied: true, refreshConfirmed: true, species: { id: "fixture-owl" } } });
+  await f.scientificNameUnlockButton.emit("click");
+  assert.equal(f.scientificNameInput.dataset.unlocked, "true");
+  assert.equal(f.scientificNameInput.focused, true);
+  assert.equal(f.stats().confirmations, 1);
+  f.values.scientificName = "Strix correcta";
+  await f.form.emit("submit");
+  assert.equal(f.calls[0][1].values.scientificNameUnlocked, true);
+  assert.match(f.previewRows.children[0].innerHTML, /<td>strixfixture<\/td>\s*<td>strixcorrecta<\/td>/);
+  assert.match(f.previewNote.textContent, /IUCN-Zuordnung erneut prüfen/);
+  assert.match(f.message.textContent, /Namensänderung geprüft/);
+  assert.equal(f.calls.length, 1);
+  await f.saveButton.emit("click");
+  assert.deepEqual(f.calls[1], ["/api/shared-project/species/fixture-owl/save", { token: "rename-review" }]);
+  assert.match(f.state.notice, /Umbenennung im gemeinsamen Entwurf gespeichert/);
+  assert.equal(f.state.selectedId, "fixture-owl");
+  assert.deepEqual(f.stats(), { closed: 1, reloaded: 1, confirmations: 1 });
 });
 
 test("an input change while preview is pending cannot reactivate a stale save token", async () => {

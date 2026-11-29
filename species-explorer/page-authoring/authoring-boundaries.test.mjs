@@ -12,6 +12,28 @@ const approvalInput = (f,d,p) => ({draftId:d.id,mutationId:f.mutationId(),expect
 const target = path => ({path,parentPath:path.slice(0,path.lastIndexOf('/')),parentExists:true,online:true,exists:false,
   checkedAt:CLOCK,observationId:'fresh-target-observation'});
 
+test('eine neue Art ohne öffentliche FN-Daten kann nur als deaktivierter Entwurf vorbereitet werden', async t => {
+  const f = fixture(t);
+  f.species.runtimeReady = false;
+  const draft = await f.ready();
+  const { preview, approved } = await f.approval(draft);
+  assert.equal(preview.report.findings.find(item => item.code === 'runtime_species_missing').blocking, false);
+  assert.equal(preview.report.publicVerification, 'not-performed');
+
+  const plan = (await f.service.prepareCmsPlan('publisher', {
+    draftId: draft.id, mutationId: f.mutationId(), expectedRevision: draft.revision, approvalId: approved.artifact.id,
+  })).artifact;
+  assert.equal(plan.payload.structure.intendedCmsState, 'unpublished');
+  assert.equal(plan.payload.publish, false);
+  const { attempt } = await f.service.beginCmsAttempt('publisher', {
+    draftId: draft.id, mutationId: f.mutationId(), expectedRevision: draft.revision, planId: plan.id,
+  });
+  await f.service.dispatchCmsAttempt('adapter', {
+    mutationId: f.mutationId(), attemptId: attempt.id, expectedStateRevision: attempt.stateRevision, dispatchId: 'test-dispatch',
+  });
+  assert.equal((await f.service.getDraft('publisher', draft.id)).published, false);
+});
+
 test('complete editorial work and explicit empty sections need no CMS target adapter, but CMS preparation does',async t=>{
   const f=fixture(t);delete f.authorities.targetAuthority;f.service=f.build(f.repository);
   let d=await f.ready();d=await f.save(d,document=>{document.sections.find(section=>section.id==='appearance').blocks=[];});

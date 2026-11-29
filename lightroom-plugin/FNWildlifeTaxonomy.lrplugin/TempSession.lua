@@ -21,7 +21,7 @@ end
 
 local function runtime()
   local Helper = require "TaxonomyHelper"
-  local repository = LrPathUtils.parent(LrPathUtils.parent(_PLUGIN.path))
+  local repository = Helper.workspaceRoot()
   return Helper.runtimeNodePath(), Helper.runtimeCommandProcessor(),
     LrPathUtils.child(repository, "species-explorer/lightroom-temp-helper.mjs")
 end
@@ -32,7 +32,7 @@ local function helperCommand(command, id, capability, extra)
     error("Die sichere Verwaltung der Plug-in-Arbeitsdateien wurde nicht gefunden.")
   end
   local args = { quote(node), "--no-warnings", quote(helper), quote("--command=" .. command),
-    quote("--plugin-root=" .. _PLUGIN.path) }
+    quote("--plugin-root=" .. require("TaxonomyHelper").pluginRoot()) }
   if id then table.insert(args, quote("--session-id=" .. id)) end
   if capability then table.insert(args, quote("--capability=" .. capability)) end
   for _, argument in ipairs(extra or {}) do table.insert(args, quote(argument)) end
@@ -73,7 +73,7 @@ local function ensureAnchor()
   anchorCreating = true
   local ok, result = LrTasks.pcall(function()
     local id, capability = LrUUID.generateUUID(), LrUUID.generateUUID()
-    local root = LrPathUtils.child(_PLUGIN.path, "temp/plugin/" .. id)
+    local root = LrPathUtils.child(require("TaxonomyHelper").pluginRoot(), "temp/plugin/" .. id)
     if LrTasks.execute(helperCommand("create-owner", id, capability)) ~= 0 then
       error("Eigentümer der Plug-in-Arbeitsdateien konnte nicht sicher erfasst werden.")
     end
@@ -125,7 +125,7 @@ function TempSession.begin(label)
     error("Das Plug-in wurde während der Hilfsvorbereitung geschlossen.")
   end
   local id, capability = LrUUID.generateUUID(), LrUUID.generateUUID()
-  local root = LrPathUtils.child(_PLUGIN.path, "temp/plugin/" .. id)
+  local root = LrPathUtils.child(require("TaxonomyHelper").pluginRoot(), "temp/plugin/" .. id)
   local manifestPath = LrPathUtils.child(root, ".fn-temp-session.json")
   local operation = { root = root, id = id }
   -- Reserve before execute yields. A simultaneous shutdown must not close the

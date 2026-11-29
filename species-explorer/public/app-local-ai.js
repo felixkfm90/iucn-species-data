@@ -56,22 +56,24 @@
       const element = documentRef.createElement(tag); if (className) element.className = className;
       element.textContent = content; return element;
     };
-    const dialog = make("dialog", "local-ai-dialog"), shell = make("div", "local-ai-shell"), header = make("header", "local-ai-header");
-    const title = make("h2", "", "Lokale Bildtexthilfe"), closeButton = make("button", "", "Schließen"); closeButton.type = "button";
+    const dialog = make("dialog", "edit-dialog local-ai-dialog"), shell = make("div", "edit-form"), header = make("header", "edit-dialog-header");
+    const title = make("h3", "", "Lokale Bildtexthilfe"), closeButton = make("button", "edit-close", "×"); closeButton.type = "button";
+    closeButton.setAttribute("aria-label", "Fenster schließen");
     title.id = `local-ai-title-${requestId()}`; dialog.setAttribute("aria-labelledby", title.id); header.append(title, closeButton);
     const intro = make("p", "local-ai-note", "Ein Vorschlag auf diesem PC. Bitte am Bild prüfen; du entscheidest, welcher Text in den Entwurf kommt.");
     const layout = make("div", "local-ai-layout"), figure = make("figure", "local-ai-preview"), image = make("img"), imageError = make("p", "", "Die Bildvorschau konnte nicht geladen werden.");
     image.alt = "Bild zur Prüfung des Textvorschlags"; image.referrerPolicy = "no-referrer"; imageError.hidden = true; figure.append(image, imageError);
-    const editor = make("div", "local-ai-editor"), status = make("p", "local-ai-status"), installation = make("div", "local-ai-installation");
+    const editor = make("div", "local-ai-editor"), status = make("p", "edit-message info local-ai-status"), installation = make("div", "local-ai-installation");
     status.setAttribute("role", "status"); status.setAttribute("aria-live", "polite");
     const installHint = make("p", "", "Optional: ca. 3,4 GB herunterladen. Die lokale Hilfe arbeitet danach auf diesem PC; die Einrichtung beginnt erst nach deiner Bestätigung.");
-    const download = make("button", "", "Lokale Hilfe einrichten · ca. 3,4 GB"), cancelDownload = make("button", "", "Einrichtung abbrechen");
+    const download = make("button", "edit-control edit-preview-button", "Lokale Hilfe einrichten · ca. 3,4 GB"), cancelDownload = make("button", "edit-control", "Einrichtung abbrechen");
     download.type = "button"; cancelDownload.type = "button"; installation.append(installHint, download, cancelDownload);
     const progress = make("progress"), progressText = make("span", "local-ai-note"); progress.max = 100; progress.setAttribute("aria-label", "Einrichtung der lokalen Bildtexthilfe"); installation.append(progress, progressText);
     const originalDetails = make("details", "local-ai-details"), originalSummary = make("summary", "", "Vorhandener Text"), originalText = make("p"); originalDetails.append(originalSummary, originalText);
     const label = make("label", "", "Textvorschlag"), draft = make("textarea"); draft.rows = 4; draft.maxLength = 2000; draft.spellcheck = true; draft.lang = "de"; label.append(draft);
     const coupledHint = make("p", "local-ai-note", "Bildunterschrift und Alternativtext bleiben gleich.");
-    const actions = make("div", "local-ai-actions"), generate = make("button", "", "Vorschlag erstellen"), apply = make("button", "", "In meinen Textentwurf übernehmen"), cancelJob = make("button", "", "Vorschlag abbrechen"), refresh = make("button", "", "Status neu prüfen");
+    const actions = make("div", "edit-actions"), generate = make("button", "edit-preview-button", "Vorschlag erstellen"),
+      apply = make("button", "edit-save-button", "In meinen Textentwurf übernehmen"), cancelJob = make("button", "", "Vorschlag abbrechen"), refresh = make("button", "", "Status neu prüfen");
     for (const button of [generate, apply, cancelJob, refresh]) button.type = "button";
     actions.append(generate, cancelJob, refresh, apply);
     const details = make("details", "local-ai-details"), detailsSummary = make("summary", "", "Hinweise zum Vorschlag"), detailsBody = make("p"); details.append(detailsSummary, detailsBody);
@@ -96,6 +98,7 @@
       const installed = ["ready", "installed-unverified"].includes(backend?.cache?.status);
       const installing = backend?.installing === true || backend?.cache?.installing === true;
       status.textContent = message;
+      status.className = `edit-message local-ai-status ${["error", "stale", "uncertain"].includes(phase) ? "error" : "info"}`;
       installation.hidden = backend?.available !== true || installed && !installing;
       download.hidden = installing || backend?.available === false; download.disabled = working || installing || activeJob() || applying || unresolved;
       cancelDownload.hidden = !ownDownload || !installing; cancelDownload.disabled = working;
@@ -376,6 +379,15 @@
       finally { working = false; render(); schedule(); }
     })(); });
     render();
+    async function dispose(options) {
+      if (disposed) return true;
+      if (!await close(options)) return false;
+      disposed = true; generation++; stopTimer(); for (const remove of listeners) remove(); controls.destroy(); dialog.remove(); return true;
+    }
+    const onPageHide = () => { void dispose({ discard: true }).catch(() => {}); };
+    global.addEventListener?.("pagehide", onPageHide, { once: true });
+    listeners.push(() => global.removeEventListener?.("pagehide", onPageHide));
+
     return {
       async openForImage(input) {
         if (disposed) throw new Error("Die Bildtexthilfe wurde bereits geschlossen.");
@@ -436,11 +448,7 @@
         jobId: job?.jobId ?? null, jobStatus: job?.status ?? null, unresolved, ownDownload, applying, nativeClose,
         binding: selection ? selection.request ? copy(selection.request) : { pageUrl: selection.pageUrl, imageKey: selection.imageKey, observationHash: selection.observationHash } : null }; },
       hasUnsavedChanges: unsaved,
-      async dispose(options) {
-        if (disposed) return true;
-        if (!await close(options)) return false;
-        disposed = true; generation++; stopTimer(); for (const remove of listeners) remove(); controls.destroy(); dialog.remove(); return true;
-      },
+      dispose,
     };
   }
   global.SpeciesExplorerLocalAi = Object.freeze({ createLocalAiController });

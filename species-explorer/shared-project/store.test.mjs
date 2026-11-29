@@ -95,6 +95,32 @@ test("device refresh is read-only, revocable, expiring, and logout invalidates s
   assert.throws(() => store.refresh(timed.device.token), denied(401));
 }));
 
+test("an opted in desktop device renews the current role and switching modes revokes its prior grant", () => scoped(async (f) => {
+  let clock = Date.now();
+  const { store, a, b } = await f.initialized({ clock: () => clock });
+  const input = { username: a.user.username, password: f.password, deviceLabel: "Synthetic Windows" };
+  await assert.rejects(store.login({ ...input, scope: "read", deviceRenewal: "desktop" }), denied(400, "invalid_scope"));
+  const ordinary = await store.login(input);
+  assert.throws(() => store.refresh(ordinary.device.token.replace(/^d/, "w")), denied(401));
+  const desktop = await store.login({ ...input, deviceRenewal: "desktop", previousDeviceToken: ordinary.device.token });
+  assert.throws(() => store.refresh(ordinary.device.token), denied(401));
+  const secondLogin = await store.login({ ...input, deviceRenewal: "desktop", previousDeviceToken: desktop.device.token });
+  assert.equal(secondLogin.device.id, desktop.device.id);
+  clock += 13 * 60 * 60 * 1000;
+  assert.throws(() => store.me(desktop.token), denied(401));
+  const renewed = store.refresh(desktop.device.token);
+  assert.equal(renewed.scope, "full");
+  assert.equal(store.createObject(renewed.token, { kind: "page", id: "desktop-write", data: page() }).id, "desktop-write");
+  const secondAdmin = await store.login({ username: b.user.username, password: f.password });
+  store.updateUser(secondAdmin.token, a.user.id, { expectedVersion: renewed.user.version, role: "reader" });
+  assert.equal(store.refresh(desktop.device.token).user.role, "reader");
+  assert.throws(() => store.createObject(renewed.token, { kind: "page", id: "blocked-write", data: page() }), denied(403));
+  const optedOut = await store.login({ ...input, previousDeviceToken: desktop.device.token });
+  assert.throws(() => store.me(renewed.token), denied(401));
+  assert.throws(() => store.refresh(desktop.device.token), denied(401));
+  assert.equal(store.refresh(optedOut.device.token).scope, "read");
+}));
+
 test("persistent login throttling and password change invalidate old access", () => scoped(async (f) => {
   let clock = Date.now();
   const { store, a } = await f.initialized({ clock: () => clock });

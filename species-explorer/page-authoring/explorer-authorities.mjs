@@ -6,10 +6,11 @@ import { validateSpeciesRecord } from "../shared-project/species-record.mjs";
 import { projectSpeciesRecordToExplorer } from "../shared-project/species-view.mjs";
 import { speciesPageSourceBody as sourceBody,speciesNormalAssets } from "../shared-project/species-editorial.mjs";
 import { normalMediaBinding, normalMediaContentId } from "../shared-project/normal-media.mjs";
+import { manualSpeciesSoundCreditsText } from "../shared-project/species-manual-media.mjs";
 import { createLocalNormalMediaReader } from "../shared-project/local-normal-media.mjs";
 import { digest,objectJson } from "../shared-project/security.mjs";
 import { sanitizeAssetName } from "../species-model.mjs";
-import { check, fingerprint, sha256, normalizeActor, slug as checkedSlug, PageAuthoringError } from "./contract.mjs";
+import { check, editor, fingerprint, sha256, normalizeActor, slug as checkedSlug, PageAuthoringError } from "./contract.mjs";
 import { NORMAL_ASSET_FILES, normalizeAssetMetadata, normalizeSpeciesSnapshot } from "./model.mjs";
 
 const PUBLIC_ROOT = "https://felixkfm90.github.io/iucn-species-data/";
@@ -24,8 +25,8 @@ const value = (input) => {
     "invalid_runtime_value", "Ein öffentlicher Artgrundwert besitzt kein prüfbares Text-/Zahlenformat.", 409);
   return input === undefined || input === null ? null : String(input);
 };
-function runtimeValues(record) {
-  const fields = { ...record.generated, URLSlug: record.id, "Deutscher Name": record.input.german, "Wissenschaftlicher Name": `${record.input.genus} ${record.input.species}`,
+function runtimeValues(record, publicSlug) {
+  const fields = { ...record.generated, URLSlug: publicSlug, "Deutscher Name": record.input.german, "Wissenschaftlicher Name": `${record.input.genus} ${record.input.species}`,
     Genus: record.input.genus, Species: record.input.species };
   for (const [key, label] of Object.entries({ english: "Englischer Name", size: "Größe", weight: "Gewicht", life_expectancy: "Lebenserwartung" })) {
     if (Object.hasOwn(record.input, key)) fields[label] = record.input[key];
@@ -64,8 +65,8 @@ export function createExplorerPageAuthorities({ repoRoot, fetchImpl = globalThis
     "workspace_changed", "Projekt, Person oder Berechtigung wurde während der Artseitenprüfung geändert.", 409);
     return status;
   }
-  async function record(context, id) {
-    const object = await context.client.getObject("species", checkedSlug(id));
+  async function record(context, id, options) {
+    const object = await context.client.getObject("species", checkedSlug(id), options);
     check(object?.kind === "species" && object.id === id && object.data?.type === "fn-species-record",
       "species_record_required", "Diese Art benötigt ihre vollständige gemeinsame Artquelle.", 409);
     return { object, record: validateSpeciesRecord(object.data, id) };
@@ -108,14 +109,14 @@ export function createExplorerPageAuthorities({ repoRoot, fetchImpl = globalThis
     }
     return bytes;
   }
-  async function readiness(record, assets) {
+  async function readiness(record, assets, publicSlug, publicFolder) {
     try {
-      if (sanitizeAssetName(record.input.german || `${record.input.genus} ${record.input.species}`) !== record.assets.assetName || !assets.portrait || !assets.map) return false;
+      if (!assets.portrait || !assets.map || publicFolder !== record.assets.assetName && record.generated?.["Deutscher Name"] !== record.input.german) return false;
       const list = JSON.parse((await publicBytes("speciesData.json", { maxBytes: publicJsonMaxBytes, mimeType: "application/json" })).toString("utf8"));
       if (!Array.isArray(list) || list.length > 10000) return false;
-      const matches = list.filter((item) => item?.URLSlug === record.id); if (matches.length !== 1) return false;
-      if (fingerprint(Object.fromEntries(runtimeKeys.map((key) => [key, value(matches[0][key])]))) !== fingerprint(runtimeValues(record))) return false;
-      for (const role of ["portrait", "map"]) await verified(await publicBytes(`species-assets/${encodeURIComponent(record.assets.assetName)}/${NORMAL_ASSET_FILES[role]}`,
+      const matches = list.filter((item) => item?.URLSlug === publicSlug); if (matches.length !== 1) return false;
+      if (fingerprint(Object.fromEntries(runtimeKeys.map((key) => [key, value(matches[0][key])]))) !== fingerprint(runtimeValues(record, publicSlug))) return false;
+      for (const role of ["portrait", "map"]) await verified(await publicBytes(`species-assets/${encodeURIComponent(publicFolder)}/${NORMAL_ASSET_FILES[role]}`,
         { maxBytes: Math.min(assets[role].bytes, 20 * 1024 * 1024), mimeType: assets[role].mimeType }), assets[role]);
       return true;
     } catch { return false; }
@@ -244,15 +245,24 @@ export function createExplorerPageAuthorities({ repoRoot, fetchImpl = globalThis
         check(fingerprint(normalizeAssetMetadata(metadataOnly(image), expected.actor.projectId)) === fingerprint(metadata), "media_changed", "Die lokale Bildbindung wurde verändert.", 409);
       } else {
         const asset=source.normal;
-        try { bytes=asset.filename==='credits.json'?await localCreditsBytes(asset):(await localNormal.read(asset.record,{projectId:expected.actor.projectId,slot:asset.filename})).buffer; }
-        catch (error) {
-          if(error.code!=='normal_media_not_local'&&error.code!=='ENOENT')throw pageReadError(error);
-          check(expected.actor.online, "media_not_local", "Diese Artdatei ist auf diesem Gerät noch nicht bereitgestellt.", 409);
-          if(asset.filename!=='credits.json'&&typeof context.client.normalMedia?.read==='function') {
+        const hasProjectMedia = typeof context.client.normalMedia?.read === "function";
+        if (hasProjectMedia) {
+          if (asset.filename === "credits.json" && asset.record.assets.credits) {
+            const fromRecord = Buffer.from(manualSpeciesSoundCreditsText(asset.record.assets.credits), "utf8");
+            if (fromRecord.length === metadata.bytes && sha256(fromRecord) === metadata.sha256) bytes = fromRecord;
+          } else if (asset.filename !== "credits.json") {
+            check(expected.actor.online, "media_not_local", "Diese Artdatei ist auf diesem Gerät noch nicht bereitgestellt.", 409);
             try{bytes=await sharedNormalBytes(context,asset);shared=true;}
             catch(error){if(error.code!=='normal_media_server_required')throw error;}
           }
-          if(!bytes)bytes = await publicBytes(`species-assets/${encodeURIComponent(asset.assetName)}/${asset.filename}`, { maxBytes: Math.min(metadata.bytes, formats[metadata.mimeType] ? 20 * 1024 * 1024 : 32 * 1024 * 1024), mimeType: metadata.mimeType });
+        } else {
+          // Older callers without a project-media adapter keep the fixed repository reader.
+          try { bytes=asset.filename==='credits.json'?await localCreditsBytes(asset):(await localNormal.read(asset.record,{projectId:expected.actor.projectId,slot:asset.filename})).buffer; }
+          catch (error) { if(error.code!=='normal_media_not_local'&&error.code!=='ENOENT')throw pageReadError(error); }
+        }
+        if (!bytes) {
+          check(expected.actor.online, "media_not_local", "Diese Artdatei ist auf diesem Gerät noch nicht bereitgestellt.", 409);
+          bytes = await publicBytes(`species-assets/${encodeURIComponent(asset.assetName)}/${asset.filename}`, { maxBytes: Math.min(metadata.bytes, formats[metadata.mimeType] ? 20 * 1024 * 1024 : 32 * 1024 * 1024), mimeType: metadata.mimeType });
         }
       }
       await verified(bytes, metadata);
@@ -266,26 +276,67 @@ export function createExplorerPageAuthorities({ repoRoot, fetchImpl = globalThis
       await current(context, expected); return bytes;
     }),
   };
+  async function speciesSource(context, id, { forDraft = false } = {}) {
+    const expected = binding(context);
+    checkedSlug(id);
+    check(expected.actor.online, "online_required", "Die Artgrundlage muss frisch mit dem gemeinsamen Projekt geprüft werden.", 409);
+    const { user, readOnlySession } = context.state.status;
+    if (forDraft) {
+      editor(expected.actor);
+      check(context.state.permissions.canEdit === true && readOnlySession === false, "forbidden",
+        "Die Übernahme von Arttexten benötigt eine volle redaktionelle Anmeldung.", 403);
+    }
+    const options = forDraft ? { serverOnly: true, requiredBinding: { baseUrl: expected.baseUrl,
+      projectId: expected.actor.projectId, userId: expected.actor.id, role: expected.actor.role, userVersion: user.version } } : undefined;
+    const readSource = async () => {
+      const source = await record(context, id, options);
+      if (forDraft) check(source.object.localPending === false && source.object.localConflict === false, "pending_review",
+        "Bitte offene Bearbeitungen dieser Art abgleichen oder klären, bevor ihre Texte in einen Seitenentwurf übernommen werden.", 409);
+      return source;
+    };
+    const verifySession = (status) => check(!forDraft || status.connection === "online" && status.readOnlySession === false && status.user.version === user.version,
+      "workspace_changed", "Die Projektanmeldung hat sich während der Übernahme von Arttexten geändert.", 409);
+
+    const capabilities = await context.client.capabilities(); ensureOpen();
+    check(capabilities.projectId === expected.actor.projectId && capabilities.user?.id === expected.actor.id && capabilities.user.role === expected.actor.role,
+      "workspace_changed", "Die Artgrundlage gehört zu einer geänderten Projektanmeldung.", 409);
+    await context.client.refresh();
+    const status = await current(context, expected);
+    check(status.connection === "online", "online_required", "Die Artgrundlage ist nicht frisch bestätigt.", 409);
+    verifySession(status);
+    const source = await readSource(), view = projectSpeciesRecordToExplorer(source.object);
+    const assets = normalAssets(source.record, expected.actor.projectId), hash = fingerprint(sourceBody(source.record));
+    const publicSlug = source.record.generated?.URLSlug || id;
+    const publicFolder = sanitizeAssetName(view.germanName || view.scientificName);
+    const runtimeReady = await readiness(source.record, assets, publicSlug, publicFolder);
+    verifySession(await current(context, expected));
+    // Refresh again for the seed because the public media checks can take long enough for a second workstation to edit the art.
+    if (forDraft) {
+      await context.client.refresh();
+      verifySession(await current(context, expected));
+    }
+    const latest = await readSource();
+    check(fingerprint(sourceBody(latest.record)) === hash && (!forDraft || latest.object.revision === source.object.revision
+      && digest(objectJson(latest.record)) === digest(objectJson(source.record))),
+      "species_source_changed", "Die Artgrundlage wurde während der Prüfung geändert.", 409);
+    verifySession(await current(context, expected));
+    const general = [["Deutscher Name", view.germanName], ["Englischer Name", view.englishName], ["Wissenschaftlicher Name", view.scientificName],
+      ["Größe", view.manual.size], ["Gewicht", view.manual.weight], ["Lebenserwartung", view.manual.lifeExpectancy], ["Assessment ID", view.iucn.assessmentId],
+      ["Kategorie", view.iucn.category], ["Trend", view.iucn.trend], ["Populationsgröße", view.iucn.population], ["Generationsdauer", view.iucn.generationLength],
+      ["Letztes IUCN Update", view.iucn.lastUpdate], ["Daten abgerufen", view.iucn.fetchedAt]].map(([label, value]) => ({ label, value }));
+    const taxonomy = Object.entries({ Kingdom: "kingdom", Phylum: "phylum", Subphylum: "subphylum", Class: "className", Order: "order", Family: "family", Genus: "genus", Species: "species" })
+      .map(([rank, key]) => ({ rank, name: view.taxonomy[key] }));
+    const species = normalizeSpeciesSnapshot({ slug: id, scientificName: view.scientificName, commonName: view.germanName,
+      assetName: runtimeReady ? publicFolder : source.record.assets.assetName,
+      ...(runtimeReady && publicSlug !== id ? { publicSlug } : {}),
+      taxonomy, general, status: view.iucn.status, revision: `species-${hash}`, dataSha256: hash, runtimeReady, normalAssets: assets }, expected.actor.projectId, id);
+    return forDraft ? { species, editorialRecord: source.record } : species;
+  }
   return Object.freeze({
-    speciesAuthority: { snapshot: (context, id) => run(async () => {
-      const expected = binding(context); checkedSlug(id); check(expected.actor.online, "online_required", "Die Artgrundlage muss frisch mit dem gemeinsamen Projekt geprüft werden.", 409);
-      const capabilities = await context.client.capabilities(); ensureOpen();
-      check(capabilities.projectId === expected.actor.projectId && capabilities.user?.id === expected.actor.id && capabilities.user.role === expected.actor.role,
-        "workspace_changed", "Die Artgrundlage gehört zu einer geänderten Projektanmeldung.", 409);
-      await context.client.refresh(); const status = await current(context, expected); check(status.connection === "online", "online_required", "Die Artgrundlage ist nicht frisch bestätigt.", 409);
-      const source = await record(context, id), view = projectSpeciesRecordToExplorer(source.object), assets = normalAssets(source.record, expected.actor.projectId), hash = fingerprint(sourceBody(source.record));
-      const runtimeReady = await readiness(source.record, assets); await current(context, expected);
-      check(fingerprint(sourceBody((await record(context, id)).record)) === hash, "species_source_changed", "Die Artgrundlage wurde während der Prüfung geändert.", 409);
-      await current(context, expected);
-      const general = [["Deutscher Name", view.germanName], ["Englischer Name", view.englishName], ["Wissenschaftlicher Name", view.scientificName],
-        ["Größe", view.manual.size], ["Gewicht", view.manual.weight], ["Lebenserwartung", view.manual.lifeExpectancy], ["Assessment ID", view.iucn.assessmentId],
-        ["Kategorie", view.iucn.category], ["Trend", view.iucn.trend], ["Populationsgröße", view.iucn.population], ["Generationsdauer", view.iucn.generationLength],
-        ["Letztes IUCN Update", view.iucn.lastUpdate], ["Daten abgerufen", view.iucn.fetchedAt]].map(([label, value]) => ({ label, value }));
-      const taxonomy = Object.entries({ Kingdom: "kingdom", Phylum: "phylum", Subphylum: "subphylum", Class: "className", Order: "order", Family: "family", Genus: "genus", Species: "species" })
-        .map(([rank, key]) => ({ rank, name: view.taxonomy[key] }));
-      return normalizeSpeciesSnapshot({ slug: id, scientificName: view.scientificName, commonName: view.germanName, assetName: source.record.assets.assetName,
-        taxonomy, general, status: view.iucn.status, revision: `species-${hash}`, dataSha256: hash, runtimeReady, normalAssets: assets }, expected.actor.projectId, id);
-    }) }, mediaFacade,
+    speciesAuthority: {
+      snapshot: (context, id) => run(() => speciesSource(context, id)),
+      draftSource: (context, id) => run(() => speciesSource(context, id, { forDraft: true })),
+    }, mediaFacade,
     blockingState: () => ({ known: true, busy: operations.size > 0, closed, activePublicRequests: controllers.size,
       message: operations.size ? "Artgrunddaten oder Bilddateien werden noch geprüft." : "" }),
     close() { if (!closing) { closed = true; for (const controller of [...controllers,...normalControllers]) controller.abort(); closing = Promise.allSettled([...operations]).then(() => {}); } return closing; },

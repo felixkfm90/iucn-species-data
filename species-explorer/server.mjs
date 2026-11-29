@@ -24,8 +24,12 @@ import { createLocalMutationBarrier } from "./local-mutation-barrier.mjs";
 import { invokeSharedProjectOperation } from "./project-feature-routes.mjs";
 import { startUpdateWithCompletion } from "./update-completion/start.mjs";
 import { createInitialProjectImport } from "./shared-project/initial-import.mjs";
+import { readLocalArchiveInventory, readTransitionWork } from "./shared-project/transition-work.mjs";
 import { BUNDLED_SPECIES_SOURCE, readBundledSpeciesCatalog } from "./species-content/bundled.mjs";
 import { createLocalWorkingImportSource } from "./species-content/local-working-source.mjs";
+import { createWebsiteReleaseBindings } from "./species-content/website-release-bindings.mjs";
+import { explorerStoragePaths } from "./storage-paths.mjs";
+import { createProjectTaxonomyBootstrap } from "./taxonomy-project-bootstrap.mjs";
 import { createExplorerRequestHandler } from "./request-router.mjs";
 import { createSpeciesCreateOperations } from "./species-create.mjs";
 import { speciesCreationAvailability } from "./species-creation-availability.mjs";
@@ -109,6 +113,7 @@ async function writeTextAtomic(filePath, nextText) {
 
 export async function createExplorerServer({
   repoRoot = REPO_ROOT,
+  retireLocalWorkspace = false,
   host = DEFAULT_HOST,
   port = DEFAULT_PORT,
   publishAssetChanges = false,
@@ -141,29 +146,48 @@ export async function createExplorerServer({
   deviceBackupProvider = null,
   backupServiceFactory = createBackupService,
   updateCompletionFactory = null,
+  taxonomyBootstrapPolicy = null,
 } = {}) {
   await cleanupManagedExplorerTemp({ repoRoot, phase: "startup" });
   await cleanupOrphanTempSessions({ repoRoot, owner: "explorer" });
   const tempSession = await createManagedTempSession({ repoRoot, owner: "explorer" });
-  let model = await buildExplorerModel(repoRoot);
-  let modelRevision = await buildExplorerRevision(repoRoot);
+  let model, modelRevision;
   let modelRefreshPromise = null;
   const previewTokens = new Map();
   const sessionToken = createSessionToken();
   const mutationBarrier = createLocalMutationBarrier();
+  const websiteReleaseBindings = createWebsiteReleaseBindings({ repoRoot, storageRoot: explorerStoragePaths({ repoRoot }).dataRoot });
+  const localSettingsPath = join(repoRoot, "species-explorer", LOCAL_SETTINGS_FILE);
+  const archiveSettings = sharedProjectService || sharedProjectOptions
+    ? await readJson(localSettingsPath).catch(error => { if (error.code === "ENOENT") return {}; throw error; }) : {};
+  const { localMediaArchiveRoot, localMediaArchiveIdentitySha256 } = archiveSettings || {};
   let sharedProject = sharedProjectService;
   let sharedProjectInitializationFailed = false;
   if (!sharedProject && sharedProjectOptions) {
-    try { sharedProject = await (await import("./shared-project/explorer-service.mjs")).createExplorerSharedProjectService({ ...sharedProjectOptions, repoRoot }); }
+    try {
+      sharedProject = await (await import("./shared-project/explorer-service.mjs")).createExplorerSharedProjectService({
+        ...sharedProjectOptions, repoRoot, websiteReleaseBindings, localMediaArchiveRoot, localMediaArchiveIdentitySha256, retireLocalWorkspace });
+    }
     catch { sharedProjectInitializationFailed = true; }
   }
+  const bootstrapDataRoot = explorerStoragePaths({ repoRoot }).dataRoot;
+  const taxonomyBootstrap = taxonomyBootstrapPolicy?.projectAuthentication && sharedProject?.getWindowsUpdateAccess
+    && taxonomyRoot === join(bootstrapDataRoot, "taxonomy") && lightroomSearchRoot === join(bootstrapDataRoot, "lightroom")
+    ? createProjectTaxonomyBootstrap({ dataRoot: bootstrapDataRoot, policy: taxonomyBootstrapPolicy,
+      getProjectAccess: (origin, options) => sharedProject.getWindowsUpdateAccess(origin, options) }) : null;
+  let taxonomyBootstrapTimer;
+  const taxonomyBootstrapActive = () => ["checking", "downloading", "verifying"].includes(taxonomyBootstrap?.status().status);
+  function startTaxonomyBootstrap(options) {
+    if (!isTaxonomyActive({ includeStoppedWorkflows: false })) void taxonomyBootstrap?.start(options);
+  }
   let initialProjectImport = null, initialProjectImportFailed = false;
-  if (sharedProject && sharedProjectImportOptions) {
+  if (sharedProject && sharedProjectImportOptions && !retireLocalWorkspace) {
     try {
       if (sharedProjectImportOptions.sourceKind !== undefined && !["public-catalog", "working-records"].includes(sharedProjectImportOptions.sourceKind)) throw new Error("Unbekannte feste Importquelle.");
       const sourceAdapter = sharedProjectImportOptions.sourceAdapter || (sharedProjectImportOptions.sourceKind === "working-records"
         ? createLocalWorkingImportSource({ repoRoot, readCatalog: sharedProjectImportOptions.readWorkingCatalog }) : null);
       initialProjectImport = createInitialProjectImport({ ...sharedProjectImportOptions, service: sharedProject, sourceAdapter,
+        readTransitionStatus: readLocalTransitionStatus,
         ...(sourceAdapter ? {} : { readCatalog: () => readBundledSpeciesCatalog(repoRoot),
           expectedSha256: BUNDLED_SPECIES_SOURCE.sha256, expectedSpeciesCount: BUNDLED_SPECIES_SOURCE.speciesCount }) }); }
     catch { initialProjectImportFailed = true; }
@@ -186,7 +210,11 @@ export async function createExplorerServer({
   }
   if (!localAi && localAiOptions) {
     try { localAi = (await import("./local-ai/explorer-service.mjs")).createExplorerLocalAiService({ ...localAiOptions,
-      repoRoot, websiteAltTexts, species: () => model.species, sharedProject, pageAuthoring }); }
+      repoRoot, websiteAltTexts, async species() {
+        if (retireLocalWorkspace) return (await sharedProject?.speciesWorkspace?.read())?.species ?? [];
+        await ensureLocalModel();
+        return model.species;
+      }, sharedProject, pageAuthoring }); }
     catch { localAiInitializationFailed = true; }
   }
   let languageCheck = languageCheckService;
@@ -209,7 +237,6 @@ export async function createExplorerServer({
   const assessmentIdsPath = join(repoRoot, "lastSavedAssessmentId.json");
   const manualMapOverridesPath = join(repoRoot, "docs", "manual-map-overrides.md");
   const backupDir = join(repoRoot, "species-explorer", "backups");
-  const localSettingsPath = join(repoRoot, "species-explorer", LOCAL_SETTINGS_FILE);
   const pipelineLogDir = join(repoRoot, "species-explorer", "logs");
   const pipelineAssetBackupRoot = join(repoRoot, "species-explorer", "pipeline-asset-backups");
   const assetStagingRoot = tempSession.root;
@@ -284,8 +311,12 @@ export async function createExplorerServer({
     if (modelRefreshPromise) return modelRefreshPromise;
     modelRefreshPromise = (async () => {
       const currentRevision = await buildExplorerRevision(repoRoot);
-      if (!force && currentRevision === modelRevision) return false;
-      model = await buildExplorerModel(repoRoot);
+      if (!force && model && currentRevision === modelRevision) return false;
+      try { model = await buildExplorerModel(repoRoot); }
+      catch (cause) {
+        throw Object.assign(new Error("Der lokale Artbestand konnte nicht gelesen werden.", { cause }),
+          { statusCode: 503, code: "local_workspace_unavailable" });
+      }
       modelRevision = currentRevision;
       return true;
     })();
@@ -294,6 +325,10 @@ export async function createExplorerServer({
     } finally {
       modelRefreshPromise = null;
     }
+  }
+
+  async function ensureLocalModel() {
+    if (!model) await refreshModel();
   }
 
   function cleanupPreviewTokens() {
@@ -319,13 +354,14 @@ export async function createExplorerServer({
     return pipelineProcess || pipelineState.status === "running" || pipelineState.status === "awaiting-review";
   }
 
-  function isPipelineActive() {
-    return Boolean(
-      isPipelineProcessActive()
-      || taxonomyMaintenanceService?.isActive()
+  function isTaxonomyActive({ includeStoppedWorkflows = true } = {}) {
+    return Boolean(taxonomyBootstrapActive() || taxonomyMaintenanceService?.isActive()
       || taxonomyMasterService?.isActive()
-      || taxonomyUpdateCoordinator?.isBusy(),
-    );
+      || (includeStoppedWorkflows ? taxonomyUpdateCoordinator?.isBusy() : taxonomyUpdateCoordinator?.blocksProgramUpdate()));
+  }
+
+  function isPipelineActive() {
+    return Boolean(isPipelineProcessActive() || isTaxonomyActive());
   }
 
   const backupService = await backupServiceFactory({
@@ -333,6 +369,7 @@ export async function createExplorerServer({
     defaultBackupRoot: nasBackupRoot,
     localSettingsPath,
     localSettingsFile: LOCAL_SETTINGS_FILE,
+    workspaceProfileId: deviceBackupProfile?.deviceId,
     backupLogLineLimit: BACKUP_LOG_LINE_LIMIT,
     tempSession,
     isPipelineActive,
@@ -346,11 +383,21 @@ export async function createExplorerServer({
     runCommandCapture,
     synchronizeProjectStatusForPublication,
     readPendingProjectChanges,
+    sharedWebsiteReleaseState,
+    prepareReviewedWebsiteCommit,
+    finalizeReviewedWebsiteCommit,
+    resumeReviewedWebsiteCommit,
+    assertReviewedWebsiteDestination,
+    verifiedWebsiteCommit,
     pendingAssetSpeciesFromFiles,
   } = createProjectPublicationService({ repoRoot });
 
   async function runAssetCommandCapture(command, args) {
     if (command === "git" && ["add", "commit", "push"].includes(args[0])) {
+      const { bindings, publicationPending } = await websiteReleaseBindings.read();
+      if (publicationPending || bindings.length) {
+        throw Object.assign(new Error("Übernommene gemeinsame Artfassungen warten auf die gemeinsame Website-Freigabe."), { statusCode: 409 });
+      }
       if ((await creationSessions.list()).some((job) => job.abortRequested)) {
         throw Object.assign(new Error("Abbruch einer Artanlage ist angefordert. Die Veröffentlichung wird angehalten."), { statusCode: 409 });
       }
@@ -362,6 +409,7 @@ export async function createExplorerServer({
   const {
     publicSettingsPayload,
     saveBackupSettings,
+    saveWorkspaceSettings,
     previewNasBackup,
     startNasBackup,
     listArchives: listNasBackupArchives,
@@ -398,16 +446,16 @@ export async function createExplorerServer({
       const operation = options.sourceSlot === "previous" && readTaxonomyPublication(taxonomyRoot)
         ? rollbackTaxonomyPair : publishTaxonomyPair;
       return operation({ ...options, taxonomyRoot, searchRoot: lightroomSearchRoot,
-        prepare: (prepareOptions) => prepareTaxonomyPublicationInWorker({
-          ...prepareOptions, projectRevision: modelRevision,
+        prepare: async (prepareOptions) => prepareTaxonomyPublicationInWorker({
+          ...prepareOptions, projectRevision: await buildExplorerRevision(repoRoot),
         }),
       });
     },
-    rebuildLightroomPackage: ({ onProgress }) => rebuildLightroomSearchPackage({
+    rebuildLightroomPackage: async ({ onProgress }) => rebuildLightroomSearchPackage({
       repoRoot,
       taxonomyRoot,
       searchRoot: lightroomSearchRoot,
-      projectRevision: modelRevision,
+      projectRevision: await buildExplorerRevision(repoRoot),
       onProgress,
     }),
     isProjectBusy: () => Boolean(
@@ -423,13 +471,16 @@ export async function createExplorerServer({
   taxonomyUpdateCoordinator = createTaxonomyUpdateCoordinator({ taxonomyRoot,
     maintenanceService: taxonomyMaintenanceService, masterService: taxonomyMasterService,
     checkStartReady: (context) => closeGate.ready(context),
-    isRestartBlocked: () => Boolean(isPipelineProcessActive() || isBackupActive() || assetWriteActive || creationMutationActive),
+    isRestartBlocked: () => Boolean(taxonomyBootstrapActive() || isPipelineProcessActive() || isBackupActive() || assetWriteActive || creationMutationActive),
     prepareStart: lightroomCloseGate ? undefined : (job) => usageRequests.prepare(job),
     onStateChange: lightroomCloseGate ? undefined : (job) => usageRequests.syncJob(job),
     prepareProtectedUsageRenewal: (context) => taxonomyMasterService.prepareProtectedUsageRenewal(context), pollIntervalMs: 10000 });
   await taxonomyUpdateCoordinator.restore();
 
   async function assertUpdateRouteAllowed(action) {
+    if (taxonomyBootstrapActive() && action !== "catalog-usage-preview" && action !== "catalog-usage-save") {
+      throw Object.assign(new Error("Das Lightroom-Suchpaket wird gerade eingerichtet."), { statusCode: 409 });
+    }
     if (!taxonomyUpdateCoordinator.isBusy()) return;
     const sequence = await taxonomyUpdateCoordinator.status();
     const readOnly = action === "preview" || action.endsWith("-preview") || action.endsWith("-browse");
@@ -484,6 +535,27 @@ export async function createExplorerServer({
     refreshModel,
     cleanupPreviewTokens,
     readPendingProjectChanges,
+    sharedWebsiteReleaseState,
+    prepareReviewedWebsiteCommit,
+    finalizeReviewedWebsiteCommit,
+    verifiedWebsiteCommit,
+    assertReviewedWebsiteDestination,
+    readSharedWebsiteBindings: websiteReleaseBindings.read,
+    readWebsitePublication: websiteReleaseBindings.readPublication,
+    recordWebsitePublication: websiteReleaseBindings.recordPublication,
+    finishWebsitePublication: websiteReleaseBindings.finishPublication,
+    resumeReviewedWebsiteCommit: async (state, commit) => {
+      if (assetWriteActive || creationMutationActive || isPipelineActive() || isBackupActive()) {
+        throw Object.assign(new Error("Bitte die laufende Speicherung oder Datenaktualisierung zuerst abschließen."), { statusCode: 409 });
+      }
+      creationMutationActive = true;
+      try { return await resumeReviewedWebsiteCommit(state, commit); }
+      finally { creationMutationActive = false; }
+    },
+    sharedWebsiteReleaseAuthority: async (scope, bindings, verifyRevisions) => {
+      if (!sharedProject?.websiteReleaseAuthority) throw Object.assign(new Error("Die gemeinsame Anmeldung ist nicht verfügbar."), { statusCode: 409 });
+      return sharedProject.websiteReleaseAuthority(scope, bindings, verifyRevisions);
+    },
     pendingAssetSpeciesFromFiles,
     isPipelineActive,
     isBackupActive,
@@ -654,10 +726,13 @@ export async function createExplorerServer({
     writeJsonAtomic,
   });
 
-  const { listEditBackups, previewEditBackupRestoration, saveEditBackupRestoration } = createEditBackupRestorationOperations({
+  const { listEditBackups, previewEditBackupRestoration, saveEditBackupRestoration,
+    listSharedBackups, previewSharedBackup, stageSharedBackup } = createEditBackupRestorationOperations({
     repoRoot, backupDir, speciesListPath, speciesDataPath, taxonomyOverridesPath,
     getModel: () => model, previewTokens, previewTokenTtlMs: PREVIEW_TOKEN_TTL_MS,
     cleanupPreviewTokens, previewSpeciesEdit, saveSpeciesEdit, previewTaxonomyEdit, saveTaxonomyEdit,
+    getSharedSpeciesEditor: () => sharedProject?.speciesEditor,
+    localMediaArchiveRoot, localMediaArchiveIdentitySha256,
   });
 
   async function abortOwnedCreation(creationId) {
@@ -717,20 +792,70 @@ export async function createExplorerServer({
     }
   }
 
-  async function readLocalWorkState() {
+  function readLocalTransitionStatus() {
+    // A stopped taxonomy workflow still owns its update journal. Inventory reads can
+    // proceed while no worker is active or scheduled to start without user input.
+    const localPipelineBusy = () => Boolean(isPipelineProcessActive() || isTaxonomyActive({ includeStoppedWorkflows: false }));
+    const localArchiveBusy = () => mutationBarrier.active > 1 || localPipelineBusy() || assetWriteActive || isBackupActive();
+    async function readLocalArchives(directory, entryType) {
+      if (localArchiveBusy()) return { busy: true };
+      const inventory = await readLocalArchiveInventory(repoRoot, directory, entryType);
+      return { ...inventory, busy: localArchiveBusy() };
+    }
+    return readTransitionWork({
+      async readCreation() {
+        if (creationMutationActive || localPipelineBusy()) return { busy: true };
+        const open = await creationSessions.readOpenCount();
+        return { known: true, busy: creationMutationActive || localPipelineBusy(), open };
+      },
+      async readTransfer() {
+        // The compare POST itself holds one lease so close waits for the entire read.
+        const transferBusy = () => mutationBarrier.active > 1 || localPipelineBusy();
+        if (transferBusy()) return { busy: true };
+        const work = await pendingChangesPayload();
+        return { known: !work.error, busy: transferBusy(),
+          pending: work.hasPendingChanges, files: work.pendingFileCount, species: work.manualChangeCount };
+      },
+      readLocalCaptions: () => websiteAltTexts.readLocalDraftStatus?.(),
+      readSharedCaptions: () => websiteAltSync?.blockingState(),
+      readArtPages() {
+        const status = pageAuthoring?.blockingState();
+        return status && { ...status, unassigned: status.legacyUnassignedDrafts };
+      },
+      readLocalEditArchives: () => readLocalArchives(backupDir, "files"),
+      readLocalMediaArchives: () => readLocalArchives(assetBackupRoot, "folders"),
+    });
+  }
+
+  async function readLocalWorkState({ forProgramUpdate = false } = {}) {
+    const pendingWrites = retireLocalWorkspace
+      ? websiteReleaseBindings.readPublication().then(publication => ({ hasPendingChanges: Boolean(publication) }))
+      : pendingChangesPayload();
     const [pendingChanges, website, shared, sharedAlt, sharedPages] = await Promise.all([
-      pendingChangesPayload(), websiteAltTexts.snapshot(), sharedProject?.snapshot(), websiteAltSync?.blockingState(), pageAuthoring?.blockingState(),
+      pendingWrites, websiteAltTexts.snapshot(), sharedProject?.snapshot(), websiteAltSync?.blockingState(), pageAuthoring?.blockingState(),
     ]);
     const sharedKnown = !sharedProjectInitializationFailed && (!sharedProject || typeof shared?.busy === "boolean"
       && Number.isSafeInteger(shared?.queuedChanges) && Number.isSafeInteger(shared?.conflictCount));
     const sharedPending = Number(shared?.queuedChanges || 0) + Number(shared?.conflictCount || 0);
+    const localWrite = Boolean(mutationBarrier.active || assetWriteActive || creationMutationActive || pipelineRuntime.assetReviewSaving);
+    const localAiState = localAi?.blockingState(), backup = getBackupState();
+    const pipelineBusy = isPipelineProcessActive(), taxonomyBusy = isTaxonomyActive({ includeStoppedWorkflows: !forProgramUpdate });
+    const importBusy = initialProjectImport?.status().busy, lightroomBusy = sharedProjectOptions?.lightroomActivity?.();
+    const updateBlocker = forProgramUpdate ? [
+      [pipelineState.status === "awaiting-review", "media-review"],
+      [backup.status === "running", "backup"], [website.transfer?.running, "website"],
+      [pipelineBusy, "pipeline"], [taxonomyBusy, "taxonomy"], [importBusy, "project-import"],
+      [lightroomBusy, "lightroom"], [localAiState?.busy, "local-ai"],
+      [localWrite, "local-write"], [shared?.busy, "shared-project"], [sharedAlt?.busy, "captions"], [sharedPages?.busy, "page-authoring"],
+    ].find(([busy]) => busy)?.[1] : undefined;
     return {
       known: sharedKnown && !pendingChanges.error && !initialProjectImportFailed && !localAiInitializationFailed
         && !websiteAltSyncInitializationFailed && (!websiteAltSync || sharedAlt?.known === true)
-        && (!localAi || localAi.blockingState().known) && !pageAuthoringInitializationFailed && (!pageAuthoring || sharedPages?.known === true),
-      writersActive: Boolean(mutationBarrier.active || assetWriteActive || creationMutationActive || pipelineRuntime.assetReviewSaving || shared?.busy || sharedAlt?.busy || sharedPages?.busy),
-      jobsActive: Boolean(isPipelineActive() || initialProjectImport?.status().busy || localAi?.blockingState().busy || sharedPages?.busy),
-      pipeline: { ...pipelineState }, backup: getBackupState(), websiteTransfer: website.transfer,
+        && (!localAi || localAiState.known) && !pageAuthoringInitializationFailed && (!pageAuthoring || sharedPages?.known === true),
+      writersActive: Boolean(localWrite || shared?.busy || sharedAlt?.busy || sharedPages?.busy),
+      jobsActive: Boolean(pipelineBusy || taxonomyBusy || importBusy || localAiState?.busy || sharedPages?.busy || lightroomBusy),
+      pipeline: { ...pipelineState }, backup, websiteTransfer: website.transfer,
+      ...(updateBlocker && { updateBlocker }),
       pendingChanges: { ...pendingChanges, hasPendingChanges: pendingChanges.hasPendingChanges || sharedPending > 0 || sharedAlt?.pending > 0 || sharedAlt?.conflicts > 0 || sharedPages?.pending > 0 },
     };
   }
@@ -746,6 +871,7 @@ export async function createExplorerServer({
     sessionToken,
     sessionProtection,
     repoRoot,
+    retireLocalWorkspace,
     publicDir: PUBLIC_DIR,
     bodyLimits: {
       map: MAX_MAP_PREVIEW_BODY_BYTES,
@@ -768,6 +894,7 @@ export async function createExplorerServer({
         return preview.stagingPath;
       },
       async asset({ assetType, id, action, payload }) {
+        await ensureLocalModel();
         const write = !["preview", "edit-preview", "delete-preview", "restore-preview", "rejections-preview", "prompt"].includes(action);
         const perform = async () => {
         if (action === "delete-preview" || action === "restore-preview") {
@@ -821,12 +948,16 @@ export async function createExplorerServer({
       async backupSettings({ payload }) {
         return saveBackupSettings(payload);
       },
+      async workspaceSettings({ payload }) {
+        return saveWorkspaceSettings(payload);
+      },
       async backup({ action, payload }) {
         return action === "preview"
           ? previewNasBackup()
           : startNasBackup(payload);
       },
       async pipelineAssetReview({ payload }) {
+        await ensureLocalModel();
         return savePipelineAssetReview(payload);
       },
       async newSpecies({ action, payload }) {
@@ -834,6 +965,7 @@ export async function createExplorerServer({
           const availability = newSpeciesAvailability();
           if (!availability.available) throw Object.assign(new Error(availability.message), { statusCode: 409 });
         }
+        if (action === "preview" || action === "save") await ensureLocalModel();
         if (action === "preview") return previewNewSpecies(payload);
         if (action === "discard") return discardNewSpecies(payload);
         if (action === "sessions") return { sessions: await creationSessions.list() };
@@ -855,6 +987,7 @@ export async function createExplorerServer({
         finally { creationMutationActive = false; }
       },
       async deleteSpecies({ id, action, payload }) {
+        await ensureLocalModel();
         if (action === "save" && (creationMutationActive || assetWriteActive || pipelineRuntime.assetReviewSaving || pipelineProcess || pipelineState.status === "running" || isBackupActive())) {
           throw Object.assign(new Error("Eine Art kann während einer laufenden Speicherung, Suche, Rücknahme oder eines Backups nicht gelöscht werden."), { statusCode: 409 });
         }
@@ -880,6 +1013,7 @@ export async function createExplorerServer({
         finally { creationMutationActive = false; }
       },
       async editSpecies({ id, action, payload }) {
+        await ensureLocalModel();
         if (action === "save" && (creationMutationActive || assetWriteActive || pipelineRuntime.assetReviewSaving)) {
           throw Object.assign(new Error("Die laufende Art- oder Assetspeicherung muss zuerst abgeschlossen werden."), { statusCode: 409 });
         }
@@ -889,6 +1023,7 @@ export async function createExplorerServer({
         finally { creationMutationActive = false; }
       },
       async editTaxonomy({ id, action, payload }) {
+        await ensureLocalModel();
         if (action === "preview") return previewTaxonomyEdit(id, payload);
         if (creationMutationActive || assetWriteActive || pipelineRuntime.assetReviewSaving) {
           throw Object.assign(new Error("Die laufende Art- oder Assetspeicherung muss zuerst abgeschlossen werden."), { statusCode: 409 });
@@ -900,6 +1035,7 @@ export async function createExplorerServer({
       async editBackups({ id, action, payload }) {
         if (action === "list") { await refreshModel(); return listEditBackups(id); }
         if (action === "preview") { await refreshModel(); return previewEditBackupRestoration(id, payload); }
+        await ensureLocalModel();
         if (creationMutationActive || assetWriteActive || pipelineRuntime.assetReviewSaving
             || isPipelineActive() || isBackupActive() || pipelineState.status === "awaiting-review") {
           throw Object.assign(new Error("Die laufende Speicherung, Datenaktualisierung oder Prüfung muss vor der Wiederherstellung abgeschlossen werden."), { statusCode: 409 });
@@ -913,9 +1049,19 @@ export async function createExplorerServer({
         } finally { creationMutationActive = false; }
       },
       async read({ resource, searchParams }) {
+        if (resource === "health") return { ready: true, application: "Arten-Explorer" };
         if (resource === "website-alt-texts") return websiteAltTexts.snapshot();
         if (resource === "website-species-pages") {
-          return websitePagesService.snapshot({ refresh: searchParams?.get("refresh") === "1" });
+          const shared = retireLocalWorkspace || searchParams?.get("workspace") === "shared-project";
+          let species;
+          try {
+            if (shared) species = (await sharedProject?.speciesWorkspace?.read())?.species;
+            else { await refreshModel(); species = model.species; }
+          } catch { /* The public Sitemap is usable without local or project access. */ }
+          const contextAvailable = Array.isArray(species);
+          const knownSlugs = contextAvailable ? [...new Set(species.flatMap(({ id, slug }) => [slug || id, id]))] : [];
+          const snapshot = await websitePagesService.snapshot({ refresh: searchParams?.get("refresh") === "1", knownSlugs });
+          return !contextAvailable && snapshot.status === "ready" ? { ...snapshot, status: "unavailable", checkedAt: null } : snapshot;
         }
         if (resource === "summary") {
           await refreshModel();
@@ -934,7 +1080,6 @@ export async function createExplorerServer({
           return { revision: modelRevision, changed };
         }
         if (resource === "pending-changes") {
-          await refreshModel();
           return pendingChangesPayload();
         }
         if (resource === "settings") return publicSettingsPayload();
@@ -963,6 +1108,11 @@ export async function createExplorerServer({
         return websiteAltSync.operation(operation);
       },
       async sharedProject(operation) {
+        if (operation.action === "species-local-history-list") return listSharedBackups(operation.id, {
+          sourceScope: operation.searchParams?.get("sourceScope"), expectedEditRevision: operation.searchParams?.get("expectedEditRevision"),
+        });
+        if (operation.action === "species-local-history-preview") return previewSharedBackup(operation.id, operation.payload);
+        if (operation.action === "species-local-history-stage") return stageSharedBackup(operation.id, operation.payload);
         if (operation.action.startsWith("import-")) {
           if (!initialProjectImport) {
             if (operation.action === "import-status") return { available: false, busy: false,
@@ -973,6 +1123,9 @@ export async function createExplorerServer({
             const status = initialProjectImport.status();
             return { ...status, available: true, source: { ...(status.source?.kind === "public-catalog" ? BUNDLED_SPECIES_SOURCE : {}), ...status.source } };
           }
+          if (operation.action === "import-compare") return initialProjectImport.compare();
+          if (operation.action === "import-compare-preview") return initialProjectImport.comparePreview(operation.payload);
+          if (operation.action === "import-compare-stage") return initialProjectImport.compareStage(operation.payload);
           if (operation.action === "import-prepare") return initialProjectImport.prepare(operation.payload);
           if (operation.action === "import-start") return initialProjectImport.start(operation.payload);
           if (operation.action === "import-media") return initialProjectImport.startMedia(operation.payload);
@@ -985,7 +1138,26 @@ export async function createExplorerServer({
           ...await invokeSharedProjectOperation(null, operation),
           message: "Der persönliche Projektcache konnte nicht geöffnet werden. Vorhandene Dateien bleiben erhalten. Bitte die Geräteablage prüfen; die lokalen Explorerfunktionen bleiben erreichbar.",
         };
+        if (operation.action === "species-website-transfer-apply") {
+          if (creationMutationActive || assetWriteActive || pipelineRuntime.assetReviewSaving
+              || isPipelineActive() || isBackupActive() || pipelineState.status === "awaiting-review") {
+            throw Object.assign(new Error("Bitte die laufende Datenaktualisierung oder Speicherung zuerst abschließen."), { statusCode: 409 });
+          }
+          creationMutationActive = true;
+          try {
+            if (await creationSessions.findBySlug(operation.id)) {
+              throw Object.assign(new Error("Für diese Art ist eine frühere lokale Anlage offen. Bitte diese zuerst prüfen."), { statusCode: 409 });
+            }
+            const changed = await invokeSharedProjectOperation(sharedProject, operation);
+            if (model) {
+              try { await refreshModel({ force: true }); }
+              catch { return { ...changed, refreshRequired: true }; }
+            }
+            return changed;
+          } finally { creationMutationActive = false; }
+        }
         const result = await invokeSharedProjectOperation(sharedProject, operation);
+        if (operation.action === "connect") startTaxonomyBootstrap({ afterSignIn: true });
         if (operation.action !== "sync" || result.permissions?.canEdit !== true) return result;
         // The shared client already finished the network operation. Only match its cache receipts to the local journal.
         const [pageAuthoringReconciliation, websiteAltReconciliation] = await Promise.all([
@@ -1033,7 +1205,8 @@ export async function createExplorerServer({
       },
       async taxonomyRead({ resource, reference, searchParams }) {
         if (resource === "master-status") return { ...await taxonomyMasterService.status(),
-          updateWorkflow: { ...await taxonomyUpdateCoordinator.status(), available: true } };
+          updateWorkflow: { ...await taxonomyUpdateCoordinator.status(), available: true },
+          ...(taxonomyBootstrap && { taxonomyBootstrap: taxonomyBootstrap.status() }) };
         if (resource === "sequence-status") return taxonomyUpdateCoordinator.status();
         if (resource === "lightroom-status") return closeGate.status({ updateRunId: taxonomyUpdateCoordinator.status().updateRunId });
         if (resource === "status") return taxonomyMaintenanceService.status();
@@ -1146,8 +1319,17 @@ export async function createExplorerServer({
     port,
     server,
     readLocalWorkState,
+    getLightroomWorkflow: () => sharedProject?.lightroomWorkflow ?? null,
+    getWindowsUpdateAccess: (origin, options) => sharedProject?.getWindowsUpdateAccess?.(origin, options) ?? null,
     quiesceForCompletion: () => mutationBarrier.acquire(),
-    startBackgroundFeatures() { updateCompletion?.startMonitoring(); },
+    startBackgroundFeatures() {
+      updateCompletion?.startMonitoring();
+      if (sharedProjectOptions?.lightroomDefaults) void sharedProject?.lightroomWorkflow?.read().catch(() => {});
+      if (taxonomyBootstrap && !taxonomyBootstrapTimer) {
+        startTaxonomyBootstrap();
+        taxonomyBootstrapTimer = setInterval(startTaxonomyBootstrap, 60_000).unref();
+      }
+    },
     listen() {
       return new Promise((resolveListen, reject) => {
         server.once("error", reject);
@@ -1161,6 +1343,8 @@ export async function createExplorerServer({
       // Repeated close requests (window, shutdown hook, reopening test) share
       // one complete cleanup. A server that never listened still owns resources.
       closePromise ||= (async () => {
+        clearInterval(taxonomyBootstrapTimer);
+        await taxonomyBootstrap?.close();
         await new Promise((resolveClose, reject) => {
           server.closeIdleConnections?.();
           server.closeAllConnections?.();
@@ -1214,7 +1398,7 @@ export async function isExplorerAlreadyReachable(host, port) {
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const app = await createExplorerServer({ port: parsePort(process.argv.slice(2)) });
+  const app = await createExplorerServer({ port: parsePort(process.argv.slice(2)), retireLocalWorkspace: true });
   try {
     await app.listen();
     console.log(`Arten-Explorer: http://${app.host}:${app.port}`);

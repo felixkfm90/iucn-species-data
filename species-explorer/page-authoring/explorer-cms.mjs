@@ -5,16 +5,24 @@ import { normalizeAssetMetadata } from './model.mjs';
 import { inspectJpeg, inspectPng, inspectWebp } from '../../scripts/image-header.mjs';
 import { createCmsDispatchBinding } from './cms-dispatch.mjs';
 import { validateCmsSaveBinding } from './cms-save-binding.mjs';
-import { canRecoverCmsSave } from './repository.mjs';
+import { canContinueCmsDraft, canContinueInterruptedCmsGallery, canRecoverCmsSave } from './repository.mjs';
 
 const publishers = ['admin', 'publisher'];
 const uncertainReason = 'Die neue Seite wurde nicht vollständig bestätigt. Der Versuch bleibt zur Klärung offen und wird nicht automatisch wiederholt.';
 const cmsStopReasons = new Map([
+  ['cms_species_rubrics_inactive', 'Der Status einer Rubrik hat sich geändert. Prüfe die Arttexte im gemeinsamen Bestand und den gespeicherten Squarespace-Entwurf.'],
+  ['cms_species_rubrics_pending', 'Für die Art sind noch Änderungen offen. Prüfe sie im gemeinsamen Bestand sowie den gespeicherten Squarespace-Entwurf.'],
   ['SQUARESPACE_PAGE_CREATION_UNCONFIRMED', 'Squarespace kann die leere Seite bereits als „Neue Seite“ gespeichert haben. Prüfe unter „Nicht verlinkt“, ob du dort den neuen Eintrag diesem Versuch eindeutig zuordnen kannst. Öffne dann seine Seiteneinstellungen. Falls „Seite aktivieren“ eingeschaltet ist, schalte es aus und speichere die Änderung.'],
+  ['SQUARESPACE_DRAFT_SETTINGS_UNCONFIRMED', 'Die Seiteneinstellungen ließen sich nicht vollständig bestätigen. Prüfe unter „Nicht verlinkt“ den zu diesem Auftrag gehörenden Entwurf.'],
+  ['SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED', 'Der Inhaltseditor des deaktivierten Entwurfs ließ sich nicht eindeutig bestätigen. Prüfe im Entwurf den gespeicherten Seitenstand.'],
+  ['SQUARESPACE_FLUID_BLOCK_UNCONFIRMED', 'Der Explorer konnte einen neuen Inhaltsblock im deaktivierten Squarespace-Entwurf nicht eindeutig bestätigen. Prüfe im Entwurf den gespeicherten Seitenstand.'],
   ['SQUARESPACE_PAGE_SAVE_PUBLIC_CHECK_UNCONFIRMED', 'Die öffentliche Prüfung hat das Speichern angehalten. Prüfe in Squarespace, ob die Seite deaktiviert ist.'],
   ['SQUARESPACE_ASSET_DRAFT_PUBLIC_CHECK_UNCONFIRMED', 'Die öffentliche Prüfung hat den Bildupload angehalten. Prüfe in Squarespace, ob der Entwurf deaktiviert und öffentlich nicht erreichbar ist.'],
   ['SQUARESPACE_ASSET_UPLOAD_UNCONFIRMED', 'Eine Bilddatei konnte in der Squarespace-Inhaltsbibliothek nicht eindeutig bestätigt werden. Prüfe die Bibliothek und den Entwurf.'],
+  ['SQUARESPACE_GALLERY_UPLOAD_INTERRUPTED', 'Der gespeicherte Bildupload wurde unterbrochen. Die Fortsetzung prüft bereits übergebene Bilder, bevor weitere Dateien geladen werden.'],
+  ['SQUARESPACE_GALLERY_UPLOAD_UNRESOLVED', 'Ein zuvor übergebenes Bild konnte nicht eindeutig in der Squarespace-Inhaltsbibliothek bestätigt werden. Der Auftrag hält an dieser Bildposition an.'],
   ['SQUARESPACE_ASSET_DRAFT_SETTINGS_CHANGED', 'Die Seiteneinstellungen haben sich während des Bilduploads geändert. Prüfe, ob die Seite deaktiviert ist und welche Bilder in der Inhaltsbibliothek angekommen sind.'],
+  ['SQUARESPACE_HERO_UNCONFIRMED', 'Titelbild oder Bildfokus ließen sich im deaktivierten Entwurf nicht eindeutig bestätigen. Prüfe den ersten Abschnitt unter „Hintergrund“.'],
   ['SQUARESPACE_CODE_PLACEHOLDER_UNCONFIRMED', 'Die Vorbereitung eines Funktionsblocks wurde angehalten. Öffne den Entwurf in Squarespace und prüfe, welcher Inhalt dort angezeigt wird.'],
   ['SQUARESPACE_PAGE_SAVE_BINDING_UNCONFIRMED', 'Der Explorer konnte die Seite und ihre Bilder vor dem Speichern nicht eindeutig im Auftrag festhalten. Prüfe den offenen Entwurf in Squarespace.'],
   ['SQUARESPACE_PAGE_SAVE_TARGET_CHANGED', 'Der Explorer hat vor dem Speicherklick angehalten. Prüfe in Squarespace, ob der Entwurf und seine Texte, Bilder und Funktionsblöcke der freigegebenen Vorschau entsprechen.'],
@@ -28,6 +36,7 @@ const cmsSaveStopReasons = new Map([
   ['reconfirm-disabled-page', 'Die Deaktivierung konnte nach dem Wiederöffnen nicht erneut bestätigt werden. Prüfe in den Seiteneinstellungen, ob die Seite deaktiviert ist.'],
   ['check-public-access-after-save', 'Die öffentliche Prüfung nach dem Speichern blieb offen. Prüfe in Squarespace, ob die Seite deaktiviert und öffentlich nicht erreichbar ist.'],
 ]);
+const sharedAuthoringStops = new Set(['cms_shared_approval_changed', 'cms_species_rubrics_inactive', 'cms_species_rubrics_pending']);
 const changed = condition => check(condition, 'cms_binding_changed', 'Projekt, Person, Berechtigung oder gespeicherter Seitenauftrag wurde geändert. Bitte den aktuellen Stand prüfen.', 409);
 
 function exact(value, keys) {
@@ -68,16 +77,24 @@ function sameAuthority(state, expected, offline) {
   }
   return fingerprint(actual) === fingerprint(expected);
 }
-function safeError(error, dispatched = false) {
+function safeError(error, dispatched = false, continuing = false) {
+  if (!dispatched && sharedAuthoringStops.has(error?.code)) return error;
   const code = !dispatched && typeof error?.code === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(error.code) ? error.code : 'cms_outcome_unconfirmed';
   const originalStatus = error?.status ?? error?.statusCode;
   const status = !dispatched && Number.isInteger(originalStatus) && originalStatus >= 400 && originalStatus < 500 ? originalStatus : 409;
-  return new PageAuthoringError(status, code, dispatched ? uncertainReason : 'Die Seitenanlage wurde vor dem Schreiben angehalten. Der vorbereitete Auftrag bleibt erhalten.');
+  if (code === 'SQUARESPACE_PAGE_GALLERY_TOO_LARGE') return new PageAuthoringError(status, code,
+    'Die Galeriebeschriftungen sind zusammen zu lang für Squarespace. Kürze die Alternativtexte, Bildunterschriften oder Quellenangaben und prüfe den Entwurf erneut.');
+  const message = continuing && code === 'SQUARESPACE_DRAFT_CONTINUATION_UNCONFIRMED'
+    ? 'Der leere, deaktivierte Squarespace-Entwurf ließ sich diesem Auftrag nicht eindeutig zuordnen.'
+    : continuing && code === 'stale_cms_plan'
+      ? 'Die gespeicherte Freigabe, Seitenstruktur oder eine Datei konnte nicht mehr bestätigt werden.'
+      : 'Die Seitenanlage wurde vor dem Schreiben angehalten. Der gespeicherte Auftrag bleibt erhalten.';
+  return new PageAuthoringError(status, code, dispatched ? uncertainReason : message);
 }
 
 /** Node-only orchestration over the existing personal journal and the borrowed CMS browser. */
-export function createExplorerCmsExecution({ withClient, setup, inputFor, view, cmsAdapter, now = () => new Date().toISOString(), assertOpen = () => {}, mediaFacade } = {}) {
-  check([withClient, setup, inputFor, view, now, assertOpen].every(value => typeof value === 'function')
+export function createExplorerCmsExecution({ withClient, setup, inputFor, view, cmsAdapter, now = () => new Date().toISOString(), assertOpen = () => {}, mediaFacade, verifySharedCmsApproval } = {}) {
+  check([withClient, setup, inputFor, view, now, assertOpen, verifySharedCmsApproval].every(value => typeof value === 'function')
     && typeof mediaFacade?.describe === 'function' && typeof mediaFacade?.read === 'function',
   'cms_execution_unavailable', 'Die persönliche CMS-Ausführung ist nicht vollständig eingerichtet.', 500);
   const pending = new Set(), controllers = new Set(); let closed = false, closing = null, executing = false;
@@ -132,13 +149,26 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
   function stored(env, context, prepared = false) {
     const attempt = env.repo.attempt(env.a.projectId, context.request.attemptId);
     changed(attempt && attempt.draftId === context.request.draftId && attempt.actorId === env.a.id);
-    if (prepared) check(attempt.status === 'prepared', 'cms_repeat_blocked', 'Ein bereits begonnener CMS-Auftrag wird nicht erneut ausgeführt.', 409);
-    changed(attempt.status === (prepared ? 'prepared' : 'dispatched')
+    if (prepared) {
+      if (context.continueDraft) check(canContinueCmsDraft(attempt), 'cms_continuation_unavailable',
+        'Für diesen Auftrag ist keine Fortsetzung des leeren Entwurfs verfügbar.', 409);
+      else check(attempt.status === 'prepared', 'cms_repeat_blocked', 'Ein bereits begonnener CMS-Auftrag wird nicht erneut ausgeführt.', 409);
+    }
+    const continuingInterrupted = prepared && context.continueDraft && canContinueInterruptedCmsGallery(attempt);
+    changed((continuingInterrupted || attempt.status === (context.continueDraft ? 'uncertain' : prepared ? 'prepared' : 'dispatched'))
       && attempt.stateRevision === (prepared ? context.request.expectedStateRevision : context.dispatchedRevision));
     return boundPlan(env, context, attempt);
   }
+  async function currentLocal(env, context, prepared) {
+    await statusMatches(env, context.authority);
+    changed(!context.controller.signal.aborted);
+    return stored(env, context, prepared);
+  }
   async function current(env, context, prepared = false) {
-    await statusMatches(env, context.authority); changed(!context.controller.signal.aborted); return stored(env, context, prepared);
+    const value = await currentLocal(env, context, prepared);
+    await verifySharedCmsApproval(env, value.draft, value.plan.payload.approvalHash);
+    changed(!context.controller.signal.aborted);
+    return stored(env, context, prepared);
   }
   function receipt(context, proof, error) {
     const observedAt = now(); check(typeof observedAt === 'string' && observedAt.length <= 80 && Number.isFinite(Date.parse(observedAt)), 'invalid_receipt', 'Die CMS-Beobachtungszeit ist ungültig.');
@@ -149,22 +179,33 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
       contentHash: payload.contentHash, imagesHash: payload.imagesHash, status: proof ? 'saved-unpublished' : 'uncertain',
       pageId: proof ? proof.readback?.page?.id : null, path: payload.target.path, unpublished: proof ? true : null,
       observedAt, readback: proof ? proof.readback : null, mediaBindings: proof ? proof.mediaBindings : [],
-      ...(!proof && { reason: stopReason ? `${stopReason} Der Versuch wird nicht automatisch wiederholt.` : uncertainReason }) };
+      ...(!proof && { reason: error?.code === 'cms_shared_approval_changed'
+        ? 'Die gemeinsame Freigabe änderte sich während der Übernahme. Prüfe den Squarespace-Entwurf. Der Versuch wird nicht automatisch wiederholt.'
+        : stopReason ? `${stopReason} Der Versuch wird nicht automatisch wiederholt.` : uncertainReason }) };
   }
   async function finalize(context, proof, error) {
     return phase(context.request, context.authority, async env => {
       const actual = env.repo.attempt(env.a.projectId, context.request.attemptId);
       changed(actual?.actorId === env.a.id && actual.draftId === context.request.draftId && actual.planId === context.plan.id
-        && actual.status === 'dispatched' && actual.stateRevision === context.dispatchedRevision);
-      const result = await env.core(context.request.draftId).recordCmsOutcome(env.context, { attemptId: actual.id, receipt: receipt(context, proof, error) });
+        && actual.status === (context.continueDraft ? 'uncertain' : 'dispatched') && actual.stateRevision === context.dispatchedRevision);
+      const core = env.core(context.request.draftId);
+      let result;
+      if (!context.continueDraft) result = await core.recordCmsOutcome(env.context, { attemptId: actual.id, receipt: receipt(context, proof, error) });
+      else if (proof) result = await core.recordRecoveredCmsOutcome(env.context, {
+        attemptId: actual.id, expectedStateRevision: actual.stateRevision, receipt: receipt(context, proof),
+      });
       context.outcomeRecorded = true;
-      return { ...await view(env, context.request.draftId), result, externalPublication: 'not-performed' };
+      return { ...await view(env, context.request.draftId), ...(result && { result }),
+        ...(context.continueDraft && !proof && { cmsNotice: receipt(context, null, error).reason }), externalPublication: 'not-performed' };
     }, proof ? {} : { refresh: false, offline: true, finalizing: true });
   }
-  async function perform(request) {
-    available(); check(!executing, 'cms_execution_busy', 'Eine Seitenanlage läuft bereits.', 409); executing = true;
+  async function perform(request, continueDraft = false) {
+    available();
+    check(!continueDraft || typeof cmsAdapter.continueUnpublishedPage === 'function', 'cms_continuation_unavailable',
+      'Die Fortsetzung des neutralen Squarespace-Entwurfs ist noch nicht eingerichtet.', 409);
+    check(!executing, 'cms_execution_busy', 'Eine Seitenanlage läuft bereits.', 409); executing = true;
     const controller = new AbortController(); controllers.add(controller);
-    const context = { request, controller, dispatched: false, outcomeRecorded: false, plan: null, authority: null };
+    const context = { request, controller, continueDraft, dispatched: false, outcomeRecorded: false, plan: null, authority: null };
     const callbacks = new Set(); let accepting = true, beforeWriteStarted = false, callbackFailure = null;
     const callback = work => {
       if (!accepting) return Promise.reject(safeError(null));
@@ -174,7 +215,15 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
     };
     try {
       await phase(request, null, async (env, bound) => {
-        const value = stored(env, context, true); context.plan = clone(value.plan); context.draft = clone(value.draft); context.authority = bound;
+        context.authority = bound;
+        const value = await current(env, context, true);
+        context.plan = clone(value.plan); context.draft = clone(value.draft);
+        if (continueDraft) {
+          context.existingPageId = value.attempt.galleryProgress?.pageId ?? value.attempt.draftContinuation?.pageId;
+          context.exactExistingPage = Boolean(value.attempt.galleryProgress);
+          context.dispatchBinding = createCmsDispatchBinding({ projectId: env.a.projectId,
+            attemptId: value.attempt.id, dispatchId: value.attempt.dispatchId, planHash: value.plan.payload.planHash, targetPath: value.plan.payload.target.path });
+        }
       });
       const assertCurrent = () => callback(() => {
         changed(context.dispatched);
@@ -200,6 +249,27 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
             planHash: context.plan.payload.planHash, targetPath: context.plan.payload.target.path });
         });
       });
+      const beforeContinuation = pageId => callback(async () => {
+        changed(!beforeWriteStarted && !context.dispatched);
+        beforeWriteStarted = true;
+        return phase(request, context.authority, async env => {
+          const { attempt } = await current(env, context, true);
+          const core = env.core(request.draftId);
+          let expectedStateRevision = request.expectedStateRevision;
+          if (attempt.galleryProgress) changed(attempt.galleryProgress.pageId === pageId);
+          if (canContinueInterruptedCmsGallery(attempt)) {
+            await core.recordCmsOutcome(env.context, { attemptId: request.attemptId,
+              receipt: receipt(context, null, { code: 'SQUARESPACE_GALLERY_UPLOAD_INTERRUPTED' }) });
+            const recorded = env.repo.attempt(env.a.projectId, request.attemptId);
+            changed(recorded?.status === 'uncertain' && recorded.dispatchId === attempt.dispatchId && recorded.galleryProgress?.pageId === pageId);
+            expectedStateRevision = recorded.stateRevision;
+          }
+          const continued = await core.continueCmsDraft(env.context, { attemptId:request.attemptId, expectedStateRevision,pageId });
+          context.dispatched = true; context.dispatchedRevision = continued.stateRevision;
+          await current(env, context);
+          return true;
+        });
+      });
       const readMedia = assetId => callback(() => phase(request, context.authority, async env => {
         changed(context.dispatched); await current(env, context);
         identifier(assetId);
@@ -209,13 +279,13 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
         changed(images.every(image => fingerprint(image.asset) === fingerprint(expected)));
         const mediaContext = { ...env.context, pageSpecies: context.draft.document.species, mediaAsset: expected };
         const described = normalizeAssetMetadata(await mediaFacade.describe(mediaContext, assetId), env.a.projectId);
-        await current(env, context); changed(fingerprint(described) === fingerprint(expected));
-        const raw = await mediaFacade.read(mediaContext, assetId); await current(env, context);
+        await currentLocal(env, context); changed(fingerprint(described) === fingerprint(expected));
+        const raw = await mediaFacade.read(mediaContext, assetId); await currentLocal(env, context);
         changed((Buffer.isBuffer(raw) || raw instanceof Uint8Array) && raw.byteLength === expected.bytes);
         const bytes = Buffer.from(raw); changed(sha256(bytes) === expected.sha256);
         const inspect = { 'image/png': inspectPng, 'image/jpeg': inspectJpeg, 'image/webp': inspectWebp }[expected.mimeType];
         check(inspect && inspect(bytes).valid, 'cms_media_changed', 'Die Galeriebytes passen nicht zu ihrem gebundenen Bildformat.', 409);
-        await current(env, context); return bytes;
+        await currentLocal(env, context); return bytes;
       }, { refresh: 'identity' }));
       const rememberSaveBinding = binding => callback(() => phase(request, context.authority, async env => {
         changed(context.dispatched);
@@ -226,8 +296,30 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
         await current(env, context);
         return true;
       }, { refresh: 'identity' }));
+      const readGalleryProgress = pageId => callback(() => phase(request, context.authority, async env => {
+        changed(context.dispatched && typeof pageId === 'string' && /^[a-f0-9]{24}$/.test(pageId));
+        const { attempt } = await current(env, context);
+        changed(!attempt.galleryProgress || attempt.galleryProgress.pageId === pageId);
+        return attempt.galleryProgress ? clone(attempt.galleryProgress) : null;
+      }, { refresh: 'identity' }));
+      const recordGalleryProgress = ({ pageId, index, fileName, receipt }) => callback(() => phase(request, context.authority, async env => {
+        changed(context.dispatched);
+        await current(env, context);
+        const saved = await env.core(request.draftId).recordCmsGalleryProgress(env.context, { attemptId:request.attemptId,
+          expectedStateRevision:context.dispatchedRevision,pageId,index,fileName,...(receipt !== undefined && { receipt }) });
+        context.dispatchedRevision = saved.stateRevision;
+        await current(env, context);
+        return true;
+      }, { refresh: 'identity' }));
       let proof;
-      try { proof = await cmsAdapter.createUnpublishedPage(clone(context.plan.payload), { signal: controller.signal, beforeWrite, assertCurrent, readMedia, rememberSaveBinding }); }
+      const options = { signal: controller.signal, assertCurrent, readMedia, rememberSaveBinding, readGalleryProgress, recordGalleryProgress };
+      try {
+        proof = continueDraft ? await cmsAdapter.continueUnpublishedPage(clone(context.plan.payload), {
+          ...options, dispatchBinding: clone(context.dispatchBinding), beforeContinuation,
+          ...(context.existingPageId !== undefined && { existingPageId: context.existingPageId }),
+          ...(context.exactExistingPage && { exactExistingPage: true }),
+        }) : await cmsAdapter.createUnpublishedPage(clone(context.plan.payload), { ...options, beforeWrite });
+      }
       finally { accepting = false; await Promise.allSettled([...callbacks]); }
       open(); changed(!controller.signal.aborted);
       if (callbackFailure) throw callbackFailure;
@@ -236,10 +328,11 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
       return await finalize(context, proof);
     } catch (error) {
       accepting = false; await Promise.allSettled([...callbacks]);
+      const cause = sharedAuthoringStops.has(callbackFailure?.code) ? callbackFailure : error;
       if (context.dispatched && !context.outcomeRecorded) {
-        try { return await finalize(context, null, error); } catch { throw safeError(error, true); }
+        try { return await finalize(context, null, cause); } catch { throw safeError(cause, true); }
       }
-      throw safeError(error, context.dispatched);
+      throw safeError(cause, context.dispatched, context.continueDraft);
     } finally { controllers.delete(controller); executing = false; }
   }
   async function recheck(request) {
@@ -310,11 +403,17 @@ export function createExplorerCmsExecution({ withClient, setup, inputFor, view, 
       const request = input(raw, true); available();
       return phase(request, null, async env => {
         const { sourceScope, ...body } = request;
+        const plan = env.repo.artifact(env.a.projectId, request.planId);
+        if (plan?.kind === 'cms-plan' && plan.draftId === request.draftId && plan.revision === request.expectedRevision) {
+          const draft = env.repo.assertCurrent(env.a.projectId, request.draftId, request.expectedRevision);
+          await verifySharedCmsApproval(env, draft, plan.payload.approvalHash);
+        }
         const result = await env.core(request.draftId).beginCmsAttempt(env.context, body);
         return { ...await view(env, request.draftId), result, externalPublication: 'not-performed' };
       }, { trustedCms: false });
     }),
     execute: raw => run(() => perform(input(raw, false))),
+    continueDraft: raw => run(() => perform(input(raw, false), true)),
     recheck: raw => run(() => recheck(input(raw, false))),
     blockingState: () => ({ known: true, busy: pending.size > 0, activeOperations: pending.size, closed, externalPublication: 'not-performed' }),
     close() {

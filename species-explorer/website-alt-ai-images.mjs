@@ -141,7 +141,7 @@ export function createWebsiteAltAiImageLoader({ snapshot, species = () => [], fe
       if (preparedInfo.mimeType !== "image/jpeg") throw new Error("Das Modell benötigt eine geprüfte JPEG-Vorschau.");
       if (!await isBindingCurrent(input)) throw blocked("Die Bildgrundlage wurde während der Vorbereitung geändert. Der Vorschlag wird nicht gestartet.");
       const pathname = new URL(current.pageUrl).pathname;
-      const art = species().find((entry) => entry.id === pathname.split("/").at(-1));
+      const art = (await species()).find((entry) => entry.id === pathname.split("/").at(-1));
       const pageType = /^\/reisen\/\d{4}-[^/]+\/.+/.test(pathname) ? "travel-detail"
         : /^\/reisen\/\d{4}-[^/]+$/.test(pathname) ? "travel-overview" : art ? "species" : "other";
       return { bytes: prepared.bytes, mimeType: "image/jpeg", sha256: hash(prepared.bytes), sourceSha256: hash(bytes),

@@ -1006,6 +1006,9 @@ test("pausierter passender Schreibstand behält seine Fortsetzung und den bestä
   const f = savedUpdateFixture({ workflow: { available: true, updateRunId: "paused-update", status: "paused", phase: "build",
     sourceCompleted: true, buildStarted: true }, buildStatus: "paused" });
   await new Promise(setImmediate);
+  await f.state.updateTaxonomyDatabase({ startup: true, sourcePreview: { hasWork: true, updateCatalogue: true } });
+  assert.deepEqual(postedActions(f), []);
+  assert.equal(f.confirmations.length, 0);
   f.state.taxonomyMasterSnapshot.buildJob.checkpoint = { written: 500, total: 1000 };
   f.state.renderTaxonomyDatabaseOverview();
   assert.equal(f.elements.taxonomyDatabaseResumeButton.hidden, false);

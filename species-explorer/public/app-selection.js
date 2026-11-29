@@ -89,11 +89,12 @@
     const listbox = createListboxNavigationController({
       list: elements.speciesList,
       optionSelector: ".species-item",
-      isEnabled: () => !hasOpenDialog(),
+      isEnabled: () => !state.rubricDraft && !hasOpenDialog(),
       onNavigate: (item) => selectSpecies(item.dataset.id),
     });
 
     function selectSpecies(id) {
+      if (state.rubricDraft) return false;
       const species = state.species.find((entry) => entry.id === id);
       if (!species) return false;
       const scrollPosition = { left: windowRef.scrollX, top: windowRef.scrollY };

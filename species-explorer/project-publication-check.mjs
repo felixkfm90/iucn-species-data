@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { childProcessEnvironment } from "./child-process-environment.mjs";
+import { PUBLIC_SPECIES_ALIASES_FILE } from "./species-content/public-identity.mjs";
 
 const PUBLICATION_ENTRY_POINTS = Object.freeze([
   "scripts/project-status.mjs",
   "scripts/validate-data-schema.mjs",
 ]);
+const ADDRESS_ENTRY_POINTS = ["scripts/pages-artifact-policy.mjs", "mobile/tool/stage-public-catalog.mjs"];
 
 function publicationSources(repoRoot, entryPoints) {
   const sources = new Set();
@@ -48,7 +50,8 @@ export function checkProjectPublicationSources(repoRoot, { entryPoints = PUBLICA
     if (!gitRoot || normalizedRoot(gitRoot) !== normalizedRoot(repoRoot)) {
       throw new Error("Der Projektordner entspricht nicht dem Git-Arbeitsverzeichnis.");
     }
-    const sources = publicationSources(repoRoot, entryPoints);
+    const addressRegistry = existsSync(resolve(repoRoot, PUBLIC_SPECIES_ALIASES_FILE));
+    const sources = publicationSources(repoRoot, addressRegistry ? [...entryPoints, ...ADDRESS_ENTRY_POINTS] : entryPoints);
     const tracked = new Set(gitRead(repoRoot, ["ls-tree", "-rz", "--name-only", "HEAD", "--", ...sources]));
     const changed = gitRead(repoRoot, ["diff", "--name-only", "-z", "HEAD", "--", ...sources]);
     const unpublished = [...new Set([...sources.filter((filename) => !tracked.has(filename)), ...changed])].sort();

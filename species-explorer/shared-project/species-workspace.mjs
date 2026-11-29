@@ -10,10 +10,10 @@ const scope = (status) => digest(transportJson([status.baseUrl || "", status.pro
 const connections = new Set(["online", "offline", "disconnected", "authentication-required", "forbidden", "checking", "closed"]);
 const mediaKeys = ["map", "sound", "credits", "spectrogram", "portrait"];
 function identity(state) {
-  check(state.permissions?.canRead === true, 403, "forbidden", "Die aktuelle Projektanmeldung erlaubt keinen Zugriff auf die gemeinsame Artenansicht.");
+  check(state.permissions?.canRead === true, 403, "forbidden", "Die aktuelle Projektanmeldung erlaubt keinen Zugriff auf den Artbestand.");
   const status = state.status || {};
   check(typeof status.baseUrl === "string" && status.baseUrl && typeof status.projectId === "string" && status.projectId
-    && typeof status.user?.id === "string" && status.user.id, 401, "authentication_required", "Die gemeinsame Projektanmeldung muss erneut geprüft werden.");
+    && typeof status.user?.id === "string" && status.user.id, 401, "authentication_required", "Die Projektanmeldung muss erneut geprüft werden.");
   check(Number.isSafeInteger(status.pending) && status.pending >= 0 && Number.isSafeInteger(status.conflicts) && status.conflicts >= 0,
     503, "workspace_status_unavailable", "Der Stand der lokalen Warteschlange ist noch nicht verlässlich verfügbar.");
   return { status, sourceScope: scope(status), connection: connections.has(status.connection) ? status.connection : "checking",
@@ -23,7 +23,8 @@ function workspaceRevision(objects, state, active) {
   const hash = createHash("sha256");
   hash.update("FN.ArtenExplorer.SpeciesWorkspace.1\n");
   hash.update(transportJson({ sourceScope: active.sourceScope, connection: active.connection, role: state.status.user.role,
-    userVersion: state.status.user.version ?? null, readOnlySession: state.status.readOnlySession === true, permissions: active.permissions,
+    userVersion: state.status.user.version ?? null, readOnlySession: state.status.readOnlySession === true,
+    editorUpdateRequired: state.status.editorUpdateRequired === true, permissions: active.permissions,
     pending: state.status.pending, conflicts: state.status.conflicts, otherProjectPending: state.status.otherProjectPending ?? 0 }));
   // Each object retains the exact editor stamp; a large catalogue is never put into one bounded JSON value.
   const ordered = [...objects].sort((left, right) => {
@@ -44,10 +45,10 @@ function visibleLegacy(object) {
 
 /** Read-only projection over the existing serialized personal client. No import, fallback, network or new queue. */
 export function createSpeciesWorkspace({ withClient } = {}) {
-  check(typeof withClient === "function", 500, "species_workspace_unavailable", "Die gemeinsame Artenansicht ist nicht eingerichtet.");
+  check(typeof withClient === "function", 500, "species_workspace_unavailable", "Der Artbestand ist nicht eingerichtet.");
   async function load(client, state) {
     const active = identity(state), objects = await client.listObjects();
-    check(Array.isArray(objects), 503, "workspace_status_unavailable", "Der lokale gemeinsame Bestand ist noch nicht verfügbar.");
+    check(Array.isArray(objects), 503, "workspace_status_unavailable", "Der Artbestand ist auf diesem Gerät noch nicht verfügbar.");
     return { active, objects, revision: workspaceRevision(objects, state, active) };
   }
   return Object.freeze({
@@ -66,6 +67,8 @@ export function createSpeciesWorkspace({ withClient } = {}) {
         approval: object.approval, approvedRevision: object.approvedRevision ?? null,
         canApprove: active.permissions.canApprove && active.connection === "online" && !object.localPending && !object.localConflict
           && object.approvedRevision !== object.revision,
+        canPrepareWebsite: active.permissions.canApprove && active.connection === "online" && !object.localPending && !object.localConflict
+          && object.approval === "approved" && object.approvedRevision === object.revision,
         canEdit: active.permissions.canEdit, externalPublication: "not-performed",
       })).sort((left, right) => left.germanName.localeCompare(right.germanName, "de") || left.id.localeCompare(right.id));
       const pending = active.status.pending, conflicts = active.status.conflicts;
@@ -89,6 +92,9 @@ export function createSpeciesWorkspace({ withClient } = {}) {
         revision: { revision },
         pendingChanges: { source, hasPendingChanges: pending > 0 || conflicts > 0, pending, conflicts },
         workspace: { source, sourceScope: active.sourceScope, connection: active.connection, permissions: active.permissions,
+          user: { role: active.status.user.role, version: active.status.user.version ?? null },
+          readOnlySession: active.status.readOnlySession === true, readerAccount: active.status.user.role === "reader",
+          editorUpdateRequired: active.status.editorUpdateRequired === true,
           pending, conflicts, legacySpecies, legacyCount: legacySpecies.length, message },
       };
     }),

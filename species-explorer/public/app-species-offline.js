@@ -8,14 +8,23 @@
     if (!openButton || species?.source !== "shared-project") return null;
     const epoch = state.workspaceEpoch || 0, owner = JSON.stringify([state.workspaceStatus?.user?.id, state.workspaceStatus?.user?.role]);
     const create = (tag, text) => { const node = documentRef.createElement(tag); if (text !== undefined) node.textContent = text; return node; };
-    const dialog = create("dialog"), header = create("header"), title = create("h2", "Artdateien offline verwenden");
+    const dialog = create("dialog"), content = create("div"), header = create("header"), title = create("h3", "Artdateien offline verwenden");
     dialog.className = "edit-dialog species-offline-dialog";
+    dialog.setAttribute("aria-labelledby", "species-offline-title");
+    content.className = "edit-form";
+    header.className = "edit-dialog-header";
+    title.id = "species-offline-title";
     const message = create("p"), list = create("div"), summary = create("p"), actions = create("div");
-    message.setAttribute("role", "status"); actions.className = "dialog-actions";
+    message.setAttribute("role", "status"); message.className = "edit-message info";
+    actions.className = "edit-actions";
+    const closeHeader = create("button", "×");
+    closeHeader.className = "edit-close"; closeHeader.setAttribute("aria-label", "Fenster schließen");
     const close = create("button", "Schließen"), refresh = create("button", "Auswahl neu prüfen"), download = create("button", "Auswahl herunterladen");
-    for (const button of [close, refresh, download]) button.type = "button";
-    header.append(title); actions.append(close, refresh, download);
-    dialog.append(header, create("p", "Wähle die Artdateien, die auf diesem PC auch ohne Verbindung verfügbar sein sollen. Zusätzliche Websitefotos sind hier nicht enthalten."), message, list, summary, actions);
+    refresh.className = "edit-preview-button"; download.className = "edit-save-button";
+    for (const button of [closeHeader, close, refresh, download]) button.type = "button";
+    header.append(title, closeHeader); actions.append(close, refresh, download);
+    content.append(header, create("p", "Wähle die Artdateien, die auf diesem PC auch ohne Verbindung verfügbar sein sollen. Zusätzliche Websitefotos sind hier nicht enthalten."), message, list, summary, actions);
+    dialog.append(content);
     detailPanel.append(dialog);
     let generation = 0, busy = false, disposed = false, preview = null, choices = [];
     const permitted = () => !disposed && state.workspace === "shared-project" && (state.workspaceEpoch || 0) === epoch
@@ -29,7 +38,7 @@
       const selected = choices.filter(choice => choice.input.checked), total = selected.reduce((sum, choice) => sum + choice.file.bytes, 0);
       summary.textContent = selected.length ? `${selected.length} ausgewählt · ${bytes(total)}` : "Keine Dateien ausgewählt";
       download.disabled = busy || !permitted() || state.workspaceStatus?.connection !== "online" || !preview?.downloadAvailable || selected.length === 0;
-      refresh.disabled = busy || !permitted(); close.disabled = busy;
+      refresh.disabled = busy || !permitted(); close.disabled = busy; closeHeader.disabled = busy;
       for (const choice of choices) choice.input.disabled = busy;
       openButton.disabled = !permitted(); openButton.hidden = !permitted();
     }
@@ -71,7 +80,7 @@
       void load();
     });
     refresh.addEventListener("click", () => { void load(); });
-    close.addEventListener("click", () => { if (!busy) { generation++; closeDialog(); } });
+    for (const button of [closeHeader, close]) button.addEventListener("click", () => { if (!busy) { generation++; closeDialog(); } });
     dialog.addEventListener("cancel", event => { if (busy) event.preventDefault(); else generation++; });
     download.addEventListener("click", async () => {
       if (busy || !permitted() || state.workspaceStatus?.connection !== "online" || !preview?.downloadAvailable) return;

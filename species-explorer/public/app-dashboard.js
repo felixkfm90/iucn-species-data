@@ -11,12 +11,12 @@
       const detailItems = validation.legacyCount
         ? ["Für vorhandene Arten ohne vollständige Grunddaten ist die kontrollierte Bestandsübernahme noch offen."] : [];
       return { isOk: clean && validation.connection === "online", hasErrors: validation.conflicts > 0, overallText: validation.conflicts ? `${validation.conflicts} Konflikt(e) prüfen`
-        : validation.connection === "online" ? validation.pending ? "Lokale Änderungen warten auf Abgleich" : "Gemeinsamer Stand auf diesem Gerät"
-          : "Offline · gespeicherter gemeinsamer Stand",
-      data: { ok: true, value: `${validation.speciesCount} Arten`, detail: validation.legacyCount ? `${validation.legacyCount} weitere Arten benötigen vollständige Grunddaten` : "Vollständige gemeinsame Arbeitsdatensätze" },
+        : validation.connection === "online" ? validation.pending ? "Lokale Änderungen warten auf Abgleich" : "Artbestand auf diesem Gerät"
+          : "Offline · gespeicherter Artbestand",
+      data: { ok: true, value: `${validation.speciesCount} Arten`, detail: validation.legacyCount ? `${validation.legacyCount} weitere Arten benötigen vollständige Grunddaten` : "Vollständige Artfassungen" },
       assets: { ok: validation.missingMediaCount === 0, value: `${validation.availableMediaCount} Medienverweise`, detail: "Medien benötigen eine Internetverbindung, solange sie nicht auf diesem Gerät heruntergeladen sind." },
       report: { ok: clean, value: validation.conflicts ? `${validation.conflicts} Konflikte` : validation.pending ? `${validation.pending} lokale Änderungen` : "Kein Abgleich offen",
-        detail: "Interne Freigabe und Websiteübernahme bleiben eigene Schritte." }, specialText: "Gemeinsamer FN-Bestand",
+        detail: "Interne Freigabe und Websiteübernahme bleiben eigene Schritte." }, specialText: "Artbestand",
       detailItems, detailEntries: detailItems.map((text) => ({ text, severity: "info" })) };
     }
 
@@ -169,9 +169,9 @@
     if (species.missingPortrait) {
       flags.push({ label: "P", className: "portrait", title: "Artporträt fehlt" });
     }
-    if (global.SpeciesExplorerWebsitePages?.pagePresentation(species.id, websitePagesSnapshot).status === "missing") {
+    if (global.SpeciesExplorerWebsitePages?.pagePresentation(species, websitePagesSnapshot).status === "missing") {
       flags.push({ label: "W", className: "website", role: "img",
-        title: "Art noch nicht auf der FN-Website veröffentlicht" });
+        title: "Öffentliche FN-Artseite noch nicht bestätigt" });
     }
 
     return Object.freeze({
@@ -230,12 +230,25 @@
     }
 
     function renderDatabaseStatus(stateName = "") {
-      const showStatus = (status, label, detail = label) => {
-        const transferAvailable = status === "outdated" && state.editMode === true && state.workspace !== "shared-project";
+      const showStatus = (status, label, detail = label, sharedAction = "") => {
+        const shared = state.workspace === "shared-project";
+        const relogin = sharedAction === "shared-project-dialog";
+        const actionAvailable = relogin || state.editMode === true && (shared ? Boolean(sharedAction) : status === "outdated");
         elements.databaseStatus.className = `database-status ${status}`;
         if (elements.databaseTransferButton) {
-          elements.databaseTransferButton.hidden = !transferAvailable;
-          if (transferAvailable) elements.databaseStatus.className += " visually-hidden";
+          const button = elements.databaseTransferButton;
+          button.hidden = !actionAvailable;
+          if (actionAvailable) {
+            elements.databaseStatus.className += " visually-hidden";
+            button.classList.toggle("outdated", !shared);
+            button.classList.toggle("review", shared);
+            const actionLabel = button.querySelector("[data-database-action-label]");
+            if (actionLabel) actionLabel.textContent = relogin ? "Erneut anmelden" : label;
+            button.title = detail;
+            button.setAttribute("aria-controls", shared ? sharedAction : "pipeline-dialog");
+            button.setAttribute("aria-label", relogin ? `Erneut anmelden – ${label}`
+              : `${label} – ${shared ? "Prüfung und Hinweise öffnen" : "Übertragungsvorschau öffnen"}`);
+          }
         }
         elements.pipelineStatus.className = `pipeline-status-text ${status}`;
         elements.pipelineStatus.textContent = label;
@@ -243,21 +256,29 @@
         elements.databaseStatus.setAttribute("aria-label", detail);
       };
       if (state.dataLoadError) {
-        showStatus("failed", "Daten nicht verfügbar", "Der ausgewählte Artbestand konnte nicht geladen werden.");
+        showStatus("failed", "Daten nicht verfügbar", "Der Artbestand konnte nicht geladen werden.");
         if (elements.validationIssueNotice) { elements.validationIssueNotice.hidden = false;
-          elements.validationIssueNotice.textContent = "Der ausgewählte Artbestand konnte nicht geladen werden. Angezeigte Daten sind nicht frisch bestätigt."; }
+          elements.validationIssueNotice.textContent = "Der Artbestand konnte nicht geladen werden. Angezeigte Daten sind nicht frisch bestätigt."; }
         return;
       }
       if (state.workspace === "shared-project" && !state.taxonomyDatabaseBusy && !state.taxonomyMaintenanceSnapshot?.active
-        && !state.taxonomyMasterSnapshot?.active && !["running", "awaiting-review", "failed"].includes(state.pipelineStatusSnapshot?.status)
-        && !["running", "failed"].includes(state.backupStatusSnapshot?.status)) {
+        && !state.taxonomyMasterSnapshot?.active && !["running", "awaiting-review"].includes(state.pipelineStatusSnapshot?.status)
+        && state.backupStatusSnapshot?.status !== "running") {
         const shared = state.workspaceStatus;
-        if (state.dataLoading) showStatus("review", "Bestand wird geladen");
+        if (state.dataLoading) showStatus("review", "Artbestand wird geladen");
         else if (!shared || shared.available === false) showStatus("failed", "Projektverbindung prüfen");
-        else if (shared.connection !== "online") showStatus("review", "Gemeinsamer Stand offline", "Gespeicherter gemeinsamer Bestand auf diesem Gerät; Serverstand nicht frisch bestätigt.");
-        else if (shared.conflicts) showStatus("review", `${shared.conflicts} Konflikt(e) prüfen`);
-        else if (shared.pending) showStatus("review", "Abgleich offen", `${shared.pending} lokale Änderung(en) warten auf ausdrücklichen Abgleich.`);
-        else showStatus("current", "Gemeinsamer Bestand geladen", "Gemeinsamer FN-Bestand auf diesem Gerät. Interne Freigabe und Websiteübernahme sind eigene Schritte.");
+        else if (shared.editorUpdateRequired === true) showStatus("review", "Arten-Explorer aktualisieren",
+          "Die Bearbeitung im Projekt braucht eine neuere Explorer-Version. Geladene Inhalte bleiben lesbar und gespeicherte Entwürfe erhalten.");
+        else if (shared.connection !== "online") showStatus("review", "Artbestand offline", "Gespeicherter Artbestand auf diesem Gerät; Serverstand nicht frisch bestätigt.");
+        else if (shared.readerAccount) showStatus("current", "Intern freigegebene Arten", "Dieses Konto liest die intern freigegebenen Artfassungen.");
+        else if (shared.readOnlySession) showStatus("review", "Sitzung nur lesend",
+          "Aktuell siehst du nur intern freigegebene Arten. Melde dich erneut an, um deine Bearbeitungsrechte zu verwenden.",
+          shared.readerAccount === false ? "shared-project-dialog" : "");
+        else if (shared.conflicts) showStatus("review", `${pluralize(shared.conflicts, "Konflikt", "Konflikte")} offen`,
+          "Konfliktübersicht in Prüfung & Hinweise öffnen.", shared.permissions?.canEdit === true ? "inspection-dialog" : "");
+        else if (shared.pending) showStatus("review", "Abgleich offen",
+          `${shared.pending} lokale Änderung(en) warten auf ausdrücklichen Abgleich.`, shared.permissions?.canEdit === true ? "inspection-dialog" : "");
+        else showStatus("current", "Artbestand geladen", "Artbestand auf diesem Gerät. Interne Freigabe und Websiteübernahme sind eigene Schritte.");
         return;
       }
       const taxonomyProgress = global.SpeciesExplorerTaxonomyProgress.taxonomyProgressPresentation({
@@ -279,7 +300,7 @@
         databaseNeedsUpdate: state.databaseNeedsUpdate,
       });
       if (showTaxonomy) showStatus(status, taxonomyProgress.compact, taxonomyProgress.detail);
-      else if (state.dataLoading && !["running", "backup", "review", "taxonomy", "failed"].includes(status)) showStatus("review", "Bestand wird geladen");
+      else if (state.dataLoading && !["running", "backup", "review", "taxonomy", "failed"].includes(status)) showStatus("review", "Artbestand wird geladen");
       else showStatus(status, ({ outdated: "Änderungen offen", failed: "Aktualisierung fehlgeschlagen" })[status] || databaseStatusLabel(status));
     }
 
@@ -320,7 +341,7 @@
       const mapProvenanceCounts = documentRef.querySelector?.("#map-provenance-counts");
       if (mapProvenanceCounts) mapProvenanceCounts.textContent =
         `${summary.browserImportedMapCount || 0} IUCN-Browserimporte · ${summary.ownCareMapCount ?? summary.manualMapCount} eigene Pflege/Altmarkierungen`;
-      elements.reportDate.textContent = summary.source === "shared-project" ? "Gemeinsames Projekt" : formatDate(summary.reportGeneratedAt);
+      elements.reportDate.textContent = summary.source === "shared-project" ? "" : formatDate(summary.reportGeneratedAt);
     }
 
     function updateValidation(validation) {
@@ -337,7 +358,7 @@
         elements.validationIssueNotice.hidden = !presentation.hasErrors;
         elements.validationIssueNotice.textContent = presentation.hasErrors
           ? validation.source === "shared-project"
-            ? `${validation.conflicts} Versionskonflikt(e) im gemeinsamen Bestand prüfen · Einzelheiten unter ⋮ → Prüfung & Hinweise`
+            ? `${validation.conflicts} Versionskonflikt(e) im Artbestand prüfen · Einzelheiten unter ⋮ → Prüfung & Hinweise`
             : "Daten- oder Dateifehler prüfen · Einzelheiten unter ⋮ → Prüfung & Hinweise" : "";
       }
 

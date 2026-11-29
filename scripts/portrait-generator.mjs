@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+export const MAX_PORTRAIT_INSTRUCTIONS_LENGTH = 800;
+
 export const PORTRAIT_STANDARD = Object.freeze({
   promptVersion: "2.0.0",
   size: "1280x1600",

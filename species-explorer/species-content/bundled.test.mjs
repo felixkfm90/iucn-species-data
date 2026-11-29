@@ -7,7 +7,7 @@ import { tmpdir, assertTestTempPath } from "../../scripts/test-temp.mjs";
 import { BUNDLED_SPECIES_SOURCE, readBundledSpeciesCatalog } from "./bundled.mjs";
 import { sourceAllowed } from "../../installer/build.mjs";
 
-test("Desktop und Android verwenden dieselbe gebundene öffentliche Quelle ohne Medienbeigabe", async () => {
+test("Desktop-Importe behalten ihre gebundene öffentliche Ausgangsquelle", async () => {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const bytes = await readBundledSpeciesCatalog(root), catalog = JSON.parse(bytes);
   const manifest = JSON.parse(await fs.readFile(path.join(root, "mobile", "assets", "catalog-manifest.json"), "utf8"));
@@ -20,6 +20,8 @@ test("Desktop und Android verwenden dieselbe gebundene öffentliche Quelle ohne 
     "Panama-Kapuzineraffe – Kluger Akrobat des Regenwaldes");
   assert.equal(sourceAllowed("mobile/assets/catalog.json"), true);
   assert.equal(sourceAllowed("mobile/assets/catalog-manifest.json"), true);
+  assert.equal(sourceAllowed("mobile/assets/public-seed/catalog.json"), false);
+  assert.equal(sourceAllowed("mobile/assets/public-seed/catalog-manifest.json"), false);
   assert.equal(sourceAllowed("mobile/artifacts/arten-explorer-0.1.1-debug-arm64.apk"), false);
   assert.equal(sourceAllowed("mobile/build-evidence/artifact.json"), false);
 });

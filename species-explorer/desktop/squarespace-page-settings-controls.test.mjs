@@ -24,6 +24,12 @@ function fixture({ active = true, dirty = false } = {}) {
       getAttribute(key) { return Object.hasOwn(this.attrs, key) ? this.attrs[key] : null; },
       getClientRects() { return this.style.display === "none" ? [] : [this.rect]; },
       getBoundingClientRect() { return this.rect; },
+      closest(selector) {
+        for (let current = this; current; current = current.parentElement) {
+          if (selector.split(",").some(part => matches(current, part))) return current;
+        }
+        return null;
+      },
       append(...nodes) { for (const child of nodes) { child.parentElement = this; this.children.push(child); } },
       contains(target) { return target === this || this.children.some(child => child.contains(target)); },
       querySelectorAll(selector) { return this.children.flatMap(child => [
@@ -61,7 +67,9 @@ function fixture({ active = true, dirty = false } = {}) {
   const activationLabel = element("p", { id: ":activation:" }, "Seite aktivieren");
   const activation = element("input", { type: "checkbox", "aria-labelledby": ":activation:" });
   activation.checked = active; activation.rect = bounds(60, 90, 1, 1); activation.style.opacity = "0";
-  const toggle = element("label", {}, "", [activation]); toggle.control = activation; activation.labels = [toggle];
+  const track = element("span", { "aria-hidden": "true" });
+  const toggle = element("label", {}, "", [activation, track]);
+  toggle.rect = bounds(60, 90, 40, 24); toggle.control = activation; activation.labels = [toggle];
   const qrName = element("p", { id: ":qr:" }, "QR-Code anzeigen");
   const qr = element("input", { type: "checkbox", "aria-labelledby": ":qr:" }); qr.checked = false;
   const qrToggle = element("label", {}, "", [qr]); qrToggle.control = qr; qr.labels = [qrToggle];
@@ -71,7 +79,7 @@ function fixture({ active = true, dirty = false } = {}) {
   const save = element("button", { "data-test": "nav-modal-left-button", type: "submit" }, "Speichern"); save.rect = bounds(50, 180);
   if (dirty) dialog.append(save);
   body.append(frame, dialog);
-  setHit(close, close); setHit(activation, toggle); setHit(save, save);
+  setHit(close, close); setHit(toggle, track); setHit(save, save);
   const operate = (operation, extra = {}) => JSON.parse(JSON.stringify(vm.runInNewContext(
     `(${squarespacePageSettingsControlsDom.toString()})(${JSON.stringify({ operation, pageUrl: PAGE_URL, ...extra })})`,
     { document, URL, getComputedStyle: node => node.style },
@@ -83,10 +91,15 @@ test("Seiteneinstellungen lesen den gebundenen sauberen Dialog und treffen nur d
   const f = fixture(), state = f.operate("settings-state");
   assert.deepEqual(state, { modalId: MODAL_ID, title: "FN Artseitenentwurf", navigationTitle: "FN Vorschau",
     slug: SAVED_PATH.slice(1), enabled: true, saveAvailable: false });
-  assert.deepEqual(f.operate("settings-disable", { expected: state }), { point: { x: 60, y: 90 } });
-  f.setHit(f.activation, f.qrToggle);
+  assert.deepEqual(f.operate("settings-disable", { expected: state }), { point: { x: 80, y: 102 } });
+  f.setHit(f.toggle, f.qrToggle);
   assert.equal(f.operate("settings-disable", { expected: state }), null);
-  f.setHit(f.activation, f.toggle);
+  const unrelatedButton = f.element("button"); f.toggle.append(unrelatedButton); f.setHit(f.toggle, unrelatedButton);
+  assert.equal(f.operate("settings-disable", { expected: state }), null);
+  f.setHit(f.toggle, f.toggle);
+  f.activation.disabled = true;
+  assert.equal(f.operate("settings-disable", { expected: state }), null);
+  f.activation.disabled = false;
   assert.equal(f.operate("settings-disable", { expected: { ...state, slug: "fremd" } }), null);
   assert.equal(f.operate("settings-focus", { expected: state, field: "title" }), false);
   assert.equal(f.document.activeElement, null);

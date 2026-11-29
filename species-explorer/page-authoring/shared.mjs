@@ -6,7 +6,7 @@ const privileged = role => ['admin', 'publisher'].includes(role);
 export const pageAuthoringObjectId = pageId => `fn-species-page-${fingerprint(identifier(pageId))}`;
 export const pageImagesHash = document => fingerprint(document.images.map(({ id, assetId, alt, caption, decorative, asset }) => ({ id, assetId, alt, caption, decorative, asset })));
 export function validateStoredDocument(document) {
-  fields(document, ['schemaVersion','templateId','templateHash','slug','parentPath','title','introduction','sections','images','sources','galleryRequested','emptyConfirmations','species']);
+  fields(document, ['schemaVersion','templateId','templateHash','slug','parentPath','title','introduction','sections','images','sources','galleryRequested','emptyConfirmations','species','presentation']);
   check(document.schemaVersion === 1 && document.species && document.species.slug === document.slug, 'invalid_document', 'Die Artseitenbindung ist ungültig.');
   const normalized = normalizeDocument(editableDocument(document), { species: document.species, previous: document });
   const projectId = Object.values(document.species.normalAssets).find(Boolean)?.projectId || document.images[0]?.asset?.projectId || 'unbound-project';

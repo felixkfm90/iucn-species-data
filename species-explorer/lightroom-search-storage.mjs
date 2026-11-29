@@ -70,13 +70,14 @@ export async function readLightroomSearchManifest(searchRoot, slot = "active") {
   }
 }
 
-export async function sha256File(filePath, { signal } = {}) {
+export async function sha256File(filePath, { signal, onBytes } = {}) {
   const hash = crypto.createHash("sha256");
   const stream = createReadStream(filePath);
   try {
     for await (const chunk of stream) {
       signal?.throwIfAborted();
       hash.update(chunk);
+      onBytes?.(chunk.length);
     }
     return hash.digest("hex");
   } finally {

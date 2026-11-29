@@ -1,6 +1,86 @@
 (function initializeSpeciesExplorerDetailView(global) {
   "use strict";
 
+  const mediaStatusSelectors = {
+    map: ".map-panel .map-image",
+    sound: ".audio-section .explorer-audio",
+    spectrogram: ".audio-section .audio-visual img",
+    portrait: ".species-image-panel .species-portrait-image",
+  };
+
+  function bindSharedArtActions(panel, state) {
+    const menu = panel.querySelector?.(".shared-art-more");
+    if (!menu) return;
+    const trigger = menu.querySelector("summary");
+    const actionSelector = ".shared-art-action-list button";
+    menu.addEventListener("click", event => {
+      if (!event.target.closest?.(actionSelector)) return;
+      const restoreFocus = menu.contains(menu.ownerDocument.activeElement);
+      menu.open = false;
+      if (restoreFocus) trigger?.focus();
+    });
+    menu.addEventListener("focusout", event => {
+      if (!menu.contains(event.relatedTarget)) menu.open = false;
+    });
+    menu.addEventListener("keydown", event => {
+      if (event.key === "Escape" && menu.open) {
+        event.preventDefault();
+        event.stopPropagation();
+        menu.open = false;
+        trigger?.focus();
+        return;
+      }
+      const arrow = event.key === "ArrowDown" || event.key === "ArrowUp";
+      if (!menu.open && (!arrow || event.target !== trigger)) return;
+      if (!arrow && event.key !== "Home" && event.key !== "End") return;
+      const available = [...menu.querySelectorAll(actionSelector)].filter(button => !button.disabled
+        && !button.closest("[hidden]") && (state.editMode === true || !button.closest(".edit-only")));
+      if (!available.length) return;
+      const activeIndex = available.indexOf(menu.ownerDocument.activeElement);
+      let next = 0;
+      if (event.key === "End" || (event.key === "ArrowUp" && activeIndex <= 0)) next = available.length - 1;
+      else if (event.key === "ArrowUp") next = activeIndex - 1;
+      else if (event.key === "ArrowDown") next = (activeIndex + 1) % available.length;
+      event.preventDefault();
+      menu.open = true;
+      available[next].focus();
+    });
+  }
+
+  function bindSharedMediaStatus(panel, assets) {
+    for (const [role, selector] of Object.entries(mediaStatusSelectors)) {
+      const media = panel.querySelector?.(selector), status = panel.querySelector?.(`[data-shared-media-status="${role}"]`);
+      if (!media || !status) continue;
+      const audio = role === "sound";
+      const loaded = () => { status.textContent = assets[role].projectContent ? "Projektdatei geladen" : "Online geladen"; };
+      const unavailable = () => {
+        status.textContent = "Abruf fehlgeschlagen";
+        if (!assets[role].projectContent) return;
+        const message = media.ownerDocument.createElement("span");
+        message.className = "media-missing";
+        message.textContent = "Diese Projektdatei ist gerade nicht verfügbar.";
+        (media.closest(".map-zoom-trigger, .portrait-zoom-trigger") || (audio ? media.closest(".audio-player") : null) || media).replaceWith(message);
+      };
+      if (audio ? media.error : media.complete && media.naturalWidth === 0) unavailable();
+      else {
+        media.addEventListener("error", unavailable, { once: true });
+        if (audio ? media.readyState >= 3 : media.complete) loaded();
+        else media.addEventListener(audio ? "canplay" : "load", loaded, { once: true });
+      }
+    }
+  }
+
+  function bindSharedGalleryImages(panel) {
+    for (const photo of panel.querySelectorAll?.("[data-shared-gallery-image]") ?? []) {
+      const unavailable = () => {
+        photo.hidden = true;
+        photo.nextElementSibling.hidden = false;
+      };
+      if (photo.complete && photo.naturalWidth === 0) unavailable();
+      else photo.addEventListener("error", unavailable, { once: true });
+    }
+  }
+
   function createDetailViewRenderer(dependencies = {}) {
     const {
       state,
@@ -25,7 +105,6 @@
       weightUnits,
       ageUnits,
       parseManualMeasurement,
-      renderUnitOptions,
       renderManualMeasurementEditor,
       iucnDistributionMapUrl,
       inlineEditButton,
@@ -50,18 +129,31 @@
     function renderDetail(species) {
       const shared = species.source === "shared-project";
       if (shared && species.sourceScope && species.revision && species.editRevision) {
-        const assets = { ...species.assets }, scope = new URLSearchParams({ scope: species.sourceScope, revision: species.revision, stamp: species.editRevision });
-        for (const [key, slot] of [["map", "map.jpg"], ["sound", "sound.mp3"], ["spectrogram", "spectrogram.webp"], ["portrait", "portrait.webp"]]) {
-          if (assets[key]?.projectFileBound) assets[key] = { ...assets[key], exists: true, projectContent: true,
-            url: `/api/shared-project/species/${encodeURIComponent(species.id)}/normal-content/${slot}?${scope}` };
+        const assets = { ...species.assets };
+        for (const role of Object.keys(mediaStatusSelectors)) {
+          const url = global.SpeciesExplorerMedia.projectMediaUrl(species, role);
+          if (url) assets[role] = { ...assets[role], exists: true, projectContent: true, url };
         }
         species = { ...species, assets };
       }
       const manualEditable = species.inInput && (!shared || species.sourcePermissions?.canEditManual === true);
       const mediaEditable = species.inInput && (!shared || species.sourcePermissions?.canEditMedia === true);
-      const viewAssetStatus = (asset) => shared ? asset.availableOnline ? "Online verfügbar · noch nicht auf diesem Gerät geprüft"
-        : asset.projectContent ? "Gebundene Projektdatei · wird beim Öffnen geprüft"
-          : asset.metadataAvailable ? "Angaben im gemeinsamen Datensatz vorhanden" : "Noch kein Medienverweis bereitgestellt" : assetStatusText(asset);
+      const sharedMediaEditable = shared && species.sourcePermissions?.canEditManual === true;
+      const artTextsEditable = shared && manualEditable;
+      const artTexts = shared ? species.editorial?.sections ?? [] : [];
+      const gallery = shared ? species.editorial?.gallery ?? [] : [];
+      function galleryImageUrl(photo) {
+        if (photo.url) return photo.url;
+        if (!photo.assetId || !species.sourceScope || !species.revision || !species.editRevision) return "";
+        const query = new URLSearchParams({ scope: species.sourceScope, revision: species.revision, stamp: species.editRevision, usage: photo.id });
+        return `/api/shared-project/species/${encodeURIComponent(species.id)}/gallery-content?${query}`;
+      }
+      function sharedMediaStatus(role) {
+        const asset = species.assets[role];
+        const label = asset.availableOnline ? "Online hinterlegt"
+          : asset.projectContent ? role === "sound" ? "Beim Abspielen laden" : "Projektdatei wird geladen" : "Fehlt";
+        return { trustedHtml: true, html: `<span data-shared-media-status="${role}">${label}</span>` };
+      }
       const browserMapUrl = iucnDistributionMapUrl(species);
       const editableSize = parseManualMeasurement(
         species.manual.size,
@@ -118,7 +210,7 @@
         species.isNcSound ? `<span class="status-pill warning">NC-Sound</span>` : "",
       ].filter(Boolean).join("");
       const detailSoundLicenseInfo = soundLicenseInfo({
-        isNc: species.isNcSound,
+        isNc: shared && !species.credits?.license && !species.isNcSound ? null : species.isNcSound,
         license: species.credits?.license,
       });
 
@@ -181,7 +273,7 @@
           </div>
         ` : ""}
 
-        ${shared ? `<div class="shared-species-notice" role="status">Gemeinsamer Artbestand · ${species.localConflict ? "Konflikt prüfen" : species.localPending ? "Änderung lokal vorgemerkt" : species.approval === "approved" && species.approvedRevision === species.revision ? "Aktuelle Fassung intern freigegeben" : "Entwurf · noch nicht intern freigegeben"}. Artdateien werden bei Bedarf geladen.</div>` : ""}
+        ${shared ? `<div class="shared-species-notice" role="status">Artbestand · ${species.localConflict ? "Konflikt prüfen" : species.localPending ? "Änderung lokal vorgemerkt" : species.approval === "approved" && species.approvedRevision === species.revision ? "Aktuelle Fassung intern freigegeben" : "Entwurf · noch nicht intern freigegeben"}. Artdateien werden bei Bedarf geladen.</div>` : ""}
 
         <header class="detail-header">
           <div>
@@ -189,18 +281,48 @@
               <h2>${escapeHtml(species.germanName)}</h2>
               <div class="detail-badges">${badges}</div>
               <div class="species-website-status" data-species-website="${escapeHtml(species.id)}">
-                ${renderWebsiteStatus(species.id, state.websitePagesSnapshot, { escapeHtml })}
+                ${renderWebsiteStatus(species, state.websitePagesSnapshot, { escapeHtml })}
               </div>
             </div>
             <p class="scientific-name">${escapeHtml(species.scientificName)}</p>
             ${species.englishName && species.englishName !== "Unbekannt"
               ? `<p class="english-name">${escapeHtml(species.englishName)}</p>`
               : ""}
+            ${shared && species.editorial?.subtitle ? `<p class="species-editorial-subtitle">${escapeHtml(species.editorial.subtitle)}</p>` : ""}
           </div>
           <div class="detail-meta">
-            ${shared ? `<div class="section-actions detail-actions"><button class="species-offline-open" type="button">Artdateien offline verwenden</button></div>` : ""}
-            ${shared && species.canApprove ? `<div class="section-actions detail-actions edit-only" aria-label="Artaktionen"><button class="species-approval-open" type="button">Aktuelle Fassung intern freigeben</button></div>` : ""}
-            ${shared && species.sourcePermissions?.canEditManual ? `<div class="section-actions detail-actions edit-only"><button class="species-page-prepare-open" type="button">Artseite vorbereiten</button><button class="species-enrichment-open" type="button">Artvorschlag prüfen</button></div>` : ""}
+            ${shared ? `<div class="section-actions detail-actions shared-art-actions" aria-label="Artaktionen">
+              <button class="species-offline-open" type="button">Offline verwenden</button>
+              ${species.sourcePermissions?.canEditManual ? `<button class="refresh-species-open shared-refresh-species-open edit-only" type="button">Art aktualisieren</button>` : ""}
+              ${species.canApprove ? `<button class="species-approval-open edit-only" type="button" title="Aktuelle Fassung für Projektleser und die gekoppelte App freigeben">Intern freigeben</button>` : ""}
+              ${species.sourcePermissions?.canEditManual || species.approval === "approved" && species.approvedRevision === species.revision ? `<details class="shared-art-more${species.approval === "approved" && species.approvedRevision === species.revision ? "" : " edit-only"}">
+                <summary>Weitere Artaktionen</summary>
+                <div class="shared-art-action-list">
+                  ${species.sourcePermissions?.canEditManual ? `<div class="shared-art-action-group edit-only" role="group" aria-label="Website">
+                    <strong>Website</strong>
+                    <button class="species-page-prepare-open" type="button">Artseite vorbereiten oder bearbeiten</button>
+                    ${species.canPrepareWebsite ? `<button class="species-website-transfer" type="button">Website-Daten vorbereiten</button><span class="species-website-transfer-status" role="status"></span>`
+                      : species.canApprove ? `<p>${species.approvedRevision
+                        ? "Eine ältere Fassung ist intern freigegeben. Für die Website-Daten braucht auch die aktuelle Fassung eine Freigabe."
+                        : "Für die Website-Daten muss diese Art zuerst intern freigegeben werden."}</p>
+                        <button class="species-website-approval-open" type="button">Aktuelle Fassung intern prüfen</button>` : ""}
+                  </div>
+                  <div class="shared-art-action-group edit-only" role="group" aria-label="Änderungen prüfen">
+                    <strong>Änderungen prüfen</strong>
+                    <button class="species-enrichment-open" type="button">Artvorschläge prüfen</button>
+                    <button type="button" data-shared-history-open>Bearbeitungsstände</button>
+                  </div>` : ""}
+                  <div class="shared-art-action-group" role="group" aria-label="Fehlermeldungen">
+                    <strong>Fehlermeldungen</strong>
+                    ${species.approval === "approved" && species.approvedRevision === species.revision ? `<button class="species-issue-open" type="button">Fehler melden</button>` : ""}
+                    ${species.sourcePermissions?.canEditManual ? `<button class="species-issue-list-open edit-only" type="button">Eingegangene Meldungen prüfen</button>` : ""}
+                  </div>
+                  ${species.sourcePermissions?.canEditManual ? `<div class="shared-art-action-group edit-only">
+                    <button class="delete-species-open danger" type="button" data-shared-species-delete>Art archivieren …</button>
+                  </div>` : ""}
+                </div>
+              </details>` : ""}
+            </div>` : ""}
             ${species.inInput && !shared ? `
               <div class="section-actions detail-actions edit-only" aria-label="Artaktionen">
                 <button type="button" data-backup-history-open="${escapeHtml(species.id)}">Bearbeitungsstände</button>
@@ -219,6 +341,7 @@
             species.assets.map,
             `Verbreitungskarte ${species.germanName}`,
             mediaEditable ? "map" : "",
+            sharedMediaEditable,
           )}
 
           <section class="audio-section">
@@ -226,12 +349,14 @@
               <h3 class="section-title">Tierstimme${species.assets.sound.exists ? ` · ${formatBytes(species.assets.sound.bytes)}` : ""}</h3>
               ${sectionActions(
                 mediaEditable ? "sound" : "",
-                mediaEditable && (species.assets.sound.exists || species.assets.credits.exists || species.assets.spectrogram.exists)
+                (mediaEditable || sharedMediaEditable) && (species.assets.sound.exists || species.assets.credits.exists
+                  || species.assets.credits.metadataAvailable || species.assets.spectrogram.exists)
                   ? "sound"
                   : "",
                 "Soundpaket löschen",
-                mediaEditable ? "sound" : "",
+                mediaEditable || sharedMediaEditable ? "sound" : "",
                 species.assets.sound.backup,
+                sharedMediaEditable ? { mode: "sound-file", label: "Tierstimme bearbeiten" } : null,
               )}
             </div>
             <div class="audio-body">
@@ -250,7 +375,7 @@
             </div>
           </section>
 
-          ${speciesImagePanel(shared ? { ...species, inInput: mediaEditable } : species)}
+          ${speciesImagePanel(shared ? { ...species, inInput: mediaEditable } : species, sharedMediaEditable)}
         </div>
 
         <div class="data-grid">
@@ -263,7 +388,7 @@
               ${dataRows([
                 ["Größe", formatSexSpecificDataValue(species.manual.size)],
                 ["Gewicht", formatSexSpecificDataValue(species.manual.weight)],
-                ["Lebenserwartung", species.manual.lifeExpectancy],
+                ["Lebenserwartung", formatSexSpecificDataValue(species.manual.lifeExpectancy)],
                 ["URL-Slug", species.slug || "Unbekannt"],
                 ["Assetname", species.safeName],
               ])}
@@ -276,7 +401,7 @@
               ${dataRows([
                 ["Kategorie", iconDataValue(species.iucn.category, statusIconUrl)],
                 ["Trend", iconDataValue(species.iucn.trend, trendIconUrl, "trend")],
-                ["Population", species.iucn.population],
+                [shared ? "Populationsgröße" : "Population", species.iucn.population],
                 ["Generationsdauer", species.iucn.generationLength],
                 ["Assessment ID", species.iucn.assessmentId],
                 ["IUCN Update", species.iucn.lastUpdate],
@@ -306,21 +431,29 @@
           </section>
 
           <section class="data-section">
-            <h3 class="section-title">Assetstatus</h3>
+            <h3 class="section-title">${shared ? "Medienstatus" : "Assetstatus"}</h3>
             <dl class="data-list">
-              ${dataRows([
-                ["Karte", viewAssetStatus(species.assets.map)],
+              ${dataRows(shared ? [
+                ["Verbreitungskarte", sharedMediaStatus("map")],
+                ["Tierstimme", sharedMediaStatus("sound")],
+                ["Tonquelle", species.assets.credits.metadataAvailable ? "Hinterlegt" : "Fehlt"],
+                ["Spektrogramm", sharedMediaStatus("spectrogram")],
+                ["Artporträt", sharedMediaStatus("portrait")],
+                ["Lizenz", species.isNcSound ? "Nur nicht-kommerzielle Nutzung"
+                  : species.credits?.license ? "Ohne NC-Kennzeichnung" : "Unbekannt"],
+              ] : [
+                ["Karte", assetStatusText(species.assets.map)],
                 ["Sound", species.soundMissingKnown
                   ? "Keine automatische Tonquelle gefunden · Hinweis S"
-                  : viewAssetStatus(species.assets.sound)],
+                  : assetStatusText(species.assets.sound)],
                 ["Credits", species.soundMissingKnown
                   ? "Ohne Sound nicht erforderlich"
-                  : viewAssetStatus(species.assets.credits)],
+                  : assetStatusText(species.assets.credits)],
                 ["Spektrogramm", species.soundMissingKnown
                   ? "Ohne Sound nicht erforderlich"
-                  : viewAssetStatus(species.assets.spectrogram)],
+                  : assetStatusText(species.assets.spectrogram)],
                 ["Artporträt", species.assets.portrait.exists
-                  ? shared ? viewAssetStatus(species.assets.portrait) : `Vorhanden${species.assets.portrait.hashVerified ? " · Hash geprüft" : ""}`
+                  ? `Vorhanden${species.assets.portrait.hashVerified ? " · Hash geprüft" : ""}`
                   : "Optional · nicht vorhanden"],
                 ["Soundlizenz", species.isNcSound ? "NC · intern prüfen" : "Frei/nicht als NC markiert"],
               ])}
@@ -328,14 +461,34 @@
           </section>
         </div>
 
-        ${shared ? `<section class="shared-species-sections"><h3>Informationen</h3>${(species.editorial?.sections || []).map((section) =>
-          `<section><h4>${escapeHtml(section.title)}</h4><p>${section.intentionallyEmpty ? "Bewusst leer gelassen" : escapeHtml(section.text)}</p></section>`).join("")}
-          <div class="shared-species-gallery">${(species.editorial?.gallery || []).map((image) =>
-            `<figure><img src="${escapeHtml(image.url)}" alt="${escapeHtml(image.alt)}" loading="lazy" referrerpolicy="no-referrer"><figcaption>${escapeHtml(image.caption)}</figcaption></figure>`).join("")}</div></section>` : ""}
+        ${artTextsEditable || artTexts.length ? `
+          <section class="shared-species-sections">
+            <h3 class="section-title">Arttexte</h3>
+            ${artTextsEditable ? '<div class="species-rubrics-inline edit-only"></div>' : ""}
+            ${artTexts.map(({ id, title, text }) =>
+              `<section data-art-section="${escapeHtml(title)}"${species.editorial?.rubricSectionIds?.includes(id) ? ' class="shared-species-rubric-reader"' : ""}><h4>${escapeHtml(title)}</h4><p>${escapeHtml(text)}</p></section>`).join("")}
+          </section>` : ""}
+        ${artTextsEditable || gallery.length ? `
+          <section class="shared-species-sections${gallery.length ? "" : " edit-only"}">
+            <div class="section-heading">
+              <h3 class="section-title">Galerie</h3>
+            </div>
+            ${artTextsEditable ? `<div class="section-actions shared-gallery-actions edit-only">
+              <button class="species-page-images-open" data-page-images="gallery" type="button">Bilder hinzufügen oder entfernen</button>
+              <button class="species-page-images-open" data-page-images="hero" type="button">Titelbild und Fokus</button>
+              <button class="species-page-images-open" data-page-images="overview" type="button">Übersichtsbild, Fokus und Kurztext</button>
+            </div>` : ""}
+            ${gallery.length ? `<div class="shared-species-gallery">${gallery.map(photo => {
+              const url = galleryImageUrl(photo);
+              return `<figure>${url ? `<img data-shared-gallery-image src="${escapeHtml(url)}" alt="${escapeHtml(photo.alt)}" loading="lazy" referrerpolicy="no-referrer">` : ""}
+                <span class="media-missing"${url ? " hidden" : ""}>Galeriefoto gerade nicht verfügbar.</span>
+                <figcaption>${escapeHtml(photo.caption)}</figcaption></figure>`;
+            }).join("")}</div>` : '<p>Keine Galeriefotos in dieser Fassung.</p>'}
+          </section>` : ""}
         ${issues}
         <section class="issues-section website-hint" data-species-website-hint="${escapeHtml(species.id)}"
-          ${renderWebsiteHint(species.id, state.websitePagesSnapshot, { escapeHtml }) ? "" : "hidden"}>
-          ${renderWebsiteHint(species.id, state.websitePagesSnapshot, { escapeHtml })}
+          ${renderWebsiteHint(species, state.websitePagesSnapshot, { escapeHtml }) ? "" : "hidden"}>
+          ${renderWebsiteHint(species, state.websitePagesSnapshot, { escapeHtml })}
         </section>
 
         <dialog class="edit-dialog" aria-labelledby="edit-dialog-title">
@@ -352,14 +505,14 @@
               <header>
                 <div>
                   <h4>Allgemeine Daten bearbeiten</h4>
-                  <p>${shared ? "Änderungen werden lokal für das gemeinsame Projekt vorgemerkt. Namensänderungen mit gekoppelten Medien- und Websitepfaden sind noch nicht angeschlossen." : "Deutscher, englischer und wissenschaftlicher Name sowie Größe, Gewicht und Lebenserwartung werden in der manuellen Artenliste gespeichert."}</p>
+                  <p>${shared ? "Grunddaten werden für den Abgleich vorgemerkt. Änderungen an Artname oder Medienordner werden mit dem Projektdienst geprüft." : "Deutscher, englischer und wissenschaftlicher Name sowie Größe, Gewicht und Lebenserwartung werden in der manuellen Artenliste gespeichert."}</p>
                 </div>
               </header>
 
               <div class="edit-fields new-species-fields manual-species-fields">
                 <label data-field="germanName">
                   <span>Deutscher Name</span>
-                  <input name="germanName" maxlength="160" value="${escapeHtml(species.germanName)}"${shared ? " readonly" : ""}>
+                  <input name="germanName" maxlength="160" value="${escapeHtml(species.germanName)}"${shared && !species.sourcePermissions?.canCorrectGermanName ? " readonly" : ""}>
                 </label>
                 <label data-field="englishName">
                   <span>Englischer Name</span>
@@ -381,11 +534,12 @@
                       type="button"
                       title="Wissenschaftlichen Namen entsperren"
                       aria-label="Wissenschaftlichen Namen entsperren"
-                      ${shared ? "disabled" : ""}
+                      ${shared && !manualEditable ? "disabled" : ""}
                     >🔒</button>
                   </div>
                   <small class="scientific-name-warning" hidden>
-                    Änderung ändert den URL-Slug und kann sich direkt auf die Website auswirken.
+                    ${shared ? "Die Vorschau zeigt die Auswirkungen auf Artseiten-Slug und gebundene IUCN-Daten."
+                      : "Änderung ändert den URL-Slug und kann sich direkt auf die Website auswirken."}
                   </small>
                 </label>
                 ${renderManualMeasurementEditor({
@@ -400,22 +554,12 @@
                   parsed: editableWeight,
                   units: MANUAL_WEIGHT_UNITS,
                 })}
-                <label data-field="lifeExpectancy">
-                  <span>Lebenserwartung</span>
-                  <span class="new-species-value-unit age-unit">
-                    <span aria-hidden="true">ca.</span>
-                    <input
-                      name="lifeExpectancy"
-                      type="text"
-                      maxlength="80"
-                      autocomplete="off"
-                      value="${escapeHtml(editableLifeExpectancy.value)}"
-                    >
-                    <select name="lifeExpectancyUnit" aria-label="Alterseinheit">
-                      ${renderUnitOptions(MANUAL_AGE_UNITS, editableLifeExpectancy.unit)}
-                    </select>
-                  </span>
-                </label>
+                ${renderManualMeasurementEditor({
+                  kind: "lifeExpectancy",
+                  label: "Lebenserwartung",
+                  parsed: editableLifeExpectancy,
+                  units: MANUAL_AGE_UNITS,
+                })}
               </div>
 
               <p class="edit-message" hidden></p>
@@ -430,7 +574,7 @@
                     <tbody class="edit-preview-rows"></tbody>
                   </table>
                 </div>
-                <p class="edit-warning">
+                <p class="edit-warning manual-preview-note">
                   ${shared ? "Speichern merkt die Änderung lokal für „Änderungen abgleichen“ vor. Freigabe und Websiteübernahme bleiben eigene Schritte."
                     : "Speichern merkt die Änderung lokal vor. Veröffentlichung erfolgt anschließend über „Änderungen übertragen“."}
                 </p>
@@ -475,10 +619,12 @@
                     <tbody class="taxonomy-edit-preview-rows"></tbody>
                   </table>
                 </div>
-                <p class="edit-warning">Speichern merkt die Änderung lokal vor. Veröffentlichung erfolgt über „Änderungen übertragen“.</p>
+                <p class="edit-warning">${shared ? "Speichern merkt die Änderung vor. Der Artbestand übernimmt sie beim Abgleich."
+                  : "Speichern merkt die Änderung lokal vor. Veröffentlichung erfolgt über „Änderungen übertragen“."}</p>
               </section>
               <div class="taxonomy-edit-actions">
-                ${species.taxonomy.manuallyEdited ? '<button class="taxonomy-restore-button" type="button">Automatische Werte wiederherstellen</button>' : ""}
+                ${species.taxonomy.manuallyEdited && (!shared || species.taxonomy.canRestoreAutomatic)
+                  ? '<button class="taxonomy-restore-button" type="button">Automatische Werte wiederherstellen</button>' : ""}
                 <button class="taxonomy-preview-button" type="button">Änderungen prüfen</button>
                 <button class="taxonomy-save-button" type="button" disabled>Jetzt speichern</button>
               </div>
@@ -700,9 +846,17 @@
                   </div>
                   <div class="current-sound-media">
                     ${species.assets.spectrogram.exists
-                      ? `<img class="current-sound-spectrogram" src="${escapeHtml(spectrogramUrl)}" alt="Spektrogramm des aktuellen Sounds">`
+                      ? `<button class="sound-editor-timeline" type="button" aria-label="Im Spektrogramm zur Position springen">
+                          <img class="current-sound-spectrogram" src="${escapeHtml(spectrogramUrl)}" alt="Spektrogramm des aktuellen Sounds">
+                          <span class="audio-progress-marker sound-editor-marker" aria-hidden="true"></span>
+                        </button>`
                       : `<span class="sound-spectrogram-missing">Kein Spektrogramm vorhanden</span>`}
                     <audio class="current-sound-audio" controls preload="metadata" src="${escapeHtml(soundUrl)}"></audio>
+                    <div class="sound-editor-position-controls">
+                      <button type="button" data-sound-position-step="-0.1" aria-label="0,10 Sekunden zurück und kurz anhören">−0,10 s</button>
+                      <output class="sound-editor-position">0,00 s</output>
+                      <button type="button" data-sound-position-step="0.1" aria-label="0,10 Sekunden vor und kurz anhören">+0,10 s</button>
+                    </div>
                   </div>
                 </section>
 
@@ -899,15 +1053,58 @@
           </dialog>
         ` : ""}
 
-        ${shared ? `<dialog class="edit-dialog species-approval-dialog" aria-label="Art intern freigeben">
-          <header><h2>Art intern freigeben</h2><button class="species-approval-close" type="button" aria-label="Freigabeansicht schließen">×</button></header>
-          <p>Die geprüfte Fassung wird für Projektleser und das Nachschlagewerk freigegeben.</p>
-          <p>Artseiten-Endfreigabe und Übernahme in Squarespace bleiben eigene Schritte.</p>
-          <p class="species-approval-message" role="status"></p><div class="species-approval-content"></div>
-          <div class="dialog-actions"><button class="species-approval-close" type="button">Fenster schließen</button>
-          <button class="species-approval-preview" type="button">Erneut prüfen</button>
-          <button class="species-approval-confirm" type="button" disabled>Geprüfte Fassung intern freigeben</button></div>
+        ${shared ? `<dialog class="edit-dialog species-approval-dialog" aria-labelledby="species-approval-title">
+          <div class="edit-form">
+            <header class="edit-dialog-header">
+              <h3 id="species-approval-title">Art intern freigeben</h3>
+              <button class="edit-close species-approval-close" type="button" aria-label="Freigabeansicht schließen">×</button>
+            </header>
+            <p>Die geprüfte Fassung wird für Projektleser und das Nachschlagewerk freigegeben.</p>
+            <p>Artseiten-Endfreigabe und Übernahme in Squarespace bleiben eigene Schritte.</p>
+            <p class="edit-message info species-approval-message" role="status"></p>
+            <div class="species-approval-content"></div>
+            <div class="edit-actions">
+              <button class="species-approval-close" type="button">Fenster schließen</button>
+              <button class="edit-preview-button species-approval-preview" type="button">Erneut prüfen</button>
+              <button class="edit-save-button species-approval-confirm" type="button" disabled>Geprüfte Fassung intern freigeben</button>
+            </div>
+          </div>
         </dialog>` : ""}
+
+        ${shared && species.approval === "approved" && species.approvedRevision === species.revision ? `
+          <dialog class="edit-dialog species-issue-dialog" aria-labelledby="species-issue-title">
+            <form class="edit-form species-issue-form">
+              <header class="edit-dialog-header">
+                <h3 id="species-issue-title">Fehler melden · ${escapeHtml(species.germanName)}</h3>
+                <button class="edit-close species-issue-close" type="button" aria-label="Fenster schließen">×</button>
+              </header>
+              <div class="edit-fields">
+                <label><span>Was ist dir aufgefallen?</span><textarea name="message" maxlength="2000" rows="5" required></textarea></label>
+                <label><span>E-Mail-Adresse für Rückfragen</span><input name="contactEmail" type="email" maxlength="254" required></label>
+              </div>
+              <p>Die Redaktion erhält deine Meldung und die Kontaktadresse für Rückfragen.</p>
+              <p class="edit-message info species-issue-message" role="status"></p>
+              <div class="edit-actions">
+                <button class="species-issue-close" type="button">Fenster schließen</button>
+                <button class="edit-save-button" type="submit">Meldung senden</button>
+              </div>
+            </form>
+          </dialog>` : ""}
+        ${shared && species.sourcePermissions?.canEditManual ? `
+          <dialog class="edit-dialog species-issue-list-dialog" aria-labelledby="species-issue-list-title">
+            <div class="edit-form">
+              <header class="edit-dialog-header">
+                <h3 id="species-issue-list-title">Fehlermeldungen</h3>
+                <button class="edit-close species-issue-list-close" type="button" aria-label="Fenster schließen">×</button>
+              </header>
+              <p class="edit-message info species-issue-list-message" role="status"></p>
+              <ul class="species-issue-list-items"></ul>
+              <div class="edit-actions">
+                <button class="species-issue-list-close" type="button">Fenster schließen</button>
+                <button class="edit-preview-button species-issue-list-next" type="button" hidden>Weitere Meldungen laden</button>
+              </div>
+            </div>
+          </dialog>` : ""}
 
         ${species.assets.map.exists ? `
           <dialog class="map-lightbox" aria-label="Vergrößerte Verbreitungskarte ${escapeHtml(species.germanName)}">
@@ -931,15 +1128,10 @@
       setupAudioPlayer();
       setupMapZoom();
       setupPortraitZoom();
-      if (shared) for (const media of elements.detailPanel.querySelectorAll?.("[data-project-media]") || []) {
-        const unavailable = () => {
-          const message = media.ownerDocument.createElement("span");
-          message.className = "media-missing";
-          message.textContent = "Diese Projektdatei ist gerade nicht verfügbar.";
-          (media.closest(".map-zoom-trigger, .portrait-zoom-trigger") || (media.tagName === "AUDIO" ? media.closest(".audio-player") : null) || media).replaceWith(message);
-        };
-        if (media.tagName === "IMG" && media.complete && media.naturalWidth === 0) unavailable();
-        else media.addEventListener("error", unavailable, { once: true });
+      if (shared) {
+        bindSharedArtActions(elements.detailPanel, state);
+        bindSharedMediaStatus(elements.detailPanel, species.assets);
+        bindSharedGalleryImages(elements.detailPanel);
       }
       setupSpeciesEditor(species);
       setupSpeciesApproval(species);

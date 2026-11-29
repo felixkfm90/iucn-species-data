@@ -6,7 +6,10 @@ import { createHash } from "node:crypto";
 import { tmpdir, assertTestTempPath } from "../../scripts/test-temp.mjs";
 import { canonicalJson } from "../shared-project/security.mjs";
 import { buildCatalog } from "../shared-project/catalog.mjs";
+import { mobileSpeciesGeneralText } from "./general.mjs";
 import { createLocalWorkingImportSource } from "./local-working-source.mjs";
+import { compareSpeciesWorkingRecords } from "./working-comparison.mjs";
+import { PUBLIC_SPECIES_ALIASES_FILE } from "./public-identity.mjs";
 
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const first = "fixture-one", second = "fixture-two";
@@ -70,8 +73,29 @@ function websiteCatalog(f) {
   })) };
 }
 
+test("Bestandsvergleich liest geänderte lokale Artdateien und Fachdaten ohne gebundenen Websitekatalog", async (t) => {
+  const f = await fixture(t), reads = [];
+  f.source.speciesData[0]["Größe"] = "43 cm";
+  await fs.writeFile(path.join(f.root, files.speciesData), JSON.stringify(f.source.speciesData));
+  await fs.writeFile(path.join(f.assetPaths.get(first), "map.jpg"), "Neue lokale Prüfkarte");
+  const adapter = createLocalWorkingImportSource({ repoRoot: f.root,
+    readCatalog: async () => { reads.push("bundled"); return Buffer.from(JSON.stringify(f.catalog)); },
+    fetchPublicCatalog: async () => { reads.push("published"); throw new Error("not needed"); } });
+  const before = await originals(f), { species } = await adapter.readForComparison();
+  assert.deepEqual(reads, []);
+  assert.equal(species[0].generated["Größe"], "43 cm");
+  assert.equal(species[0].assets.files["map.jpg"].sha256, hash("Neue lokale Prüfkarte"));
+  assert.deepEqual(species[0].editorial.sections, []);
+  assert.deepEqual(await originals(f), before);
+});
+
 test("the verified release adds public editorial sections by local ID and binds the plan for offline continuation", async (t) => {
-  const f = await fixture(t), before = await originals(f), published = websiteCatalog(f), bundled = { ...f.catalog, species: [f.catalog.species[0]] };
+  const f = await fixture(t), published = websiteCatalog(f), bundled = { ...f.catalog, species: [f.catalog.species[0]] };
+  f.source.speciesData[1]["Populationgröße"] = "U";
+  await fs.writeFile(path.join(f.root, files.speciesData), JSON.stringify(f.source.speciesData));
+  const before = await originals(f);
+  published.species[1].sections[0].text = "Redaktioneller Originaltext two\n\n" + mobileSpeciesGeneralText(f.source.speciesData[1]);
+  published.species[1].firstPublishedAt = "2026-11-11T18:51:24.919Z";
   published.species[1].media.gallery.push({ id: "photo-two", order: 0,
     url: "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/photo-two.jpg", alt: "An approved photograph" });
   published.species.push({ ...published.species[0], id: "published-only", websiteUrl: "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/published-only" });
@@ -89,6 +113,9 @@ test("the verified release adds public editorial sections by local ID and binds 
   assert.deepEqual(requests, [["manifest.json", "omit", "manual"], [`${manifest.catalogSha256}.json`, "omit", "manual"]]);
   assert.equal(local.editorial.websiteUrl, published.species[1].websiteUrl);
   assert.equal(local.editorial.sections.length, 2); assert.equal(local.editorial.gallery[0].alt, "An approved photograph");
+  assert.match(local.editorial.embeddedGeneralText, /Populationgröße: U/u);
+  assert.match(local.editorial.sections[0].text, /^Redaktioneller Originaltext two\n\n/u);
+  assert.equal(plan.evidence.editorialRelease.payload, payload);
   assert.equal(local.input.size, "41 cm"); assert.equal(local.assets.files["map.jpg"].sha256, hash("fixture-two:map"));
   assert.ok(Object.values(local.assets.files).every((file) => file.url === undefined));
   online = false;
@@ -99,6 +126,128 @@ test("the verified release adds public editorial sections by local ID and binds 
   assert.deepEqual(fallback.evidence.editorialRelease, { kind: "bundled-catalog" });
   assert.equal(fallback.species[1].editorial.websiteUrl, null);
   assert.deepEqual(await originals(f), before);
+});
+
+async function renamedFixture(t) {
+  const f = await fixture(t), currentSlug = "strixcorrecta", currentName = "Strix correcta", published = websiteCatalog(f);
+  const art = published.species[0], oldUrl = art.websiteUrl;
+  f.source.speciesList[0].species = "correcta";
+  Object.assign(f.source.speciesData[0], { Species: "correcta", URLSlug: currentSlug, "Wissenschaftlicher Name": currentName });
+  for (const key of ["speciesList", "speciesData"]) await fs.writeFile(path.join(f.root, files[key]), JSON.stringify(f.source[key]));
+  art.scientificName = currentName;
+  art.sections[0].text = `Neue Web-Fassung\n\n${f.generals.get(first).replace("Strix one", currentName)}`;
+  art.media.gallery.push({ id: "fresh-photo", order: 0,
+    url: "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/fresh-photo.jpg", alt: "Aktuelles Foto" });
+  const aliases = { version: 1, species: { [first]: { slug: currentSlug, aliases: [], catalogUrl: oldUrl,
+    url: oldUrl.replace(first, currentSlug) } } };
+  const aliasFile = path.join(f.root, PUBLIC_SPECIES_ALIASES_FILE);
+  await fs.writeFile(aliasFile, JSON.stringify(aliases));
+  return { ...f, currentSlug, currentName, published, aliases, aliasFile, oldUrl };
+}
+
+test("the bound public release joins a stable app ID with the renamed local row and uses its actual URL and editorial content", async t => {
+  const f = await renamedFixture(t), before = await originals(f), { manifest, payload } = publicRelease(f.published);
+  const adapter = createLocalWorkingImportSource({ repoRoot: f.root, readCatalog: async () => Buffer.from(JSON.stringify(f.catalog)),
+    fetchPublicCatalog: async url => new Response(url.pathname.endsWith("/manifest.json") ? JSON.stringify(manifest) : payload) });
+  const plan = await adapter.read();
+  const row = plan.species.find(record => record.id === f.currentSlug);
+  assert.ok(row);
+  assert.equal(plan.species.some(record => record.id === first), false);
+  assert.equal(row.editorial.websiteUrl, f.oldUrl);
+  assert.match(row.editorial.sections[0].text, /^Neue Web-Fassung/);
+  assert.equal(row.editorial.gallery[0].alt, "Aktuelles Foto");
+  assert.equal(await adapter.verifySpecies(plan, f.currentSlug), true);
+  assert.deepEqual(await originals(f), before);
+
+  const offline = await createLocalWorkingImportSource({ repoRoot: f.root, readCatalog: async () => Buffer.from(JSON.stringify(f.catalog)),
+    fetchPublicCatalog: async () => { throw new TypeError("isolated offline fallback"); } }).read();
+  assert.deepEqual(offline.species.find(record => record.id === f.currentSlug).editorial.sections, []);
+  assert.equal(offline.species.find(record => record.id === f.currentSlug).editorial.websiteUrl, null);
+});
+
+test("the rename mapping rejects stale or missing stable IDs and concurrent change of the optional alias record", async t => {
+  const f = await renamedFixture(t);
+  for (const invalid of ["stale", "missing", "rekeyed"]) {
+    const catalog = structuredClone(f.published);
+    if (invalid === "stale") catalog.species[0].scientificName = "Strix stale";
+    if (invalid === "missing") catalog.species.shift();
+    if (invalid === "rekeyed") Object.assign(catalog.species[0], { id: f.currentSlug, websiteUrl: f.aliases.species[first].url });
+    const { manifest, payload } = publicRelease(catalog);
+    const adapter = createLocalWorkingImportSource({ repoRoot: f.root, readCatalog: async () => Buffer.from(JSON.stringify(f.catalog)),
+      fetchPublicCatalog: async url => new Response(url.pathname.endsWith("/manifest.json") ? JSON.stringify(manifest) : payload) });
+    await assert.rejects(adapter.read(), { code: "working_public_catalog_invalid" });
+  }
+  const changing = createLocalWorkingImportSource({ repoRoot: f.root, readCatalog: async () => {
+    await fs.appendFile(f.aliasFile, " ");
+    return Buffer.from(JSON.stringify(f.catalog));
+  } });
+  await assert.rejects(changing.read(), { code: "working_source_unavailable" });
+});
+
+test("read-only comparison pairs a renamed row once and refuses ambiguous unrelated identities", async t => {
+  const f = await renamedFixture(t), before = await originals(f), { species } = await f.adapter.readForComparison();
+  const current = species.find(record => record.id === f.currentSlug);
+  const oldIdentity = { ...structuredClone(current), id: first };
+  const right = (data) => ({ id: data.id, kind: "species", data });
+  const same = compareSpeciesWorkingRecords([current], [right(oldIdentity)]);
+  assert.equal(same.counts.same, 1);
+  assert.deepEqual(same.differences, []);
+  oldIdentity.input.size = "47 cm";
+  const different = compareSpeciesWorkingRecords([current], [right(oldIdentity)]);
+  assert.deepEqual(different.differences, [{ id: first, localId: f.currentSlug, category: "different",
+    name: current.input.german, fields: ["input"], inputKeys: ["size"] }]);
+
+  const competing = { ...structuredClone(oldIdentity), id: "competing", input: { ...oldIdentity.input, species: "different" } };
+  const ambiguous = compareSpeciesWorkingRecords([current], [right(oldIdentity), right(competing)]);
+  assert.equal(ambiguous.counts.same, 0);
+  assert.equal(ambiguous.counts.identity, 2);
+  assert.equal(ambiguous.counts.projectOnly, 1);
+  assert.deepEqual(await originals(f), before);
+});
+
+test("comparison reports a coherent shared master reference separately and keeps real input differences", async t => {
+  const f = await fixture(t), { species: [local] } = await f.adapter.readForComparison();
+  const reference = `mtx_${"a".repeat(32)}`;
+  const common = structuredClone(local);
+  Object.assign(common.input, { masterTaxonId: reference, taxonomyReference: reference, taxonomyBinding: { reference, providerRecords: [] } });
+  const compare = (left, right) => compareSpeciesWorkingRecords([left], [{ id: right.id, kind: "species", revision: "fixture", data: right }], { offerManualReview: true });
+
+  for (const shortEntry of [false, true]) {
+    const candidate = structuredClone(common);
+    if (shortEntry) delete candidate.input.masterTaxonId;
+    const result = compare(local, candidate);
+    assert.equal(result.counts.same, 1);
+    assert.deepEqual(result.differences, []);
+    assert.deepEqual(result.sharedTaxonomyReferences, [{ id: local.id, name: local.input.german }]);
+  }
+  const changed = structuredClone(common);
+  Object.assign(changed.input, { size: "180 cm", internal_metadata: "An additional stored value" });
+  const mixed = compare(local, changed);
+  assert.equal(mixed.counts.different, 1);
+  assert.deepEqual(mixed.differences[0].fields, ["input"]);
+  assert.deepEqual(mixed.differences[0].inputKeys, ["internal_metadata", "size"]);
+  assert.deepEqual(mixed.differences[0].manualReview.fields.map(({ key }) => key), ["size"]);
+  assert.deepEqual(mixed.sharedTaxonomyReferences, [{ id: local.id, name: local.input.german }]);
+
+  const wrongReference = `mtx_${"b".repeat(32)}`;
+  const incompatible = [
+    { ...common.input, taxonomyReference: wrongReference },
+    { ...common.input, masterTaxonId: wrongReference },
+    { ...common.input, taxonomyBinding: { reference: wrongReference, providerRecords: [] } },
+    { ...common.input, taxonomyBinding: { reference, providerRecords: [{ provider: "other", providerRecordId: "test" }] } },
+    { ...common.input, taxonomyBinding: { reference, providerRecords: [], extra: "not part of the master binding" } },
+    { ...common.input, taxonomyBinding: { reference, providerRecords: {} } },
+    { ...local.input, taxonomyReference: "1234", taxonomyBinding: { reference: "1234", providerRecords: [{ provider: "catalogue-of-life", providerRecordId: "ABC" }] } },
+  ];
+  for (const input of incompatible) {
+    const result = compare(local, { ...common, input });
+    assert.equal(result.counts.different, 1);
+    assert.deepEqual(result.differences[0].fields, ["input"]);
+    assert.equal(result.sharedTaxonomyReferences, undefined);
+  }
+  const conflict = compare({ ...local, input: { ...local.input, masterTaxonId: wrongReference } }, common);
+  assert.equal(conflict.counts.different, 1);
+  assert.equal(conflict.sharedTaxonomyReferences, undefined);
 });
 
 test("a legacy prepared working plan retains its bundled source hash without consulting Pages", async (t) => {

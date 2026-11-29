@@ -6,7 +6,8 @@ import { speciesNormalAssets } from "./species-editorial.mjs";
 import { isMapProtected } from "../../scripts/map-provenance.mjs";
 import { EDITABLE_TAXONOMY_FIELDS, applyTaxonomyOverride, synchronizeAutomaticTaxonomyFields } from "../../scripts/taxonomy-overrides.mjs";
 import { hasUsablePipelineSpeciesData } from "../../scripts/species-data-pipeline.mjs";
-import { normalizeSoundRejectionKey } from "../../scripts/sound-rejection-key.mjs";
+import { currentSoundSourceRejected, knownSoundRejectionKey, normalizeSoundRejectionKey } from "../../scripts/sound-rejection-key.mjs";
+import { normalizeManualSpeciesAsset, projectManualSpeciesMedia } from "./species-manual-media.mjs";
 
 export const ENRICHMENT_CREDIT_FIELDS = Object.freeze(["scientific_name", "german_name", "recordist", "country", "location", "quality",
   "license", "source", "url", "rejectionKey", "notes"]);
@@ -19,6 +20,10 @@ const GENERAL_FIELDS = ["Wissenschaftlicher Name", "Deutscher Name", "Englischer
   "Status", "Trend", "Populationgröße", "Generationsdauer", "Assessment ID", "Letztes IUCN Update", "Daten abgerufen"];
 const SLOTS = { "portrait.webp": ["image/webp", "portrait"], "map.jpg": ["image/jpeg", "map"], "sound.mp3": ["audio/mpeg", "sound"],
   "spectrogram.webp": ["image/webp", "spectrogram"], "credits.json": ["application/json", "credits"] };
+export const LOCAL_ADOPTION_MEDIA_GROUPS = Object.freeze({
+  portrait: Object.freeze(["portrait.webp"]), map: Object.freeze(["map.jpg"]),
+  sound: Object.freeze(["sound.mp3", "spectrogram.webp", "credits.json"]),
+});
 const LIMITS = { maxBytes: 8 * 1024 * 1024, maxNodes: 300000 }, HASH = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const IDENTIFIER = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}$/;
@@ -76,7 +81,8 @@ export function speciesEnrichmentSourceBindings(speciesObject, projectId) {
 
 export function inspectSpeciesEnrichmentResult(input) {
   const result = copy(input);
-  fields(result, ["generated", "files", "credits", "assessmentBinding"]);
+  const required = ["generated", "files", "credits", "assessmentBinding"];
+  fields(result, [...required, "manualAsset", "localAdoption"], required);
   invalid(result.generated === null || object(result.generated)); fields(result.files, Object.keys(SLOTS), []);
   for (const [name, file] of Object.entries(result.files)) {
     fields(file, ["sha256", "bytes", "mimeType"]);
@@ -88,6 +94,37 @@ export function inspectSpeciesEnrichmentResult(input) {
   if (result.credits !== null) { fields(result.credits, ["text"]); invalid(typeof result.credits.text === "string" && Buffer.byteLength(result.credits.text, "utf8") <= 256 * 1024); }
   invalid((result.credits !== null) === Object.hasOwn(result.files, "credits.json"));
   invalid(result.assessmentBinding === null || positiveAssessment(result.assessmentBinding) !== null);
+  if (Object.hasOwn(result, "manualAsset")) {
+    const manual = normalizeManualSpeciesAsset(result.manualAsset);
+    const sound = manual.slot === "sound.mp3", slots = sound ? ["sound.mp3", "spectrogram.webp", "credits.json"] : [manual.slot];
+    invalid(result.generated === null && result.assessmentBinding === null && (result.credits !== null) === sound
+      && Object.keys(result.files).length === slots.length && slots.every(slot => Object.hasOwn(result.files, slot)));
+    result.manualAsset = manual;
+  }
+  if (Object.hasOwn(result, "localAdoption")) {
+    const local = result.localAdoption;
+    const keys = ["assetName", "scientificName", "assessmentBinding", "overrides", "portraitDetails", "sourceHash"];
+    fields(local, [...keys, "replaceMediaGroup"], keys);
+    fields(local.overrides, ["map", "portrait", "sound", "spectrogram"], []);
+    invalid(!result.manualAsset && result.assessmentBinding === null && typeof local.assetName === "string"
+      && typeof local.scientificName === "string" && typeof local.sourceHash === "string" && HASH.test(local.sourceHash)
+      && Object.values(local.overrides).every(object));
+    invalid(Object.hasOwn(result.files, "sound.mp3") === Object.hasOwn(result.files, "spectrogram.webp")
+      && Object.hasOwn(result.files, "sound.mp3") === Object.hasOwn(result.files, "credits.json")
+      && Object.hasOwn(result.files, "portrait.webp") === (local.portraitDetails !== null));
+    if (Object.hasOwn(local, "replaceMediaGroup")) {
+      const group = LOCAL_ADOPTION_MEDIA_GROUPS[local.replaceMediaGroup];
+      invalid(typeof local.replaceMediaGroup === "string" && Object.hasOwn(LOCAL_ADOPTION_MEDIA_GROUPS, local.replaceMediaGroup)
+        && result.generated === null && Object.keys(result.files).length === group.length
+        && group.every(slot => Object.hasOwn(result.files, slot)));
+    }
+    if (local.portraitDetails !== null) {
+      fields(local.portraitDetails, ["text", "sha256", "bytes"]);
+      const { text, sha256, bytes } = local.portraitDetails;
+      invalid(typeof text === "string" && HASH.test(sha256) && Number.isSafeInteger(bytes) && bytes > 0 && bytes <= 256 * 1024);
+      parseCredits(text, local.portraitDetails);
+    }
+  }
   return { result, credits: result.credits === null ? null : parseCredits(result.credits.text, result.files["credits.json"]) };
 }
 
@@ -153,6 +190,77 @@ function changeList(before, after) {
   return changes;
 }
 
+function projectLocalAdoption(args, before, result, credits) {
+  const local = result.localAdoption;
+  const replacement = local.replaceMediaGroup;
+  check(local.assetName === before.assets.assetName && scientific(local.scientificName) === scientific(`${before.input.genus} ${before.input.species}`),
+    409, "local_species_adoption_ambiguous", "Lokaler Artname oder Assetordner stimmt nicht mit dem gemeinsamen Entwurf überein.");
+  const facts = projectSpeciesEnrichment({ ...args, result: { generated: result.generated, files: {}, credits: null, assessmentBinding: null } });
+  if (!facts.complete) return facts;
+  const data = facts.data, changedSlots = new Set(Object.keys(result.files));
+  const bySlot = { ...result.files, ...(local.portraitDetails ? { "portrait.json": {
+    sha256: local.portraitDetails.sha256, bytes: local.portraitDetails.bytes, mimeType: "application/json",
+  } } : {}) };
+  for (const [slot, file] of Object.entries(bySlot)) {
+    const current = before.assets.files[slot];
+    check(replacement || !current || current.sha256 === file.sha256 && current.bytes === file.bytes && current.mimeType === file.mimeType, 409,
+      "local_species_adoption_media_conflict", "Der gemeinsame Entwurf enthält bereits eine andere Artdatei. Bitte diese getrennt prüfen und gegebenenfalls löschen.");
+    data.assets.files[slot] = { id: current?.id ?? `${before.id}:asset:${slot}`, ...file };
+  }
+  for (const [slot, [, role]] of Object.entries(SLOTS)) if (changedSlots.has(slot) && role !== "credits" && (replacement || Object.hasOwn(local.overrides, role))) {
+    check(replacement || !Object.hasOwn(before.assets.overrides, role) || same(before.assets.overrides[role], local.overrides[role]), 409,
+      "local_species_adoption_media_conflict", "Der gemeinsame Entwurf enthält andere Pflege- oder Quellenangaben. Bitte diese getrennt prüfen.");
+    if (Object.hasOwn(local.overrides, role)) data.assets.overrides[role] = local.overrides[role];
+    else delete data.assets.overrides[role];
+  }
+  if (changedSlots.has("map.jpg")) {
+    const bound = local.assessmentBinding?.assessmentId ?? local.assessmentBinding?.id ?? local.assessmentBinding;
+    invalid(bound === null || positiveAssessment(bound) && positiveAssessment(bound) === positiveAssessment(data.generated?.["Assessment ID"]));
+    check(replacement || before.assessmentBinding === null || same(before.assessmentBinding, local.assessmentBinding), 409,
+      "local_species_adoption_media_conflict", "Die gemeinsame Karte besitzt eine andere Bewertungsbindung. Bitte diese zunächst prüfen.");
+    data.assessmentBinding = local.assessmentBinding;
+  }
+  if (credits) {
+    check(replacement || before.assets.credits === null || same(before.assets.credits, credits), 409,
+      "local_species_adoption_media_conflict", "Der gemeinsame Entwurf besitzt andere Quellen- oder Lizenzdaten.");
+    if (replacement === "sound") {
+      const knownRejections = care => Array.isArray(care?.rejectedSources) ? care.rejectedSources : [];
+      const rejectedSources = [...new Map([...knownRejections(local.overrides.sound), ...knownRejections(before.assets.overrides.sound)]
+        .map(entry => [normalizeSoundRejectionKey(entry?.key) || canonicalJson(entry, LIMITS), entry])).values()];
+      check(!currentSoundSourceRejected(credits, rejectedSources), 409, "local_species_adoption_rejected_sound",
+        "Diese lokale Tonquelle wurde bereits abgelehnt.");
+      if (rejectedSources.length) data.assets.overrides.sound = { ...data.assets.overrides.sound, rejectedSources };
+    }
+    data.assets.credits = credits;
+  }
+  if (local.portraitDetails) {
+    const portrait = parseCredits(local.portraitDetails.text, local.portraitDetails);
+    check(replacement || before.assets.portraitMetadata === null || same(before.assets.portraitMetadata, portrait), 409,
+      "local_species_adoption_media_conflict", "Der gemeinsame Entwurf besitzt andere Porträtangaben.");
+    data.assets.portraitMetadata = portrait;
+  }
+  if (data.schemaVersion === 2) {
+    const metadataRecord = { ...data, schemaVersion: 1, editorial: { websiteUrl: data.editorial.websiteUrl,
+      sections: [], gallery: [], generalSectionId: null, embeddedGeneralText: null } };
+    const normalAssets = speciesNormalAssets(metadataRecord, args.projectId);
+    for (const [slot, [, role]] of Object.entries(SLOTS)) if (changedSlots.has(slot)) {
+      const next = normalAssets[role];
+      check(!next || !data.editorial.gallery.some(usage => usage.asset.id === next.id && !same(usage.asset, next)), 409,
+        "local_species_adoption_media_conflict", "Die darunter gebundene Galerie enthält eine abweichende Datei.");
+      data.editorial.normalAssets[role] = next;
+    }
+  }
+  const output = validateSpeciesRecord(data, before.id);
+  const changes = changeList(before, output);
+  const describe = (field, old, next) => {
+    if (!same(old ?? null, next ?? null)) changes.push({ field, before: old ?? null, after: next ?? null });
+  };
+  for (const role of ["map", "sound", "portrait", "spectrogram"]) describe(`assets.overrides.${role}`, before.assets.overrides[role], output.assets.overrides[role]);
+  describe("assets.portraitMetadata", before.assets.portraitMetadata, output.assets.portraitMetadata);
+  describe("assets.files.portrait.json", before.assets.files["portrait.json"], output.assets.files["portrait.json"]);
+  return { ...facts, data: output, changes };
+}
+
 /** Lossless Node-only candidate. No files, network, queue, actor authority, approval or publication are performed. */
 export function projectSpeciesEnrichment(input) {
   const args = copy(input); fields(args, ["speciesObject", "projectId", "result", "expectedSourceBindings"], ["speciesObject", "projectId", "result"]);
@@ -161,6 +269,11 @@ export function projectSpeciesEnrichment(input) {
   if (Object.hasOwn(args, "expectedSourceBindings")) {
     fields(args.expectedSourceBindings, ["projectId", "speciesId", "objectRevision", "dataHash"]);
     check(same(args.expectedSourceBindings, sourceBindings), 409, "species_enrichment_changed", "Die Artgrundlage wurde seit der Vorbereitung geändert. Bitte erneut prüfen.");
+  }
+  if (result.localAdoption) return projectLocalAdoption(args, before, result, credits);
+  if (result.manualAsset) {
+    return projectManualSpeciesMedia({ before, projectId: args.projectId, sourceBindings,
+      manualAsset: result.manualAsset, file: result.files[result.manualAsset.slot], files: result.files, credits });
   }
   const data = copy(before), issues = [];
   const issue = (code, message, extra = {}, blocking = true) => issues.push({ code, blocking, message, ...extra });
@@ -172,7 +285,7 @@ export function projectSpeciesEnrichment(input) {
 
   if (result.generated !== null && !same(result.generated, before.generated)) {
     const generated = result.generated;
-    for (const [key, expected, compare] of [["URLSlug", before.id, comparable], ["Wissenschaftlicher Name", `${before.input.genus} ${before.input.species}`, scientific],
+    for (const [key, expected, compare] of [["URLSlug", before.generated?.URLSlug || before.id, comparable], ["Wissenschaftlicher Name", `${before.input.genus} ${before.input.species}`, scientific],
       ["Genus", before.input.genus, scientific], ["Species", before.input.species, scientific], ["Deutscher Name", before.input.german, comparable],
       ["Englischer Name", before.input.english, comparable]]) {
       if (useful(generated[key]) && expected !== undefined && compare(generated[key]) !== compare(expected))
@@ -210,7 +323,7 @@ export function projectSpeciesEnrichment(input) {
       const synchronized = synchronizeAutomaticTaxonomyFields([automaticSource], registry).registry.species[before.id];
       data.taxonomyOverride = { ...before.taxonomyOverride,
         automaticFields: { ...(object(before.taxonomyOverride.automaticFields) ? before.taxonomyOverride.automaticFields : {}), ...synchronized.automaticFields } };
-      data.generated = applyTaxonomyOverride(data.generated, { version: 1, species: { [before.id]: data.taxonomyOverride } });
+      data.generated = applyTaxonomyOverride(data.generated, { version: 1, species: { [data.generated.URLSlug || before.id]: data.taxonomyOverride } });
     }
   }
 
@@ -232,19 +345,25 @@ export function projectSpeciesEnrichment(input) {
     return !existing || ["sha256", "bytes", "mimeType"].some(key => existing[key] !== file[key]);
   }).map(([name]) => name);
   const creditsChanged = credits !== null && !same(credits, before.assets.credits);
+  const rejectedSources = before.assets.overrides.sound?.rejectedSources;
+  const soundPackage = ["sound.mp3", "spectrogram.webp", "credits.json"];
+  const replacementAfterRejection = changedFiles.includes("sound.mp3") && Object.keys(result.files).length === soundPackage.length
+    && soundPackage.every(slot => Object.hasOwn(result.files, slot)) && result.assessmentBinding === null
+    && (result.generated === null || same(result.generated, before.generated))
+    && knownSoundRejectionKey(credits) && currentSoundSourceRejected(before.assets.credits, rejectedSources)
+    && !currentSoundSourceRejected(credits, rejectedSources);
   for (const name of changedFiles) {
+    if (replacementAfterRejection && soundPackage.includes(name)) continue;
     const role = SLOTS[name][1], care = before.assets.overrides[role];
     if (role === "map" ? isMapProtected(care) : care?.manual === true || care?.protectFromPipeline === true || care?.protectedFromPipeline === true)
       issue("species_enrichment_protected_asset", "Eine geschützte Artdatei darf nur nach eigener manueller Prüfung ersetzt werden.", { filename: name });
   }
-  if (creditsChanged && before.assets.overrides.sound?.manual === true)
+  if (creditsChanged && before.assets.overrides.sound?.manual === true && !replacementAfterRejection)
     issue("species_enrichment_protected_asset", "Die Dokumentation der manuell geschützten Aufnahme bleibt erhalten.", { filename: "credits.json" });
   if (changedFiles.includes("sound.mp3")) {
     if (!Object.hasOwn(result.files, "spectrogram.webp") || result.credits === null)
       issue("species_enrichment_sound_pair_required", "Eine neue Aufnahme benötigt belegte Credits und ihr tatsächlich erzeugtes Spektrogramm.");
-    const key = normalizeSoundRejectionKey(credits?.rejectionKey ?? "");
-    const rejected = before.assets.overrides.sound?.rejectedSources;
-    if (key && Array.isArray(rejected) && rejected.some(entry => normalizeSoundRejectionKey(entry?.key) === key))
+    if (currentSoundSourceRejected(credits, rejectedSources))
       issue("species_enrichment_rejected_sound", "Diese Tonquelle wurde bereits abgelehnt und wird nicht automatisch übernommen.");
   }
   if (changedFiles.includes("map.jpg") && result.assessmentBinding === null && !isMapProtected(before.assets.overrides.map))
@@ -264,6 +383,14 @@ export function projectSpeciesEnrichment(input) {
   if (issues.some(item => item.blocking)) return finish();
   for (const name of changedFiles) data.assets.files[name] = { id: before.assets.files[name]?.id ?? `${before.id}:asset:${name}`, ...result.files[name] };
   if (credits !== null) data.assets.credits = credits;
+  if (replacementAfterRejection) {
+    data.assets.overrides.sound = { manual: false, protectFromPipeline: false, rejectedSources,
+      reason: "Geprüfte alternative Tonquelle aus dem Artvorschlag." };
+  }
+  if (changedFiles.includes("sound.mp3") || replacementAfterRejection) {
+    data.assets.overrides.spectrogram = { stale: false, soundSha256: data.assets.files["sound.mp3"].sha256,
+      spectrogramSha256: data.assets.files["spectrogram.webp"].sha256 };
+  }
 
   if (before.schemaVersion === 1) {
     const nextGeneral = general(data.generated), oldEmbedded = before.editorial.embeddedGeneralText;

@@ -30,32 +30,38 @@
       }
     }
 
-    function inlineEditButton(section) {
+    function inlineEditButton(section, sharedMedia = null) {
+      const localClass = sharedMedia ? "" : " edit-species-open";
+      const binding = sharedMedia
+        ? `data-shared-media-edit="${escapeHtml(sharedMedia.mode)}" aria-label="${escapeHtml(sharedMedia.label)}"`
+        : `data-edit-section="${escapeHtml(section)}"`;
       return `
-        <button class="inline-edit-open edit-species-open edit-only" type="button" data-edit-section="${escapeHtml(section)}">
+        <button class="inline-edit-open${localClass} edit-only" type="button" ${binding}>
           Bearbeiten
         </button>
       `;
     }
 
-    function inlineDeleteButton(assetType, label) {
+    function inlineDeleteButton(assetType, label, shared = false) {
       return `
-        <button class="inline-delete-open ${escapeHtml(assetType)}-delete-button danger edit-only" type="button">
+        <button class="inline-delete-open ${escapeHtml(assetType)}-delete-button danger edit-only" type="button"
+          ${shared ? `data-shared-media-maintenance="delete" data-asset-type="${escapeHtml(assetType)}" disabled` : ""}>
           ${escapeHtml(label)}
         </button>
       `;
     }
 
-    function inlineRestoreButton(assetType, backup = null) {
+    function inlineRestoreButton(assetType, backup = null, shared = false) {
       const hasBackup = backup?.exists === true;
       const title = hasBackup
         ? `Letzte lokale Sicherung wiederherstellen (${formatBytes(backup.bytes || 0)})`
-        : "Keine lokale Sicherung vorhanden";
+        : shared ? "Gemeinsamen Sicherungsstand prüfen" : "Keine lokale Sicherung vorhanden";
       return `
         <button
           class="inline-restore-open ${escapeHtml(assetType)}-restore-button edit-only${hasBackup ? " available" : ""}"
           type="button"
           data-asset-type="${escapeHtml(assetType)}"
+          ${shared ? 'data-shared-media-maintenance="restore"' : ""}
           title="${escapeHtml(title)}"
           ${hasBackup ? "" : "disabled"}
         >
@@ -70,15 +76,22 @@
       deleteLabel = "",
       restoreAssetType = "",
       restoreBackup = null,
+      sharedMedia = null,
     ) {
       const actions = [];
-      if (editSection) actions.push(inlineEditButton(editSection));
-      if (restoreAssetType) actions.push(inlineRestoreButton(restoreAssetType, restoreBackup));
-      if (deleteAssetType && deleteLabel) actions.push(inlineDeleteButton(deleteAssetType, deleteLabel));
+      if (sharedMedia) {
+        actions.push(inlineEditButton("", sharedMedia));
+        if (restoreAssetType) actions.push(inlineRestoreButton(restoreAssetType, null, true));
+        if (deleteAssetType && deleteLabel) actions.push(inlineDeleteButton(deleteAssetType, deleteLabel, true));
+      } else {
+        if (editSection) actions.push(inlineEditButton(editSection));
+        if (restoreAssetType) actions.push(inlineRestoreButton(restoreAssetType, restoreBackup));
+        if (deleteAssetType && deleteLabel) actions.push(inlineDeleteButton(deleteAssetType, deleteLabel));
+      }
       return actions.length ? `<div class="section-heading-actions edit-only">${actions.join("")}</div>` : "";
     }
 
-    function mapPanel(asset, alt, editSection = "") {
+    function mapPanel(asset, alt, editSection = "", sharedEditing = false) {
       const mapUrl = versionedAssetUrl(asset.url, asset);
       const content = asset.exists
         ? `
@@ -94,10 +107,11 @@
             <h3 class="section-title">Verbreitungskarte${asset.exists ? ` · ${formatBytes(asset.bytes)}` : ""}</h3>
             ${sectionActions(
               editSection,
-              editSection && asset.exists ? "map" : "",
+              (editSection || sharedEditing) && asset.exists ? "map" : "",
               "Karte löschen",
-              editSection ? "map" : "",
+              editSection || sharedEditing ? "map" : "",
               asset.backup,
+              sharedEditing ? { mode: "map-file", label: "Verbreitungskarte bearbeiten" } : null,
             )}
           </div>
           <div class="map-frame">${content}</div>
@@ -105,8 +119,9 @@
       `;
     }
 
-    function speciesImagePanel(species) {
+    function speciesImagePanel(species, sharedEditing = false) {
       const portrait = species.assets.portrait;
+      const sharedMedia = sharedEditing ? { mode: "portrait-file", label: "Artporträt bearbeiten" } : null;
       if (portrait?.exists) {
         const portraitUrl = versionedAssetUrl(portrait.url, portrait);
         return `
@@ -115,10 +130,11 @@
               <h3 class="section-title">Artporträt · ${formatBytes(portrait.bytes)}</h3>
               ${sectionActions(
                 species.inInput ? "portrait" : "",
-                species.inInput ? "portrait" : "",
+                species.inInput || sharedEditing ? "portrait" : "",
                 "Artporträt löschen",
-                species.inInput ? "portrait" : "",
+                species.inInput || sharedEditing ? "portrait" : "",
                 portrait.backup,
+                sharedMedia,
               )}
             </div>
             <button class="portrait-zoom-trigger" type="button" aria-label="Artporträt vergrößern">
@@ -141,8 +157,9 @@
               species.inInput ? "portrait" : "",
               "",
               "",
-              species.inInput ? "portrait" : "",
+              species.inInput || sharedEditing ? "portrait" : "",
               portrait?.backup,
+              sharedMedia,
             )}
           </div>
           <div class="species-image-placeholder">
@@ -182,6 +199,7 @@
     const cancelScheduledFrame = typeof cancelFrame === "function" ? cancelFrame : () => {};
     let animationFrame = 0;
     let destroyed = false;
+    let pendingSeek = null;
 
     const updateProgress = () => {
       const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
@@ -219,13 +237,31 @@
       }
     };
 
+    const applyPendingSeek = () => {
+      if (!pendingSeek || !Number.isFinite(audio.duration) || audio.duration <= 0) return false;
+      const { fraction, seconds } = pendingSeek;
+      const base = fraction === null ? audio.currentTime : fraction * audio.duration;
+      pendingSeek = null;
+      audio.currentTime = Math.min(audio.duration, Math.max(0, base + seconds));
+      return true;
+    };
+
+    const updateDuration = () => {
+      if (destroyed) return;
+      applyPendingSeek();
+      updateProgress();
+    };
+
+    const clearPendingSeek = () => { pendingSeek = null; };
+
     const seekFromPointer = async (event) => {
-      if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+      if (destroyed) return;
       const rect = visual.getBoundingClientRect();
       if (!rect.width) return;
       const progress = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-      audio.currentTime = progress * audio.duration;
-      updateProgress();
+      pendingSeek = { fraction: progress, seconds: 0 };
+      updateDuration();
+      if (pendingSeek && audio.preload === "none") audio.preload = "metadata";
       try {
         await audio.play();
       } catch {
@@ -234,14 +270,20 @@
     };
 
     const onVisualKeydown = (event) => {
+      if (destroyed) return;
       if (event.key === " " || event.key === "Enter") {
         event.preventDefault();
         togglePlayback();
       } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
         event.preventDefault();
         const direction = event.key === "ArrowLeft" ? -1 : 1;
-        audio.currentTime = Math.min(audio.duration || 0, Math.max(0, audio.currentTime + direction * 5));
-        updateProgress();
+        pendingSeek ??= { fraction: null, seconds: 0 };
+        pendingSeek.seconds += direction * 5;
+        updateDuration();
+        if (pendingSeek && audio.preload === "none") {
+          audio.preload = "metadata";
+          audio.load();
+        }
       }
     };
 
@@ -253,8 +295,9 @@
     visual.addEventListener("click", seekFromPointer);
     visual.addEventListener("keydown", onVisualKeydown);
     volume.addEventListener("input", onVolumeInput);
-    audio.addEventListener("loadedmetadata", updateProgress);
-    audio.addEventListener("durationchange", updateProgress);
+    audio.addEventListener("loadedmetadata", updateDuration);
+    audio.addEventListener("durationchange", updateDuration);
+    audio.addEventListener("error", clearPendingSeek);
     audio.addEventListener("timeupdate", updateProgress);
     audio.addEventListener("play", updatePlayState);
     audio.addEventListener("pause", updatePlayState);
@@ -264,13 +307,15 @@
     return () => {
       if (destroyed) return;
       destroyed = true;
+      clearPendingSeek();
       cancelScheduledFrame(animationFrame);
       playButton.removeEventListener?.("click", togglePlayback);
       visual.removeEventListener?.("click", seekFromPointer);
       visual.removeEventListener?.("keydown", onVisualKeydown);
       volume.removeEventListener?.("input", onVolumeInput);
-      audio.removeEventListener?.("loadedmetadata", updateProgress);
-      audio.removeEventListener?.("durationchange", updateProgress);
+      audio.removeEventListener?.("loadedmetadata", updateDuration);
+      audio.removeEventListener?.("durationchange", updateDuration);
+      audio.removeEventListener?.("error", clearPendingSeek);
       audio.removeEventListener?.("timeupdate", updateProgress);
       audio.removeEventListener?.("play", updatePlayState);
       audio.removeEventListener?.("pause", updatePlayState);
@@ -316,11 +361,21 @@
     };
   }
 
+  function projectMediaUrl(species, role, { cached = false } = {}) {
+    const slot = { map: "map.jpg", sound: "sound.mp3", spectrogram: "spectrogram.webp", portrait: "portrait.webp" }[role];
+    if (!slot || species?.source !== "shared-project" || !(species.assets?.[role]?.projectFileBound || cached && species.assets?.[role]?.availableOnline)
+      || !species.sourceScope || !species.revision || !species.editRevision) return "";
+    const query = new URLSearchParams({ scope: species.sourceScope, revision: species.revision, stamp: species.editRevision });
+    if (cached) query.set("cache", "local");
+    return `/api/shared-project/species/${encodeURIComponent(species.id)}/normal-content/${slot}?${query}`;
+  }
+
   global.SpeciesExplorerMedia = Object.freeze({
     formatTime,
     resetScrollableToTop,
     createMediaRenderers,
     bindAudioPlayer,
     bindImageZoom,
+    projectMediaUrl,
   });
 })(globalThis);

@@ -3,13 +3,14 @@ import { constants } from "node:fs";
 import path from "node:path";
 import { isProxy } from "node:util/types";
 import { check } from "./errors.mjs";
+import { currentSoundSourceRejected } from "../../scripts/sound-rejection-key.mjs";
 import { canonicalJson, digest } from "./security.mjs";
 import { validateSpeciesRecord } from "./species-record.mjs";
 import { NORMAL_MEDIA_SLOTS, NORMAL_MEDIA_MIMES, NORMAL_MEDIA_LIMITS } from "./normal-media.mjs";
 import { projectSpeciesEnrichment, speciesEnrichmentSourceBindings, ENRICHMENT_CREDIT_FIELDS, ENRICHMENT_DATA_RETAINED } from "./species-enrichment.mjs";
 import { createEnrichmentFetch } from "./species-enrichment-transport.mjs";
 import { createManagedTempSession, assertNoTempLinks } from "../temp-session.mjs";
-import { createSpeciesDataPipeline, createEmptyPipelineSpeciesData, formatPipelineTaxonomyName } from "../../scripts/species-data-pipeline.mjs";
+import { createSpeciesDataPipeline, createEmptyPipelineSpeciesData, formatPipelineTaxonomyName, hasUsablePipelineSpeciesData } from "../../scripts/species-data-pipeline.mjs";
 import { createSpeciesSoundPipeline } from "../../scripts/species-sound-pipeline.mjs";
 import { createSpeciesPipeline } from "../../scripts/species-pipeline.mjs";
 import { createIucnDataAdapter } from "../../scripts/iucn-data-adapter.mjs";
@@ -17,6 +18,7 @@ import { readIucnMasterReference } from "../taxonomy-iucn-reference.mjs";
 import { defaultTaxonomyRoot } from "../taxonomy-storage.mjs";
 import { createIucnMapAdapter } from "../../scripts/iucn-map-adapter.mjs";
 import { isMapProtected } from "../../scripts/map-provenance.mjs";
+import { PROTECTED_MAP_REVIEW_REASON, protectedIucnMapSource } from "./species-manual-media.mjs";
 import { inspectJpeg, inspectWebp } from "../../scripts/image-header.mjs";
 import { inspectCompleteMp3Buffer } from "../../scripts/audio-format.mjs";
 import { validateImageDecode } from "../../scripts/image-validation.mjs";
@@ -73,13 +75,13 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
   const active = new Map();
 
   async function prepareCandidate({ speciesObject, projectId, mode = "missing", expectedSourceBindings, signal } = {}) {
-    check(["all", "missing", "manual-maps", "nc-sounds"].includes(mode), 400, "invalid_species_enrichment_mode", "Der Artlaufmodus ist ungültig.");
+    check(["all", "missing", "data-only", "manual-maps", "nc-sounds"].includes(mode), 400, "invalid_species_enrichment_mode", "Der Artlaufmodus ist ungültig.");
     const sourceBindings = speciesEnrichmentSourceBindings(speciesObject, projectId);
     if (expectedSourceBindings !== undefined) sourceCurrent(canonicalJson(expectedSourceBindings) === canonicalJson(sourceBindings));
     const source = validateSpeciesRecord(speciesObject.data, speciesObject.id);
     check(mode === "nc-sounds" || typeof iucnToken === "string" && iucnToken.trim(),
       409, "species_source_access_required", "Für diesen Fachdaten-/Kartenlauf fehlt der eingerichtete IUCN-Zugang.");
-    check(mode === "manual-maps" || typeof xenoToken === "string" && xenoToken.trim(),
+    check(["data-only", "manual-maps"].includes(mode) || typeof xenoToken === "string" && xenoToken.trim(),
       409, "species_source_access_required", "Für diesen Tonlauf fehlt der eingerichtete Xeno-Canto-Zugang.");
     const checkpoint = async () => {
       check(!signal.aborted, 409, "species_enrichment_cancelled", "Die Artvorbereitung wurde abgebrochen oder hat ihre Laufzeitgrenze erreicht.");
@@ -88,6 +90,33 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
       return true;
     };
     await checkpoint();
+    const boundFetch = createEnrichmentFetch({ fetch, assertCurrent: checkpoint, signal });
+    const boundSleep = async ms => { await checkpoint(); await sleep(ms); await checkpoint(); };
+    const logError = message => logger.warn(message);
+    const dataAdapter = createIucnDataAdapter({ fetch: boundFetch, token: iucnToken, sleep: boundSleep, logError, logger,
+      resolveTaxonomy: input => readIucnMasterReference(input, { taxonomyRoot: defaultTaxonomyRoot(process.env, repoRoot) }),
+      emptyEntry: createEmptyPipelineSpeciesData, formatTaxonomyName: formatPipelineTaxonomyName });
+    const { prepareSpeciesData } = createSpeciesDataPipeline({ fetchSpeciesData: dataAdapter.fetchSpeciesData, logError, logger });
+    if (mode === "data-only") {
+      const { data, fetched, usedExistingData } = await prepareSpeciesData(source.input, { existingData: source.generated });
+      await checkpoint();
+      const usable = hasUsablePipelineSpeciesData(data);
+      const generated = usable && !usedExistingData
+        ? Object.fromEntries(Object.entries(data).filter(([, value]) => value !== undefined)) : null;
+      const sourceResult = { generated, files: {}, credits: null, assessmentBinding: null };
+      const projection = projectSpeciesEnrichment({ speciesObject, projectId, expectedSourceBindings: sourceBindings, result: sourceResult });
+      const issues = [...projection.issues];
+      if (usedExistingData) issues.push({ ...ENRICHMENT_DATA_RETAINED });
+      if (!usable) issues.push({ code: "species_enrichment_data_unavailable", blocking: true,
+        message: "Für diese Art wurden keine vollständigen Fachdaten gefunden. Die vorhandenen Angaben und Artdateien bleiben erhalten." });
+      return { ...projection, issues, complete: projection.complete && usable, mode, sourceResult, media: [],
+        run: { fetched, usedExistingData, soundStatus: "not-checked", mapStatus: "not-checked" },
+        proposedOnly: true, persistentCandidate: false, sharedProjectWrites: "not-performed", externalPublication: "not-performed" };
+    }
+    if (mode === "manual-maps") {
+      check(/^[1-9]\d*$/.test(String(source.generated?.["Assessment ID"] ?? "").trim()),
+        409, "species_enrichment_map_facts_required", "Die automatische Kartensuche benötigt eine bestätigte IUCN-Bewertung. Bitte zuerst die Fachdaten suchen und übernehmen.");
+    }
     const session = await createSession({ repoRoot });
     let release;
     try {
@@ -106,7 +135,9 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
         }
         await checkpoint();
       };
-      for (const slot of NORMAL_MEDIA_SLOTS) {
+      const requestedSlots = mode === "nc-sounds" ? ["sound.mp3", "spectrogram.webp"]
+        : mode === "manual-maps" ? ["map.jpg"] : NORMAL_MEDIA_SLOTS;
+      for (const slot of requestedSlots) {
         const asset = source.assets.files[slot]; if (!(asset?.bytes > 0)) continue;
         await checkpoint();
         const supplied = await readNormalFile({ sourceBindings: { ...sourceBindings }, slot });
@@ -118,33 +149,35 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
         seeded.set(slot, digest(buffer));
       }
       let seededCredits = null;
-      if (source.assets.credits !== null) {
+      if (mode !== "manual-maps" && source.assets.credits !== null) {
         seededCredits = JSON.stringify(source.assets.credits, null, 2);
         changed(Buffer.byteLength(seededCredits) <= JSON_BYTES);
         await fs.writeFile(path.join(session.root, "credits.json"), seededCredits, { flag: "wx" });
       }
-      const readAssetOverrides = () => ({ version: 1, assets: { [source.assets.assetName]: source.assets.overrides } });
+      const currentRejected = mode === "nc-sounds" && currentSoundSourceRejected(source.assets.credits, source.assets.overrides.sound?.rejectedSources);
+      const providerOverrides = currentRejected ? { ...source.assets.overrides, sound: { ...source.assets.overrides.sound, manual: false } }
+        : source.assets.overrides;
+      const readAssetOverrides = () => ({ version: 1, assets: { [source.assets.assetName]: providerOverrides } });
       const safeName = () => source.assets.assetName, speciesAssetDir = () => session.root;
       const isManualAsset = (_name, slot) => slot === "map" ? isMapProtected(source.assets.overrides.map) : source.assets.overrides[slot]?.manual === true;
       let updatedAssessment = null;
       const oldAssessment = source.assessmentBinding && typeof source.assessmentBinding === "object"
         ? source.assessmentBinding.assessmentId ?? source.assessmentBinding.id : source.assessmentBinding;
-      const boundFetch = createEnrichmentFetch({ fetch, assertCurrent: checkpoint, signal });
-      const boundSleep = async ms => { await checkpoint(); await sleep(ms); await checkpoint(); };
-      const logError = message => logger.warn(message);
-      const dataAdapter = createIucnDataAdapter({ fetch: boundFetch, token: iucnToken, sleep: boundSleep, logError, logger,
-        resolveTaxonomy: input => readIucnMasterReference(input, { taxonomyRoot: defaultTaxonomyRoot(process.env, repoRoot) }),
-        emptyEntry: createEmptyPipelineSpeciesData, formatTaxonomyName: formatPipelineTaxonomyName });
-      const { prepareSpeciesData } = createSpeciesDataPipeline({ fetchSpeciesData: dataAdapter.fetchSpeciesData, logError, logger });
       const { downloadSoundIfMissing } = createSpeciesSoundPipeline({ fetch: boundFetch, token: xenoToken, sleep: boundSleep,
         sanitizeAssetName: safeName, speciesAssetDir, readAssetOverrides, logError, logger });
       const { downloadMapForSpecies } = createIucnMapAdapter({ fetch: boundFetch, token: iucnToken, iucnGET: dataAdapter.iucnGET,
         sleep: boundSleep, sanitizeAssetName: safeName, speciesAssetDir, isManualAsset, logger, logError, tempRoot: repoRoot,
         ensureDir: () => {}, isAssessmentCurrent: (_name, id) => oldAssessment === id,
         recordAssessment: (_name, id) => { updatedAssessment = id; } });
-      const { runSpecies } = createSpeciesPipeline({ prepareSpeciesData, downloadSoundIfMissing, downloadMapForSpecies,
+      const { runSpecies } = createSpeciesPipeline({ prepareSpeciesData, downloadSoundIfMissing,
+        downloadMapForSpecies(data, options) {
+          if (mode === "all" && isManualAsset(null, "map")) return downloadMapForSpecies(data);
+          if (mode === "manual-maps" && !isManualAsset(null, "map")) return downloadMapForSpecies(data, { ...options, recordAssessment: true });
+          return downloadMapForSpecies(data, options);
+        },
         sanitizeAssetName: safeName, isManualAsset, logger });
-      const run = await runSpecies(source.input, { mode, existingData: source.generated });
+      const existingData = source.generated ?? (mode === "nc-sounds" ? {} : null);
+      const run = await runSpecies(source.input, { mode, existingData });
       await checkpoint();
       const sound = await readOwnedFile(session.root, "sound.mp3");
       let spectrumRendered = false;
@@ -158,7 +191,7 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
         const after = await readOwnedFile(session.root, "sound.mp3"); changed(after && digest(after) === digest(sound));
       }
       const files = {}, media = [];
-      for (const slot of NORMAL_MEDIA_SLOTS) {
+      for (const slot of requestedSlots) {
         const buffer = await readOwnedFile(session.root, slot);
         changed(!seeded.has(slot) || buffer !== null);
         const recertified = slot === "spectrogram.webp" && spectrumRendered || slot === "map.jpg" && updatedAssessment !== null;
@@ -189,11 +222,21 @@ export function createSpeciesEnrichmentPreparer({ repoRoot, fetch, iucnToken, xe
       await checkpoint();
       const fetchedGenerated = run.fetched && !run.usedExistingData
         ? Object.fromEntries(Object.entries(run.data).filter(([, value]) => value !== undefined)) : source.generated;
-      const sourceResult = { generated: fetchedGenerated, files, credits, assessmentBinding: updatedAssessment };
+      const protectedMap = mode === "manual-maps" && files["map.jpg"] ? protectedIucnMapSource(source) : null;
+      const sourceResult = protectedMap
+        ? { generated: null, files, credits: null, assessmentBinding: null, manualAsset: {
+          slot: "map.jpg", source: protectedMap.canonicalUrl, reason: PROTECTED_MAP_REVIEW_REASON, importedAt: new Date().toISOString(),
+          careMode: "manual", acquisition: "pipeline",
+        } }
+        : { generated: fetchedGenerated, files, credits, assessmentBinding: updatedAssessment };
       const projection = projectSpeciesEnrichment({ speciesObject: { ...speciesObject, data: source }, projectId, expectedSourceBindings: sourceBindings,
         result: sourceResult });
       const issues = [...projection.issues];
       if (run.fetched && run.usedExistingData) issues.push({ ...ENRICHMENT_DATA_RETAINED });
+      if (mode === "manual-maps" && run.mapStatus === "missing") {
+        issues.push({ code: "species_enrichment_map_unavailable", blocking: false,
+          message: "IUCN hat keine abrufbare Karte geliefert. Du kannst die Karte im Browser prüfen und als Datei importieren." });
+      }
       if ([run.soundStatus, run.mapStatus].some(status => ["error", "locked"].includes(status))) {
         issues.push({ code: "species_enrichment_source_incomplete", blocking: true, message: "Ein Medienabruf ist fehlgeschlagen oder gesperrt. Der bisherige gemeinsame Stand bleibt erhalten." });
       }

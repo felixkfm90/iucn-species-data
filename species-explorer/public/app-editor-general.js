@@ -32,19 +32,23 @@
       loadData,
     } = dependencies;
 
-    let previewToken = "", editGeneration = 0, generalBusy = false, currentEditRevision = species.editRevision;
+    let previewToken = "", editGeneration = 0, generalBusy = false, renamePreview = false, currentEditRevision = species.editRevision;
     const fieldLocks = new Map(), sourceEpoch = state.workspaceEpoch || 0;
     const shared = species.source === "shared-project";
     const source = shared ? "shared-project" : "local";
     const sameSource = () => (state.workspace || "local") === source && (state.workspaceEpoch || 0) === sourceEpoch;
     const editBase = shared ? `/api/shared-project/species/${encodeURIComponent(species.id)}` : `/api/species/${encodeURIComponent(species.id)}`;
     const setMessage = createMessageSetter(message);
+    const previewNote = preview.querySelector?.(".manual-preview-note");
+    const defaultPreviewNote = previewNote?.textContent;
 
     const resetPreview = () => {
       editGeneration++;
       previewToken = "";
+      renamePreview = false;
       preview.hidden = true;
       previewRows.replaceChildren();
+      if (previewNote) previewNote.textContent = defaultPreviewNote;
       saveButton.disabled = true;
     };
 
@@ -112,6 +116,7 @@
       clearFieldErrors();
       updateMeasurementMode("size");
       updateMeasurementMode("weight");
+      updateMeasurementMode("lifeExpectancy");
     };
 
     const handleInput = () => {
@@ -120,7 +125,7 @@
     };
 
     scientificNameUnlockButton?.addEventListener("click", async () => {
-      if (shared) { setMessage("Gemeinsame Namensänderungen benötigen noch den gekoppelten Umbenennungsweg. Die vorhandene Zuordnung bleibt erhalten.", "info"); return; }
+      if (generalBusy || !sameSource()) return;
       const alreadyUnlocked = scientificNameInput?.dataset.unlocked === "true";
       if (alreadyUnlocked) {
         setScientificNameUnlocked(false);
@@ -129,15 +134,21 @@
         setMessage("Wissenschaftlicher Name wurde wieder gesperrt.", "info");
         return;
       }
+      if (shared && state.workspaceStatus?.connection !== "online") {
+        setMessage("Zum Entsperren des wissenschaftlichen Namens bitte mit dem Projekt verbinden.", "info");
+        return;
+      }
       const confirmed = await showQuickConfirm({
         eyebrow: "WISSENSCHAFTLICHER NAME",
         title: "URL-Slug entsperren?",
-        message: "Eine Änderung des wissenschaftlichen Namens ändert den URL-Slug und kann sich direkt auf die Website auswirken.",
+        message: shared
+          ? "Eine Änderung des wissenschaftlichen Namens kann Artseiten-Slug und IUCN-Zuordnung betreffen. Der Projektdienst zeigt die konkreten Auswirkungen in der Vorschau."
+          : "Eine Änderung des wissenschaftlichen Namens ändert den URL-Slug und kann sich direkt auf die Website auswirken.",
         confirmLabel: "Ja, entsperren",
         cancelLabel: "Nein",
         danger: true,
       });
-      if (!confirmed) return;
+      if (!confirmed || !sameSource() || generalBusy) return;
       setScientificNameUnlocked(true);
       scientificNameInput?.focus();
       setMessage(
@@ -148,6 +159,7 @@
 
     form.elements.sizeSexed?.addEventListener("change", () => updateMeasurementMode("size"));
     form.elements.weightSexed?.addEventListener("change", () => updateMeasurementMode("weight"));
+    form.elements.lifeExpectancySexed?.addEventListener("change", () => updateMeasurementMode("lifeExpectancy"));
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -176,6 +188,7 @@
         );
         if (!sameSource() || generation !== editGeneration) throw new Error("Die Eingaben oder der Artbestand wurden während der Prüfung geändert. Bitte eine neue Vorschau erstellen.");
         previewToken = result.token;
+        renamePreview = shared && result.rename === true;
         for (const change of result.changes) {
           const row = document.createElement("tr");
           row.innerHTML = `
@@ -187,8 +200,10 @@
         }
         preview.hidden = false;
         saveButton.disabled = false;
+        if (renamePreview && previewNote && Array.isArray(result.warnings)) previewNote.textContent = result.warnings.filter(text => typeof text === "string").join(" ");
         setMessage(
-          shared ? "Vorschau erstellt. Speichern merkt die Änderung für den gemeinsamen Abgleich vor."
+          renamePreview ? "Namensänderung geprüft. Bitte die Auswirkungen vor dem Speichern ansehen."
+            : shared ? `Vorschau erstellt. Speichern merkt die Änderung für den gemeinsamen Abgleich vor.${result.changes.some(({ key }) => key === "germanName") ? " Medienordner, Artkennung und Website-Adresse bleiben unverändert." : ""}`
             : "Vorschau erstellt. Beim Speichern wird zuerst eine lokale Sicherung angelegt.",
           "success",
         );
@@ -203,7 +218,8 @@
       if (!previewToken || generalBusy) return;
       const generation = editGeneration;
       setBusy(true);
-      setMessage(shared ? "Änderungen werden lokal für den gemeinsamen Abgleich gespeichert…" : "Änderungen werden lokal gesichert und gespeichert…", "info");
+      setMessage(renamePreview ? "Namensänderung wird im Projekt gespeichert…"
+        : shared ? "Änderungen werden lokal für den gemeinsamen Abgleich gespeichert…" : "Änderungen werden lokal gesichert und gespeichert…", "info");
       try {
         if (!sameSource()) throw new Error("Der Artbestand wurde gewechselt. Bitte die Art im gewünschten Bestand erneut öffnen.");
         const result = await fetchJson(
@@ -222,7 +238,10 @@
         if (generation !== editGeneration) {
           resetPreview(); setMessage("Die vorherige Eingabe wurde gespeichert. Deine neue Eingabe bleibt offen; bitte eine neue Vorschau erstellen.", "info"); return;
         }
-        state.notice = shared ? "Lokal vorgemerkt. Mit „Änderungen abgleichen“ an das gemeinsame Projekt senden; interne Freigabe und Websiteübernahme bleiben eigene Schritte."
+        state.notice = result.renameApplied === true ? result.refreshConfirmed === true
+          ? "Umbenennung im gemeinsamen Entwurf gespeichert. Interne Freigabe und Websiteübernahme bleiben eigene Schritte."
+          : "Umbenennung gespeichert. Bitte den Serverstand lesen, damit der neue Stand angezeigt wird."
+          : shared ? "Lokal vorgemerkt. Mit „Änderungen abgleichen“ an das Projekt senden; interne Freigabe und Websiteübernahme bleiben eigene Schritte."
           : `Gespeichert. Sicherung: ${result.backup}. `
           + backupRetentionText(result)
           + " "

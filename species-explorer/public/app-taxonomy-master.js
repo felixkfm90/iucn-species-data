@@ -369,7 +369,6 @@
             ${(classificationReview?.groups || []).map((entry) => `<span>${escapeHtml(entry.previousKingdom)} → ${escapeHtml(entry.newKingdom)}: ${format(entry.count)} ${entry.count === 1 ? "Fall" : "Fälle"} · ${escapeHtml(categoryLabels[entry.category] || "Prüfung erforderlich")}${entry.examples?.length ? ` · z. B. ${escapeHtml(entry.examples.join(", "))}` : ""}</span>`).join("")}
             ${Number(classificationReview?.groupCount) > (classificationReview?.groups || []).length ? `<span>Die Übersicht zeigt die ${format(classificationReview.groups.length)} größten Gruppen von ${format(classificationReview.groupCount)}.</span>` : ""}
           </div>
-          <div class="taxonomy-master-conflict-actions"><button type="button" data-catalog-usage${actionsBlocked || classificationBusy ? " disabled" : ""}>FN-Nutzung bestätigen …</button></div>
           <div class="taxonomy-master-conflict-actions"><button type="button" data-classification-automatic${actionsBlocked || classificationBusy ? " disabled" : ""}>Unbenutzte Fälle automatisch vormerken</button></div>
           ${matching && classificationReview?.acceptanceAvailable === true ? `<div class="taxonomy-master-conflict-actions"><button type="button" data-classification-preview${actionsBlocked || classificationBusy || classificationSaved ? " disabled" : ""}>Passende Klassifikationen prüfen …</button></div>` : ""}
           ${classificationTotal > matching && classificationReview?.deferralAvailable === true ? `<div class="taxonomy-master-conflict-actions"><button type="button" data-classification-defer${actionsBlocked || classificationBusy || deferralSaved ? " disabled" : ""}>Unklare Fälle zurückstellen …</button></div>` : ""}
@@ -422,6 +421,20 @@
       }
       const inspectionDeferred = lifecycle.candidateInspection?.status === "deferred";
       const active = status.active === true || ACTIVE_STATES.has(status.status);
+      const bootstrap = status.taxonomyBootstrap;
+      const bootstrapActive = ["checking", "downloading", "verifying"].includes(bootstrap?.status);
+      if (elements.taxonomyBootstrapStatus) {
+        const messages = {
+          checking: "Freigabe des Lightroom-Suchpakets wird geprüft …",
+          downloading: `Lightroom-Suchpaket wird geladen … ${bootstrap?.totalBytes ? Math.floor(100 * bootstrap.downloadedBytes / bootstrap.totalBytes) : 0} %`,
+          verifying: "Lightroom-Suchpaket wird geprüft und eingerichtet …",
+          waiting: bootstrap?.message,
+          ready: "Lightroom-Suchpaket ist eingerichtet.",
+        };
+        const message = Object.hasOwn(messages, bootstrap?.status) ? messages[bootstrap.status] : "";
+        if (elements.taxonomyBootstrapStatus.textContent !== message) elements.taxonomyBootstrapStatus.textContent = message;
+        elements.taxonomyBootstrapStatus.hidden = !message;
+      }
       elements.taxonomyMasterSummary.textContent = masterSummary(status);
       elements.taxonomyMasterDetail.textContent = masterDetail(status, state.taxonomyMaintenanceSnapshot);
       elements.taxonomyMasterProgress.hidden = !active;
@@ -440,12 +453,14 @@
           && status.identities.classificationCandidateId !== lifecycle.candidate?.candidateId), inspectionDeferred);
       renderTechnicalDetails(lifecycle);
       elements.taxonomyMasterBuildButton.disabled = active || classificationBusy;
+      if (elements.taxonomyMasterCatalogUsageButton) elements.taxonomyMasterCatalogUsageButton.disabled = active || classificationBusy;
       elements.taxonomyMasterActivateButton.disabled = active || inspectionDeferred || classificationBusy || !lifecycle.canActivate;
       elements.taxonomyMasterRollbackButton.disabled = active || inspectionDeferred || classificationBusy || !lifecycle.canRollback;
       if (active) renderDatabaseStatus("taxonomy");
       else renderDatabaseStatus();
       clearTimeout(pollTimer);
-      pollTimer = active ? setTimeout(refresh, 900) : null;
+      pollTimer = active || bootstrapActive || bootstrap?.status === "idle" || bootstrap?.status === "waiting"
+        ? setTimeout(refresh, bootstrapActive ? 2000 : active ? 900 : 15000) : null;
     }
 
     async function refresh() {
@@ -490,7 +505,6 @@
     }
 
     async function decide(event) {
-      if (event.target.closest("[data-catalog-usage]")) return confirmCatalogUsage();
       if (event.target.closest("[data-classification-automatic]")) return automaticClassification();
       if (event.target.closest("[data-classification-preview]")) return reviewClassification();
       if (event.target.closest("[data-classification-defer]")) return reviewClassification(true);
@@ -530,7 +544,10 @@
 
     async function confirmCatalogUsage() {
       if (classificationBusy || ACTIVE_STATES.has(state.taxonomyMasterSnapshot?.status) || state.taxonomyMasterSnapshot?.active) return;
+      const feedback = elements.taxonomyMasterCatalogUsageFeedback;
+      const idleFeedback = feedback?.textContent;
       classificationBusy = true;
+      if (feedback) feedback.textContent = "Die erfassten Katalogdaten werden geprüft …";
       render(state.taxonomyMasterSnapshot);
       try {
         const preview = await fetchJson("/api/taxonomy/master/catalog-usage/preview", { method: "POST", body: "{}" });
@@ -540,11 +557,16 @@
           message: `${catalogs}. Bestätige nur, wenn dies alle deine FN-Kataloge sind und seit ihrer Erfassung keine FN-Zuweisungen geändert wurden. Lightroom muss normal geschlossen bleiben. Unbenutzte passende Klassifikationen dürfen künftig mit ID-Erhalt vorgemerkt werden; unklare unbenutzte Gegenstücke werden zurückgestellt. Angelegte Arten, zugewiesene Arten und eigene Entscheidungen bleiben zur Rückfrage geschützt. Diese Bestätigung allein startet keinen Aufbau oder Paketwechsel.`,
           confirmLabel: "Vollständige FN-Nutzung bestätigen" });
         if (!confirmed) return;
+        if (feedback) feedback.textContent = "Die FN-Nutzung wird gespeichert …";
         await fetchJson("/api/taxonomy/master/catalog-usage/save", { method: "POST",
           body: JSON.stringify({ token: preview.token, confirmed: true, allCatalogsConfirmed: true, unchangedSinceCapture: true }) });
         setActionMessage("FN-Nutzung bestätigt. Lightroom für den anschließenden Klassifikationsabgleich geschlossen lassen; keine Fotos wurden geändert.", "success");
       } catch (error) { setActionMessage(error.message, "error"); }
-      finally { classificationBusy = false; await refresh(); }
+      finally {
+        if (feedback) feedback.textContent = idleFeedback;
+        classificationBusy = false;
+        await refresh();
+      }
     }
 
     async function reviewClassification(deferred = false) {
@@ -629,6 +651,7 @@
       elements.taxonomyMasterActivateButton.addEventListener("click", () => void activate());
       elements.taxonomyMasterRollbackButton.addEventListener("click", () => void rollback());
       elements.taxonomyMasterConflicts.addEventListener("click", (event) => void decide(event));
+      elements.taxonomyMasterCatalogUsageButton?.addEventListener("click", confirmCatalogUsage);
       state.refreshTaxonomyMasterStatus = refresh;
       void refresh();
     }

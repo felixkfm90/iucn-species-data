@@ -3,7 +3,7 @@ import { check } from './errors.mjs';
 import { canonicalJson } from './security.mjs';
 import { validateCatalogSpecies, validatePublicCatalogUrl } from './catalog.mjs';
 import { identifier, text, sourceBinding } from '../page-authoring/contract.mjs';
-import { normalizeBlocks, hasContent } from '../page-authoring/model.mjs';
+import { normalizeBlocks, hasContent, OVERVIEW_TEXT_LIMIT } from '../page-authoring/model.mjs';
 
 const ART_BYTES = 4 * 1024 * 1024, CATALOG_BYTES = 8 * 1024 * 1024;
 const IMAGE_BYTES = 20 * 1024 * 1024, NORMAL_BYTES = 100 * 1024 * 1024;
@@ -85,6 +85,11 @@ function catalogShape(value, sections = []) {
     taxonomy: value.taxonomy, sections, media: { sounds: [], gallery: [] } });
 }
 
+export function isValidReaderOverviewText(value) {
+  return typeof value === 'string' && value.length <= OVERVIEW_TEXT_LIMIT && value.trim().length > 0
+    && !/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(value);
+}
+
 function media(value, projectId) {
   valid(value && typeof value === 'object' && !Array.isArray(value));
   if (value.kind === 'public-https') {
@@ -143,7 +148,8 @@ function content(value) {
 /** Strict ReaderCatalog 2 species. Internal source/actor/approval claims are not fields of this DTO. */
 export function validateReaderSpecies(input, options = {}) {
   const value = cloneData(input), projectId = contextProject(options);
-  exact(value, ['id', 'scientificName', 'commonName', 'taxonomy', 'general', 'status', 'websiteUrl', 'content', 'media']);
+  exact(value, ['id', 'scientificName', 'commonName', 'taxonomy', 'general', 'status', 'websiteUrl', 'content', 'media'], ['overviewText']);
+  if (Object.hasOwn(value, 'overviewText')) valid(isValidReaderOverviewText(value.overviewText));
   content(value.content);
   const base = catalogShape(value, value.content.kind === 'legacy-sections' ? value.content.sections : []);
   unchanged(value.taxonomy, base.taxonomy);

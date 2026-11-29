@@ -10,6 +10,7 @@ import { resolveFfmpegPath } from "../../scripts/spectrogram-renderer.mjs";
 import { createTestWebp, createTestJpeg, createTestPng } from "../server-test-fixtures.mjs";
 import { fingerprint, sha256 } from "./contract.mjs";
 import { createExplorerPageAuthorities } from "./explorer-authorities.mjs";
+import { initialDocument, pageAuthoringTargetPath } from "./model.mjs";
 import { speciesNormalAssets } from '../shared-project/species-editorial.mjs';
 import { normalMediaBinding } from '../shared-project/normal-media.mjs';
 import { objectJson,digest } from '../shared-project/security.mjs';
@@ -64,6 +65,61 @@ test("fresh species snapshots curate real fields and public runtime while bindin
   for (const request of f.requests) { assert.ok(request.url.startsWith(PUBLIC)); assert.equal(request.init.redirect, "error"); assert.equal(request.init.credentials, "omit"); assert.equal(request.init.cache, "no-store"); assert.equal(Object.hasOwn(request.init.headers, "Authorization"), false); }
 });
 
+test("new drafts read the same species snapshot and exact confirmed editorial record for a contributor", async (t) => {
+  const f = await fixture(t);
+  f.setStatus({ user: { ...USER, role: "contributor", version: 3 } });
+  f.data.editorialRubrics = { habitat: { state: "active", text: "Im gemeinsamen Bestand gepflegt." } };
+  const context = f.context(), { speciesAuthority } = f.authorities;
+  const snapshot = await speciesAuthority.snapshot(context, f.data.id);
+  const realGetObject = f.client.getObject, lookups = [];
+  f.client.getObject = async (kind, id, options) => {
+    lookups.push(options);
+    assert.equal(kind, "species");
+    assert.equal(id, f.data.id);
+    return realGetObject(kind, id);
+  };
+  f.calls.length = 0;
+  const source = await speciesAuthority.draftSource(context, f.data.id);
+  assert.deepEqual(source.species, snapshot);
+  assert.deepEqual(source.editorialRecord.editorial, f.data.editorial);
+  assert.deepEqual(source.editorialRecord.editorialRubrics, f.data.editorialRubrics);
+  assert.notEqual(source.editorialRecord.editorial, f.data.editorial);
+  assert.deepEqual(f.calls, ["capabilities", "refresh", "refresh"]);
+  const expectedLookup = { serverOnly: true, requiredBinding: { baseUrl: "https://project.invalid",
+    projectId: PROJECT, userId: USER.id, role: "contributor", userVersion: 3 } };
+  assert.deepEqual(lookups, [expectedLookup, expectedLookup]);
+});
+
+test("new drafts stop when the confirmed source has pending changes or an open conflict", async (t) => {
+  const f = await fixture(t), { speciesAuthority } = f.authorities;
+  const source = await f.client.getObject("species", f.data.id);
+  for (const flag of ["localPending", "localConflict"]) {
+    f.setObjects([{ ...source, [flag]: true }]);
+    await assert.rejects(speciesAuthority.draftSource(f.context(), f.data.id), code("pending_review"));
+  }
+  assert.equal(f.requests.length, 0);
+  f.setObjects([source]);
+  let refreshes = 0;
+  f.hooks.refresh = () => { if (++refreshes === 2) f.setObjects([{ ...source, localPending: true }]); };
+  await assert.rejects(speciesAuthority.draftSource(f.context(), f.data.id), code("pending_review"));
+  assert.ok(f.requests.length > 0);
+});
+
+test("new drafts reject changes to editorial text and editing permission during source verification", async (t) => {
+  const f = await fixture(t), { speciesAuthority } = f.authorities;
+  let refreshes = 0;
+  f.hooks.refresh = () => {
+    if (++refreshes === 2) f.data.editorial.sections[0].text = "Neuere Fassung auf einem anderen PC.";
+  };
+  await assert.rejects(speciesAuthority.draftSource(f.context(), f.data.id), code("species_source_changed"));
+  f.setStatus({ readOnlySession: true });
+  await assert.rejects(speciesAuthority.draftSource(f.context(), f.data.id), code("forbidden"));
+  f.setStatus({ readOnlySession: false, user: { ...USER, version: 1 } });
+  refreshes = 0;
+  f.hooks.refresh = () => { if (++refreshes === 2) f.setStatus({ user: { ...USER, version: 2 } }); };
+  await assert.rejects(speciesAuthority.draftSource(f.context(), f.data.id), code("workspace_changed"));
+});
+
 test("missing, duplicate, changed and unbound public runtime never masquerade as deployment readiness", async (t) => {
   const f = await fixture(t);
   for (const modify of [() => { f.publicRows.length = 0; }, () => { f.publicRows.push(clone(f.data.generated), clone(f.data.generated)); },
@@ -81,6 +137,29 @@ test("missing, duplicate, changed and unbound public runtime never masquerade as
   f.hooks.fetch = null; f.binaries.set("species-assets/Gruener%20Leguan/portrait.webp", Buffer.alloc(f.webp.length));
   assert.equal((await f.authorities.speciesAuthority.snapshot(f.context(), f.data.id)).runtimeReady, false);
   assert.throws(() => createExplorerPageAuthorities({ repoRoot: f.root, publicBaseUrl: "https://example.org/" }), code("unsafe_public_source"));
+});
+
+test("eine gemeinsame Umbenennung bindet den neuen CMS-Pfad erst nach Prüfung der veröffentlichten Bytes", async (t) => {
+  const f = await fixture(t), publicSlug = "iguanacorrecta";
+  Object.assign(f.data.input, { german: "Waldleguan", species: "correcta" });
+  Object.assign(f.data.generated, { URLSlug: publicSlug, "Deutscher Name": "Waldleguan", "Wissenschaftlicher Name": "Iguana correcta", Species: "correcta" });
+  f.publicRows.splice(0, 1, clone(f.data.generated));
+  const current = () => f.authorities.speciesAuthority.snapshot(f.context(), f.data.id);
+  const before = await current();
+  assert.equal(before.runtimeReady, false);
+  assert.equal(before.assetName, "Gruener Leguan");
+  assert.equal(before.publicSlug, undefined);
+  f.binaries.set("species-assets/Waldleguan/portrait.webp", f.webp);
+  f.binaries.set("species-assets/Waldleguan/map.jpg", f.jpeg);
+  const after = await current();
+  assert.equal(after.runtimeReady, true);
+  assert.equal(after.slug, "iguanaiguana");
+  assert.equal(after.publicSlug, publicSlug);
+  assert.equal(after.assetName, "Waldleguan");
+  assert.deepEqual(after.normalAssets, before.normalAssets);
+  const draft = initialDocument({ templateId: "fn-extended-20261031", species: after, parentPath: "/wildlife/costarica" });
+  assert.equal(draft.slug, "iguanaiguana");
+  assert.equal(pageAuthoringTargetPath(draft), `/wildlife/costarica/${publicSlug}`);
 });
 
 test("fresh source rejects person, project, role, authentication and concurrent source drift", async (t) => {
@@ -213,8 +292,9 @@ test('a stored normal usage cannot silently follow changed protected file metada
   await assert.rejects(f.authorities.mediaFacade.read(other,id),code('species_record_required'));
 });
 
-test('explicit normal read after a missing local original binds the actual record revision/data hash and never fetches public bytes or uploads',async t=>{
+test('the bound project original takes priority over stale repository bytes and does not trigger public reads or uploads',async t=>{
   const f=await fixture(t),context=exactContext(f),received=[];
+  await f.local('portrait.webp',Buffer.alloc(f.webp.length));
   f.client.listObjects=async()=>{throw new Error('No project scan permitted');};
   f.client.normalMedia={read:async(input,options)=>{received.push({input,signal:options.signal});return normalReply(f);},
     status:async()=>{throw new Error('No implicit metadata request');},upload:async()=>{throw new Error('No upload permitted');}};

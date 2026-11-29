@@ -1,8 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { websiteAltCaptionMatchesText } from "../website-alt-policy.mjs";
 import { escapeHtml } from "../page-authoring/contract.mjs";
+import { pageOverviewMarker } from "../page-authoring/model.mjs";
+import { cmsGalleryAssetUrl, cmsGalleryFileName, cmsGalleryItemId } from "../page-authoring/cms-gallery-progress.mjs";
 import { FN_FIGURE_STYLES } from "../page-authoring/templates.mjs";
-import { identifySquarespacePageAsset } from "./squarespace-page-observation.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { identifySquarespacePageAsset, squarespaceLibraryImageUrl } from "./squarespace-page-observation.mjs";
 
 const sectionIdPattern = /^[a-f0-9]{24}$/;
 const figureItemIdPattern = /^fn-figure-[a-f0-9]{24}$/;
@@ -12,6 +15,8 @@ const imageExtensions = { "image/png": "png", "image/jpeg": "jpg", "image/webp":
 const galleryInputAccept = "image/png,image/gif,image/jpeg,image/webp";
 const invalid = (message = "Die hochgeladenen Galeriebilder passen nicht eindeutig zur freigegebenen Reihenfolge.") => Object.assign(new Error(message),
   { code: "SQUARESPACE_PAGE_GALLERY_BINDING", statusCode: 409 });
+const galleryTooLarge = () => Object.assign(new Error("Die Galeriebeschriftungen sind zusammen zu lang für den Squarespace-Codeblock. Kürze die Alternativtexte, Bildunterschriften oder Quellenangaben und prüfe den Entwurf erneut."),
+  { code: "SQUARESPACE_PAGE_GALLERY_TOO_LARGE", statusCode: 409 });
 
 /** Runs in the Squarespace administration frame. The prepared bytes go only to the bound file input. */
 function galleryFileInputDom({ adminUrl, frameUrl, accept, expected, file, confirming = false }) {
@@ -175,7 +180,7 @@ async function verifyGalleryUpload(assertion, signal) {
 async function readApprovedGalleryFile(image, index, prefix, readMedia, verifyLayout) {
   if (!Object.hasOwn(imageExtensions, image.mimeType) || image.order !== index
       || !Number.isSafeInteger(image.bytes) || image.bytes < 1 || image.bytes > 32 * 1024 * 1024) throw invalid();
-  const fileName = `${prefix}-${index + 1}.${imageExtensions[image.mimeType]}`;
+  const fileName = galleryFileName(image, index, prefix);
   await verifyLayout();
   const input = await readMedia(image.assetId);
   if (!(input instanceof Uint8Array) || input.byteLength !== image.bytes) throw invalid();
@@ -183,6 +188,10 @@ async function readApprovedGalleryFile(image, index, prefix, readMedia, verifyLa
   if (createHash("sha256").update(bytes).digest("hex") !== image.sha256) throw invalid();
   await verifyLayout();
   return { fileName, bytes };
+}
+
+function galleryFileName(image, index, prefix) {
+  return `${prefix}-${index + 1}.${imageExtensions[image.mimeType]}`;
 }
 
 /** Bind each approved file to the CMS acknowledgement from its own upload. */
@@ -239,75 +248,157 @@ export async function uploadSquarespaceFigureGallery(planned, { blockId, readMed
 }
 
 /** Bind each library receipt to its approved image and give each rendered figure its own identity. */
-export async function uploadSquarespaceLibraryImages(planned, { readMedia, uploadLibraryImage, assertDraft, signal }) {
+export async function uploadSquarespaceLibraryImages(planned, { readMedia, uploadLibraryImage, assertDraft, signal, journal,
+  fetchLibraryImage = globalThis.fetch } = {}) {
   if (!planned.length || typeof readMedia !== "function"
       || typeof uploadLibraryImage !== "function" || typeof assertDraft !== "function") throw invalid();
   const prefix = `fn-${randomBytes(12).toString("hex")}`;
   const mediaBindings = [], assets = new Map();
   const assertCurrent = () => verifyGalleryUpload(assertDraft, signal);
+  const progress = journal ? await journal.read() : null;
   for (const [index, image] of planned.entries()) {
-    const { fileName, bytes } = await readApprovedGalleryFile(image, index, prefix, readMedia, assertCurrent);
-    const receipt = await uploadLibraryImage({ image: { ...image }, fileName, bytes, assertCurrent, signal });
+    const { fileName: provisionalName, bytes } = await readApprovedGalleryFile(image, index, prefix, readMedia, assertCurrent);
+    const fileName = journal ? cmsGalleryFileName(journal.dispatchId, index, image.mimeType) : provisionalName;
+    const previous = progress?.items[index];
+    const checkpoint = receipt => journal.record({ index, fileName, ...(receipt !== undefined && { receipt }) });
+    if (previous && previous.fileName !== fileName) throw unresolvedUpload();
+    const receipt = await uploadLibraryImage({ image: { ...image }, fileName, bytes, assertCurrent, signal,
+      ...(previous ? { findOnly: true } : journal ? { beforeSubmit: () => checkpoint() } : {}) });
     await assertCurrent();
     const media = identifySquarespacePageAsset(receipt?.sourceUrl);
     if (receipt?.fileName !== fileName || media.status !== "observed" || media.routeVersion !== "v1" || media.format !== null
-        || media.identity.assetId !== receipt.assetId || !new URL(media.originalSource).pathname.endsWith(`/${fileName}`)) throw invalid();
+        || media.identity.assetId !== receipt.assetId || !new URL(media.originalSource).pathname.endsWith(`/${fileName}`)) {
+      throw previous ? unresolvedUpload() : invalid();
+    }
+    if (journal && receipt.sourceUrl !== cmsGalleryAssetUrl(receipt.assetId, fileName)) throw invalid();
+    if (previous) {
+      if (previous.receipt && !isDeepStrictEqual(previous.receipt, receipt)) throw unresolvedUpload();
+      await verifyRecoveredGalleryImage(receipt, image, fetchLibraryImage, signal);
+      await assertCurrent();
+    }
+    if (journal && !previous?.receipt) await checkpoint(receipt);
     const cmsAssetId = media.identity.assetId;
     const physical = JSON.stringify([image.sha256, image.bytes, image.mimeType]);
     if (assets.has(cmsAssetId) && assets.get(cmsAssetId) !== physical) throw invalid();
     assets.set(cmsAssetId, physical);
-    const cmsItemId = `fn-figure-${createHash("sha256").update(fileName).digest("hex").slice(0, 24)}`;
+    const cmsItemId = cmsGalleryItemId(fileName);
     mediaBindings.push({ usageId: image.id, assetId: image.assetId, sha256: image.sha256, bytes: image.bytes, mimeType: image.mimeType,
       cmsAssetId, cmsItemId, sourceUrl: media.originalSource });
   }
   return mediaBindings;
 }
 
+function unresolvedUpload() {
+  return Object.assign(new Error("Die zuvor übergebene Datei konnte nicht eindeutig gelesen werden."),
+    { code: "SQUARESPACE_GALLERY_UPLOAD_UNRESOLVED", statusCode: 409 });
+}
+
+async function verifyRecoveredGalleryImage(receipt, image, fetchImage, parentSignal) {
+  const deadline = AbortSignal.timeout(20_000);
+  const signal = parentSignal ? AbortSignal.any([deadline, parentSignal]) : deadline;
+  let response, reader;
+  try {
+    response = await fetchImage(receipt.sourceUrl, { signal, redirect: "error", credentials: "omit", cache: "no-store" });
+    if (response?.status !== 200 || response.redirected || response.url && response.url !== receipt.sourceUrl
+        || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== image.mimeType) throw unresolvedUpload();
+    const length = response.headers.get("content-length");
+    if (length !== null && (!/^\d+$/u.test(length) || Number(length) !== image.bytes)) throw unresolvedUpload();
+    reader = response.body?.getReader();
+    if (!reader) throw unresolvedUpload();
+    const hash = createHash("sha256");
+    let size = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > image.bytes) throw unresolvedUpload();
+      hash.update(value);
+    }
+    if (size !== image.bytes || hash.digest("hex") !== image.sha256) throw unresolvedUpload();
+  } catch {
+    parentSignal?.throwIfAborted();
+    throw unresolvedUpload();
+  } finally {
+    if (reader) {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    } else await response?.body?.cancel().catch(() => {});
+  }
+}
+
+function renderFigure(image, index, sourceUrl, cmsItemId) {
+  const normalizedAlt = lineEndings(image.alt), caption = lineEndings(image.caption), attribution = lineEndings(image.attribution);
+  const missingAlt = !image.decorative && normalizedAlt === "";
+  const alt = normalizedAlt;
+  const words = (tag, name, value) => value ? `<${tag} data-fn-${name}="" style="${FN_FIGURE_STYLES.text}">${escapeHtml(value)}</${tag}>` : "";
+  const credit = words("small", "credit", attribution), description = words("span", "caption", caption);
+  const altAttribute = missingAlt ? "" : ` alt="${escapeHtml(alt).replaceAll("\n", "&#10;")}"`;
+  const imageTag = `<img src="${escapeHtml(sourceUrl)}"${altAttribute} style="${FN_FIGURE_STYLES.image}">`;
+  const marker = cmsItemId ? ` data-fn-item-id="${cmsItemId}"` : "";
+  const html = `<figure data-fn-position="${index + 1}"${marker} style="${FN_FIGURE_STYLES.figure}">${imageTag}${description || credit ? `<figcaption>${description}${credit}</figcaption>` : ""}</figure>`;
+  return { ...(cmsItemId && { cmsItemId }), ...(missingAlt && { missingAlt: true }), alt, caption: caption || null,
+    attribution: attribution || null, html };
+}
+
+function renderGallery(figures, overview) {
+  const marker = overview ? `\n<div hidden data-fn-region-card="1" data-region="${escapeHtml(overview.region)}" data-species-path="${escapeHtml(overview.path)}" data-title="${escapeHtml(overview.title).replaceAll("\n", "&#10;")}" data-image-index="${overview.imageIndex}" data-focus-x="${overview.x}" data-focus-y="${overview.y}">${escapeHtml(overview.text)}</div>` : "";
+  const html = `<div data-fn-art-gallery="1" style="${FN_FIGURE_STYLES.grid}">\n${figures.map(figure => figure.html).join("\n")}\n</div>${marker}`;
+  if (Buffer.byteLength(html, "utf8") > 380_000) throw galleryTooLarge();
+  return html;
+}
+
+/** Calculate the exact markup byte length before the Squarespace upload assigns real IDs. */
+export function assertSquarespaceLibraryGalleryFits(planned, plan) {
+  if (!planned.length) return;
+  const id = "0".repeat(24), assetId = "00000000-0000-0000-0000-000000000000";
+  const figures = planned.map((image, index) => renderFigure(image, index,
+    squarespaceLibraryImageUrl(assetId, galleryFileName(image, index, `fn-${id}`)), `fn-figure-${id}`));
+  renderGallery(figures, pageOverviewMarker(plan.structure));
+}
+
 /** Compile an HTML-only block from the approved text and previously bound Squarespace media. */
-export function prepareSquarespaceFigureGallery(planned, upload) {
+export function prepareSquarespaceFigureGallery(planned, upload, plan) {
   if (!planned.length || upload?.layout !== "figures" || typeof upload.blockId !== "string" || !blockIdPattern.test(upload.blockId)) throw invalid();
   const marked = Array.isArray(upload.mediaBindings) && upload.mediaBindings.some(binding =>
     typeof binding?.cmsItemId === "string" && figureItemIdPattern.test(binding.cmsItemId));
   const items = bindGalleryUploads(planned, upload.mediaBindings, true, marked ? figureItemIdPattern : sectionIdPattern);
   const figures = items.map((item, index) => {
     const image = planned[index], media = identifySquarespacePageAsset(upload.mediaBindings[index].sourceUrl);
-    if (media.status !== "observed" || media.identity.assetId !== item.cmsAssetId || image.decorative !== (image.alt === "")
-        || !image.decorative && !image.alt.trim() || [image.alt, image.caption, image.attribution].some(value => value.includes("\0"))) throw invalid();
-    const alt = lineEndings(image.alt), caption = lineEndings(image.caption), attribution = lineEndings(image.attribution);
-    const words = (tag, name, value) => value ? `<${tag} data-fn-${name}="" style="${FN_FIGURE_STYLES.text}">${escapeHtml(value)}</${tag}>` : "";
-    const credit = words("small", "credit", attribution), description = words("span", "caption", caption);
-    const imageTag = `<img src="${escapeHtml(media.originalSource)}" alt="${escapeHtml(alt).replaceAll("\n", "&#10;")}" style="${FN_FIGURE_STYLES.image}">`;
-    const cmsItemId = marked ? upload.mediaBindings[index].cmsItemId : undefined;
-    const marker = marked ? ` data-fn-item-id="${cmsItemId}"` : "";
-    const html = `<figure data-fn-position="${index + 1}"${marker} style="${FN_FIGURE_STYLES.figure}">${imageTag}${description || credit ? `<figcaption>${description}${credit}</figcaption>` : ""}</figure>`;
-    return { ...item, ...(marked && { cmsItemId }), alt, caption: caption || null, attribution: attribution || null, html };
+    if (media.status !== "observed" || media.identity.assetId !== item.cmsAssetId || image.decorative && image.alt !== ""
+        || !marked && !image.decorative && !image.alt.trim()
+        || [image.alt, image.caption, image.attribution].some(value => value.includes("\0"))) throw invalid();
+    return { ...item, ...renderFigure(image, index, media.originalSource, marked ? upload.mediaBindings[index].cmsItemId : undefined) };
   });
-  const html = `<div data-fn-art-gallery="1" style="${FN_FIGURE_STYLES.grid}">\n${figures.map(figure => figure.html).join("\n")}\n</div>`;
-  if (Buffer.byteLength(html, "utf8") > 380_000) throw invalid();
-  return { blockId: upload.blockId, html, figures };
+  const overview = plan ? pageOverviewMarker(plan.structure) : null;
+  const html = renderGallery(figures, overview);
+  return { blockId: upload.blockId, html, figures, ...(overview && { overview }) };
 }
 
 /** Bind visible image order to the managed upload results and the corresponding plan positions. */
-export function createSquarespaceGalleryReadback(slots, upload) {
+export function createSquarespaceGalleryReadback(slots, upload, plan) {
   const planned = slots.find(slot => slot.type === "gallery").items;
   if (upload?.layout === "figures") {
-    const gallery = prepareSquarespaceFigureGallery(planned, upload);
+    const gallery = prepareSquarespaceFigureGallery(planned, upload, plan);
     return observation => {
       if (observation.reasonCodes.some(reason => reason.startsWith("gallery-")) || observation.galleries.length !== 1) return null;
       const [observed] = observation.galleries;
-      if (observed.blockId !== gallery.blockId || observed.previewImages.length !== gallery.figures.length) return null;
+      if (observed.blockId !== gallery.blockId || observed.previewImages.length !== gallery.figures.length
+          || !isDeepStrictEqual(observed.overview, gallery.overview)) return null;
       if (!gallery.figures.every((figure, index) => {
         const source = observed.previewImages[index], text = source.renderedText;
         return source.status === "observed" && source.identity?.assetId === figure.cmsAssetId && text?.position === index + 1
           && text.alt === figure.alt && text.caption === figure.caption && text.attribution === figure.attribution
-          && text.cmsItemId === figure.cmsItemId;
+          && text.cmsItemId === figure.cmsItemId && Boolean(text.missingAlt) === Boolean(figure.missingAlt);
       })) return null;
       return { status: "rendered-figures-confirmed", blockId: gallery.blockId,
+        ...(observed.overview && { overview: observed.overview }),
         items: gallery.figures.map(({ usageId, cmsAssetId, cmsItemId }, index) => ({
           usageId, cmsAssetId, ...(cmsItemId && observed.previewImages[index].renderedText),
         })) };
     };
   }
+  if (plan?.structure.presentation?.overview) throw invalid();
   const textPlan = planSquarespaceNativeGallery(planned);
   if (!planned.length && upload !== undefined) throw invalid();
   const sectionId = upload?.sectionId;
@@ -333,8 +424,8 @@ export function createSquarespaceGalleryReadback(slots, upload) {
 }
 
 /** Rebuild the figure comparison only from fresh sources in the bound FN library. */
-export function createSquarespaceBoundGalleryReadback(slots, { blockId, mediaBindings }) {
-  if (!mediaBindings.length) return createSquarespaceGalleryReadback(slots);
+export function createSquarespaceBoundGalleryReadback(slots, { blockId, mediaBindings }, plan) {
+  if (!mediaBindings.length) return createSquarespaceGalleryReadback(slots, undefined, plan);
   return observation => {
     if (observation.galleries.length !== 1) return null;
     const [gallery] = observation.galleries;
@@ -347,6 +438,6 @@ export function createSquarespaceBoundGalleryReadback(slots, { blockId, mediaBin
     const figures = { layout: "figures", blockId, mediaBindings: mediaBindings.map((binding, index) => ({
       ...binding, sourceUrl: observed[index].originalSource,
     })) };
-    return createSquarespaceGalleryReadback(slots, figures)(observation);
+    return createSquarespaceGalleryReadback(slots, figures, plan)(observation);
   };
 }

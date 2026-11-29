@@ -1,0 +1,62 @@
+.lightroom-handoff-dialog [hidden] { display: none !important; }
+
+.lightroom-handoff-overview,
+.lightroom-handoff-setup {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+
+.lightroom-handoff-overview { background: var(--surface-muted); }
+.lightroom-handoff-overview h4,
+.lightroom-handoff-setup h4 { margin: 0; }
+
+.lightroom-handoff-overview p,
+.lightroom-handoff-recovery-detail {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.lightroom-handoff-overview label {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0 8px;
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+
+.lightroom-handoff-overview input {
+  min-width: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 4px;
+  background: var(--surface);
+  font: inherit;
+  font-weight: 400;
+}
+
+.lightroom-handoff-overview > button { margin-top: 8px; }
+.lightroom-handoff-setup { margin-top: 12px; }
+.lightroom-handoff-setup summary { cursor: pointer; font-weight: 650; }
+.lightroom-handoff-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin: 12px 0;
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.lightroom-handoff-choice span { display: block; color: var(--text-muted); }
+.lightroom-handoff-legacy {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  margin-bottom: 12px;
+  font-size: 0.8rem;
+}
+
+.lightroom-handoff-actions { flex-wrap: wrap; }

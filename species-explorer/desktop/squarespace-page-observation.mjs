@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isProxy } from "node:util/types";
 import { setTimeout as delay } from "node:timers/promises";
-import { FN_FIGURE_STYLES, FN_MAP_CODE, FN_SPECIES_CODE } from "../page-authoring/templates.mjs";
+import { FN_FIGURE_STYLES, FN_FIGURE_TWO_COLUMNS_REM, FN_MAP_CODE, FN_SPECIES_CODE } from "../page-authoring/templates.mjs";
 import { CMS_MAP_SECTION_ATTRIBUTE, CMS_MAP_SECTION_PREFIX, CMS_MAP_SECTION_SUFFIX } from "../page-authoring/cms-content-steps.mjs";
+import { CMS_GALLERY_LIBRARY_ID, cmsGalleryAssetUrl } from "../page-authoring/cms-gallery-progress.mjs";
 
 const ADMIN = "https://vanilla-gerbil-jwnp.squarespace.com";
-const SITE_LIBRARY = "67556be0338df718ea064210";
+const SITE_LIBRARY = CMS_GALLERY_LIBRARY_ID;
 const COLLECTION = /^[a-f0-9]{24}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const CODE_BLOCK = /^block-(?:[a-f0-9]{20}|[a-f0-9]{24}|yui_3_17_2_1_[0-9]{13}_[0-9]{1,12})$/;
@@ -15,7 +16,7 @@ const FN_CODE = { species: FN_SPECIES_CODE, map: FN_MAP_CODE };
 const CODE_EDITOR_SOURCES = { ...FN_CODE, empty: "", "default-placeholder": SQUARESPACE_DEFAULT_CODE };
 const activeObservations = new WeakMap();
 const LOADING_REASONS = new Set(["preview-frame-unobserved", "preview-frame-loading", "collection-identity-unobserved",
-  "page-main-unobserved", "page-article-unobserved", "editor-content-unqualified"]);
+  "page-main-unobserved", "page-article-unobserved", "editor-content-unqualified", "native-richtext-loading", "gallery-figure-image-loading"]);
 const failure = (code, message, statusCode = 409) => Object.assign(new Error(message), { code, statusCode });
 const fieldsUnobserved = () => ({ alt: "unobserved", caption: "unobserved", attribution: "unobserved", decorative: "unobserved" });
 function pageAddress(value) {
@@ -27,6 +28,7 @@ function pageAddress(value) {
   } catch { return null; }
 }
 const sameAddress = (a, b) => a && b && a.origin === b.origin && a.path === b.path;
+export const squarespaceLibraryImageUrl = cmsGalleryAssetUrl;
 
 /** Only the observed FN library/UUID route and known format transformations establish identity. */
 export function identifySquarespacePageAsset(sourceUrl) {
@@ -60,7 +62,7 @@ export function identifySquarespaceLibraryImageSource(sourceUrl, fileName) {
   if (match?.[1] !== SITE_LIBRARY || !UUID.test(match[2]) || match[3] !== fileName || params.length !== 1
       || params[0][0] !== "content-type" || params[0][1] !== extensions[extension]) return null;
   // The observed Assets thumbnail and v1 URL share the same asset identity.
-  const media = identifySquarespacePageAsset(`${url.origin}/content/v1/${SITE_LIBRARY}/${match[2]}/${fileName}`);
+  const media = identifySquarespacePageAsset(squarespaceLibraryImageUrl(match[2], fileName));
   return media.status === "observed" ? { assetId: media.identity.assetId, sourceUrl: media.originalSource } : null;
 }
 
@@ -85,7 +87,7 @@ export function isSquarespaceEmptyCodeLine(line) {
 
 /** Serialized into the actual top/preview frame. Reads rendered DOM only; never changes focus or state. */
 export function squarespacePageObservationDom({ scope, expectedPageId = null, expectedFluidSectionId, requirePreviewBinding = false,
-  fnCode, figureStyles, mapSectionAttribute, blockId, expectedCode, defaultCode } = {}, isEmptyCodeLine) {
+  fnCode, figureStyles, figureTwoColumnsRem, mapSectionAttribute, blockId, expectedCode, defaultCode } = {}, isEmptyCodeLine) {
   const reasons = [], maxItems = 200, maxBlocks = 1000;
   const rendered = (element, modalBackground = false) => {
     if (!element || !element.getClientRects().length) return false;
@@ -252,6 +254,22 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
   };
   const hasClass = (element, className) => (element.getAttribute("class") || "").split(/\s+/u).includes(className);
   const blockIdPattern = /^block-(?:[a-f0-9]{20}|[a-f0-9]{24}|yui_3_17_2_1_[0-9]{13}_[0-9]{1,12})$/;
+  function clippingBox(element) {
+    const style = getComputedStyle(element);
+    const x = ["hidden", "clip", "auto", "scroll"].includes(style.overflowX);
+    const y = ["hidden", "clip", "auto", "scroll"].includes(style.overflowY);
+    if (!x && !y) return null;
+    const { left, top } = element.getBoundingClientRect();
+    const clipLeft = left + element.clientLeft, clipTop = top + element.clientTop;
+    return { x, y, left: clipLeft, top: clipTop, right: clipLeft + element.clientWidth, bottom: clipTop + element.clientHeight };
+  }
+  const fitsClip = (box, clip) => !clip || ((!clip.x || box.left >= clip.left - 1 && box.right <= clip.right + 1)
+    && (!clip.y || box.top >= clip.top - 1 && box.bottom <= clip.bottom + 1));
+  function renderedLines(element) {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return [...range.getClientRects()].filter(line => line.right > line.left && line.bottom > line.top);
+  }
   function observeFluidOrder() {
     if (!/^[a-f0-9]{24}$/.test(expectedFluidSectionId)) return null;
     const sections = [...document.querySelectorAll(`section[data-section-id="${expectedFluidSectionId}"]`)];
@@ -277,27 +295,42 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
       if (![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)
           || rect.left < left || rect.right > right || rect.left >= rect.right
           || rect.top < previousBottom || rect.bottom > bottom || rect.top >= rect.bottom) return null;
-      // The grid box can end above a wrapped heading's final line. Reserve the
-      // rendered line's space as well when checking the following block.
-      const headings = [...block.querySelectorAll("h1,h2,h3,h4,h5,h6")].filter(heading => heading.textContent.trim());
-      if (headings.length > maxBlocks) return null;
-      const headingBounds = [];
+      // The visible content can grow beyond the initially placed grid box.
+      const textSelector = "h1,h2,h3,h4,h5,h6,p,li";
+      const textElements = [...block.querySelectorAll(textSelector)].filter(element => element.textContent.trim()
+        && !(element.tagName === "LI" && element.querySelector(textSelector)));
+      // Check the gallery's outer bounds here. Its figures and captions are verified separately.
+      const galleryRoot = '[data-fn-art-gallery="1"]';
+      const media = [...block.querySelectorAll(`img,video,${galleryRoot}`)].filter(element => {
+        const gallery = element.closest(galleryRoot);
+        return visible(element) && (!gallery || gallery === element);
+      });
+      if (textElements.length + media.length > maxBlocks) return null;
+      const contentBounds = [];
       let contentBottom = rect.bottom;
-      for (const heading of headings) {
-        if (!visible(heading)) return null;
-        const range = document.createRange();
-        range.selectNodeContents(heading);
-        const lines = [...range.getClientRects()].filter(line => line.right > line.left && line.bottom > line.top);
-        if (!lines.length) return null;
-        for (const line of lines) {
-          if (![line.left, line.top, line.right, line.bottom].every(Number.isFinite)
-              || line.left < left || line.right > right || line.bottom > bottom) return null;
-          contentBottom = Math.max(contentBottom, line.bottom);
-          headingBounds.push([line.left - left, line.top - top, line.right - left, line.bottom - top]);
+      for (const element of [...textElements, ...media]) {
+        if (!visible(element)) return null;
+        const isGallery = element.getAttribute("data-fn-art-gallery") === "1";
+        const measured = isGallery || ["IMG", "VIDEO"].includes(element.tagName.toUpperCase());
+        const boxes = measured ? [element.getBoundingClientRect()] : renderedLines(element);
+        if (!boxes.length) return null;
+        const clips = [];
+        for (let parent = isGallery ? element.parentElement : element; parent; parent = parent.parentElement) {
+          const clip = clippingBox(parent);
+          if (clip) clips.push(clip);
+          if (parent === section) break;
+        }
+        for (const box of boxes) {
+          if (contentBounds.length >= 5000 || !box || ![box.left, box.top, box.right, box.bottom].every(Number.isFinite)
+              || box.right <= box.left || box.bottom <= box.top
+              || box.left < left - 1 || box.top < top - 1 || box.right > right + 1 || box.bottom > bottom + 1
+              || !clips.every(clip => fitsClip(box, clip))) return null;
+          contentBottom = Math.max(contentBottom, box.bottom);
+          contentBounds.push([box.left - left, box.top - top, box.right - left, box.bottom - top]);
         }
       }
       ids.add(id);
-      bounds.push([rect.left - left, rect.top - top, rect.right - left, rect.bottom - top, headingBounds]);
+      bounds.push([rect.left - left, rect.top - top, rect.right - left, rect.bottom - top, contentBounds]);
       previousBottom = contentBottom;
     }
     const allBlocks = [...document.querySelectorAll('[id^="block-"]')];
@@ -307,16 +340,24 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
   }
   const fluid = expectedFluidSectionId === undefined ? undefined : observeFluidOrder();
   if (fluid === null) return { page, status: "unknown", reasonCodes: ["fluid-visual-order-unqualified"] };
+  const nativeFluidBlockId = /^block-yui_3_17_2_1_[0-9]{13}_[0-9]{1,12}$/;
+  function isBoundSavedFluidBlock(container) {
+    const id = container?.getAttribute("id");
+    return scope === "frame" && nativeFluidBlockId.test(id || "") && container.getAttribute("data-block-type") === "1337"
+      && fluid?.fluidVisualOrder.includes(id) === true && container.closest(".fe-block")?.getAttribute("role") === null;
+  }
   function hasBoundYuiGridCell(container) {
     const id = container.getAttribute("id");
-    if (!/^block-yui_3_17_2_1_[0-9]{13}_[0-9]{1,12}$/.test(id || "")) return false;
+    if (!nativeFluidBlockId.test(id || "")) return false;
     for (let parent = container.parentElement, depth = 0; parent && parent !== article && depth < 100; parent = parent.parentElement, depth++) {
       if (parent.getAttribute("role") !== "gridcell") continue;
       const cellId = id.slice(6);
       const cells = document.querySelectorAll(`[role="gridcell"][data-block-id="${cellId}"]`);
       return cells.length === 1 && cells[0] === parent && visible(parent);
     }
-    return false;
+    // The saved preview lacks editor gridcell attributes. Its verified Fluid
+    // section still binds the same persisted block ID and DOM position.
+    return isBoundSavedFluidBlock(container);
   }
   const hasBlockKind = (container, kind, definition) => hasClass(container, `sqs-block-${definition}`)
     && container.getAttribute("data-definition-name") === `website.components.${definition}`
@@ -379,10 +420,30 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
   }
   function renderedFnModule(wrapper) {
     const markup = wrapper?.innerHTML;
-    if (!fnCode) return null;
-    if (typeof markup !== "string" || markup.length > 1024) return null;
+    if (!fnCode || typeof markup !== "string") return null;
     if (markup.trim() === fnCode.species) return "species";
     if (markup.trim() === fnCode.map) return "map";
+    // The live FN scripts populate the containers after reopening. Identify the
+    // rendered module here. The native Code dialog still supplies the exact source.
+    if (wrapper.children.length !== 1) return null;
+    const [output] = wrapper.children;
+    const classes = (output.getAttribute("class") || "").split(/\s+/u).filter(Boolean);
+    if (output.tagName !== "DIV" || output.getAttribute("id") !== "species-output"
+        || output.getAttributeNames().some(name => !["id", "class"].includes(name))
+        || classes.some(name => !["species-output--has-sound", "species-output--has-portrait"].includes(name))) return null;
+    const slots = ["species-info", "species-taxonomy", "species-status", "species-sound"];
+    if (output.children.length === slots.length + 1) slots.push("species-portrait");
+    if (output.children.length !== slots.length
+        || ![wrapper, output].every(node => [...node.childNodes].every(child => child.nodeType === 1
+          || child.nodeType === 3 && !child.nodeValue.trim()))) return null;
+    for (const [index, child] of [...output.children].entries()) {
+      const id = slots[index];
+      const attributes = id === "species-portrait" ? ["id", "hidden"] : ["id"];
+      if (child.tagName !== "DIV" || child.getAttribute("id") !== id
+          || child.getAttributeNames().some(name => !attributes.includes(name))
+          || document.querySelectorAll(`[id="${id}"]`).length !== 1) return null;
+    }
+    if (document.querySelectorAll('[id="species-output"]').length === 1) return "species";
     return null;
   }
   function renderedMapElements(wrapper) {
@@ -401,7 +462,7 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
     const elements = children.map(semantic);
     return elements.every(Boolean) ? elements : null;
   }
-  const galleries = [];
+  const galleries = [], figureVisualBounds = [];
   const sourceUrl = image => boundedText(image.currentSrc || image.getAttribute("src") || "", 4096);
   function figureGallery(wrapper) {
     const roots = wrapper?.querySelectorAll('[data-fn-art-gallery="1"]') || [];
@@ -412,23 +473,40 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
     const styled = (element, key, names) => exactAttributes(element, [...names, "style"])
       && element.getAttribute("style") === figureStyles[key];
     const structureOnly = element => [...element.childNodes].every(node => node.nodeType === 1 || node.nodeType === 3 && !node.nodeValue.trim());
-    if (!figureStyles || roots.length !== 1 || root.tagName !== "DIV" || root.parentElement !== wrapper || wrapper.children.length !== 1
+    const figures = [...root.children];
+    if (!figureStyles || roots.length !== 1 || root.tagName !== "DIV" || root.parentElement !== wrapper
+        || wrapper.children[0] !== root || wrapper.children.length > 2
         || !styled(root, "grid", ["data-fn-art-gallery"])
-        || !structureOnly(wrapper) || !structureOnly(root) || !visible(root) || root.children.length === 0 || root.children.length > maxItems) return null;
-    const marked = root.children[0].getAttribute("data-fn-item-id") !== null;
+        || !structureOnly(wrapper) || !structureOnly(root) || !visible(root) || figures.length === 0 || figures.length > maxItems) return null;
+    let overview;
+    if (wrapper.children.length === 2) {
+      const marker = wrapper.children[1];
+      const attributes = ["hidden", "data-fn-region-card", "data-region", "data-species-path", "data-title", "data-image-index", "data-focus-x", "data-focus-y"];
+      if (marker.tagName !== "DIV" || marker.children.length || visible(marker)
+          || !exactAttributes(marker, attributes) || marker.getAttribute("data-fn-region-card") !== "1") return null;
+      const region = boundedText(marker.getAttribute("data-region"), 500), path = boundedText(marker.getAttribute("data-species-path"), 500);
+      const title = boundedText(marker.getAttribute("data-title"), 300), text = boundedText(marker.textContent, 1500);
+      if (attributes.slice(-3).some(name => !marker.getAttribute(name).trim())) return null;
+      const imageIndex = Number(marker.getAttribute("data-image-index")), x = Number(marker.getAttribute("data-focus-x")), y = Number(marker.getAttribute("data-focus-y"));
+      if (!region || !path || !title?.trim() || !text?.trim() || !Number.isInteger(imageIndex) || imageIndex < 0 || imageIndex >= figures.length
+          || ![x,y].every(point => Number.isFinite(point) && point >= 0 && point <= 1)) return null;
+      overview = { region, path, title, imageIndex, x, y, text };
+    }
+    const marked = figures[0].getAttribute("data-fn-item-id") !== null;
     const figureAttributes = marked ? ["data-fn-position", "data-fn-item-id"] : ["data-fn-position"];
     const itemIds = new Set(), images = [];
-    for (const [index, figure] of [...root.children].entries()) {
+    for (const [index, figure] of figures.entries()) {
       const [image, figcaption] = figure.children;
+      const missingAlt = marked && image?.getAttribute("alt") === null;
       if (figure.tagName !== "FIGURE" || figure.getAttribute("data-fn-position") !== String(index + 1) || !visible(figure)
           || !styled(figure, "figure", figureAttributes) || figure.children.length > 2 || !structureOnly(figure)
-          || image?.tagName !== "IMG" || !visible(image) || !styled(image, "image", ["src", "alt"])) return null;
+          || image?.tagName !== "IMG" || !visible(image) || !styled(image, "image", missingAlt ? ["src"] : ["src", "alt"])) return null;
       const cmsItemId = figure.getAttribute("data-fn-item-id");
       if (marked) {
         if (!/^fn-figure-[a-f0-9]{24}$/.test(cmsItemId) || itemIds.has(cmsItemId)) return null;
         itemIds.add(cmsItemId);
       }
-      const alt = boundedText(image.getAttribute("alt"), 3000);
+      const alt = missingAlt ? "" : boundedText(image.getAttribute("alt"), 3000);
       if (alt === null) return null;
       let caption = null, attribution = null;
       if (figcaption) {
@@ -446,9 +524,70 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
         }
       }
       images.push({ sourceUrl: sourceUrl(image), renderedText: { alt, caption, attribution, position: index + 1,
+        ...(missingAlt && { missingAlt: true }),
         ...(marked ? { cmsItemId } : {}) } });
     }
-    return images;
+    return { images, overview };
+  }
+  function observeFigureLayout(gallery) {
+    if (!fluid) return {};
+    const section = article.querySelector(`section[data-section-id="${expectedFluidSectionId}"]`);
+    const grid = section?.querySelector(".fluid-engine");
+    if (!grid || !grid.contains(gallery)) return { reason: "gallery-figure-width-unqualified" };
+    const rem = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+    const gridWidth = grid.getBoundingClientRect().width;
+    const galleryBox = gallery.getBoundingClientRect();
+    const figures = [...gallery.children];
+    const twoColumns = figureTwoColumnsRem * rem;
+    const savedPreview = isBoundSavedFluidBlock(gallery.closest('[id^="block-"]'));
+    const columnsFit = galleryBox.width >= twoColumns;
+    if (![twoColumns, gridWidth, galleryBox.width].every(value => Number.isFinite(value) && value > 0)
+        || !savedPreview && figures.length > 1 && gridWidth >= twoColumns && !columnsFit) {
+      return { reason: "gallery-figure-width-unqualified" };
+    }
+    const clips = [];
+    for (let parent = gallery; parent; parent = parent.parentElement) {
+      const clip = clippingBox(parent);
+      if (clip) clips.push(clip);
+      if (parent === section) break;
+    }
+    const validBox = box => box && [box.left, box.right, box.top, box.bottom].every(Number.isFinite)
+      && box.width > 0 && box.bottom > box.top && box.left >= galleryBox.left - 1 && box.right <= galleryBox.right + 1
+      && box.top >= galleryBox.top - 1 && box.bottom <= galleryBox.bottom + 1;
+    const bounds = [];
+    let rowTop, rowBottom, previous;
+    for (const [index, figure] of figures.entries()) {
+      const [image, caption] = figure.children;
+      if (!image.complete) return { reason: "gallery-figure-image-loading" };
+      if (!(image.naturalWidth > 0)) return { reason: "gallery-figure-image-unavailable" };
+      const box = figure.getBoundingClientRect();
+      const fields = [...(caption?.children || [])];
+      const imageBox = image.getBoundingClientRect();
+      const textBoxes = fields.flatMap(field => {
+        const lines = renderedLines(field);
+        if (!lines.length) return [];
+        const clip = clippingBox(field);
+        return [field.getBoundingClientRect(), ...lines.map(line => fitsClip(line, clip) ? line : null)];
+      });
+      const boxes = [box, imageBox, ...textBoxes];
+      const figureClip = clippingBox(figure), captionClip = caption && clippingBox(caption);
+      if (textBoxes.length < 2 * fields.length || !boxes.every(bounds => validBox(bounds) && clips.every(clip => fitsClip(bounds, clip)))
+          || ![imageBox, ...textBoxes].every(bounds => fitsClip(bounds, figureClip))
+          || !textBoxes.every(bounds => fitsClip(bounds, captionClip))) return { reason: "gallery-figure-content-clipped" };
+      if (index === 0 || Math.abs(box.top - rowTop) > 1) {
+        if (index === 1 && columnsFit) return { reason: "gallery-figure-columns-unqualified" };
+        if (index > 0 && box.top < rowBottom - 1) return { reason: "gallery-figure-order-unqualified" };
+        rowTop = box.top;
+        rowBottom = box.bottom;
+      } else {
+        if (!columnsFit || box.left < previous.right - 1) return { reason: "gallery-figure-order-unqualified" };
+        rowBottom = Math.max(rowBottom, box.bottom);
+      }
+      previous = box;
+      bounds.push(boxes.map(({ left, top, right, bottom }) =>
+        [left - galleryBox.left, top - galleryBox.top, right - galleryBox.left, bottom - galleryBox.top]));
+    }
+    return { bounds };
   }
   for (const container of containers) {
     const cmsBlockId = container.getAttribute("id"), editors = [...container.querySelectorAll('[contenteditable="true"][role="textbox"]')].filter(visible);
@@ -467,11 +606,18 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
     if (module) { observedOrder.set(container, { kind: module, id: cmsBlockId, ...(mapElements && { mapElements }) }); continue; }
     if (figureImages !== undefined) {
       if (!figureImages) { reasons.push("gallery-figure-markup-unqualified"); continue; }
-      galleries.push({ blockId: cmsBlockId, previewImages: figureImages, previewImageCount: figureImages.length, emptyGalleryVerified: false });
+      const layout = observeFigureLayout(codeWrapper.querySelector('[data-fn-art-gallery="1"]'));
+      if (layout.reason) { reasons.push(layout.reason); continue; }
+      if (layout.bounds) figureVisualBounds.push(layout.bounds);
+      galleries.push({ blockId: cmsBlockId, previewImages: figureImages.images, previewImageCount: figureImages.images.length, emptyGalleryVerified: false,
+        ...(figureImages.overview && { overview: figureImages.overview }) });
       observedOrder.set(container, { kind: "gallery", id: cmsBlockId });
       continue;
     }
-    if (!content) { reasons.push(editors.length > 1 ? "text-editor-ambiguous" : "block-editor-type-unobserved"); continue; }
+    if (!content) {
+      reasons.push(editors.length > 1 ? "text-editor-ambiguous" : gridText ? "native-richtext-loading" : "block-editor-type-unobserved");
+      continue;
+    }
     const blocks = [];
     for (const child of [...content.childNodes]) {
       if (child.nodeType === 3 && !child.nodeValue?.trim()) continue;
@@ -516,6 +662,7 @@ export function squarespacePageObservationDom({ scope, expectedPageId = null, ex
   return { scope: "frame", status: textBlocks.length || galleries.length ? "partial" : "unsupported", page, textBlocks, galleries,
     contentOrder: contents.map(element => observedOrder.get(element) || { kind: "unqualified" }),
     ...fluid,
+    ...(figureVisualBounds.length && { figureVisualBounds }),
     reasonCodes: [...new Set(reasons.length ? reasons : !textBlocks.length && !galleries.length ? ["editor-content-unqualified"] : [])] };
 }
 
@@ -622,7 +769,8 @@ export async function readSquarespacePageObservation(webContents, options = {}) 
     }
     if (candidates.length !== 1) return baseResult(["direct-preview-frame-unqualified"]);
     const frame = candidates[0], frameRequest = { scope: view === "editor-layout" ? view : "frame", expectedPageId: expectedPageId || null,
-      fnCode: FN_CODE, figureStyles: FN_FIGURE_STYLES, mapSectionAttribute: CMS_MAP_SECTION_ATTRIBUTE, expectedFluidSectionId,
+      fnCode: FN_CODE, figureStyles: FN_FIGURE_STYLES, figureTwoColumnsRem: FN_FIGURE_TWO_COLUMNS_REM,
+      mapSectionAttribute: CMS_MAP_SECTION_ATTRIBUTE, expectedFluidSectionId,
       defaultCode: SQUARESPACE_DEFAULT_CODE };
     const raw = await read(frame, frameRequest); checkAbort();
     if (raw?.status === "unknown" || !COLLECTION.test(raw?.page?.id || "") || expectedPageId && raw.page.id !== expectedPageId) return baseResult(raw?.reasonCodes || ["collection-identity-unobserved"]);

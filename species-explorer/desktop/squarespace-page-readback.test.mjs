@@ -1,19 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import vm from "node:vm";
 import { cmsTextStepElements, createCmsContentSteps } from "../page-authoring/cms-content-steps.mjs";
 import { createCmsReadbackExpectation, verifyCmsReadbackProof } from "../page-authoring/cms-readback.mjs";
 import { composePage } from "../page-authoring/compose.mjs";
 import { sha256 } from "../page-authoring/contract.mjs";
 import { initialDocument, normalizeSpeciesSnapshot } from "../page-authoring/model.mjs";
 import { createSquarespacePageReadback } from "./squarespace-page-readback.mjs";
+import { bindSquarespaceHero, confirmSquarespaceHero, squarespaceHeroControlsDom, squarespaceHeroPreviewDom } from "./squarespace-page-hero.mjs";
 
 const PLAN_HASH = "a".repeat(64);
 const ASSET_ID = "96379ea8-ec7f-45b3-bbbe-0b1f70c6357e";
 const OBSERVATION_ID = "fb85b1de-a3e3-4083-8144-4b26c2dc652e";
 const PAGE_ID = "6ae89f789cf13b0c388e4ccf";
 const invalid = { code: "SQUARESPACE_PAGE_READBACK_UNCONFIRMED", statusCode: 409 };
+const HERO_SOURCE = `https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/${ASSET_ID}/foto.webp`;
 
-function fixture({ images = true, longIntroduction = false } = {}) {
+function fixture({ images = true, longIntroduction = false, missingAlt = false } = {}) {
   const species = normalizeSpeciesSnapshot({ slug: "pruefart", commonName: "Prüfart", scientificName: "Testus figura", taxonomy: [], general: [],
     status: "", revision: "species-a", dataSha256: "a".repeat(64), runtimeReady: false,
     normalAssets: { portrait: null, map: null, sound: null, credits: null, spectrogram: null },
@@ -31,7 +34,7 @@ function fixture({ images = true, longIntroduction = false } = {}) {
     document.galleryRequested = true;
     const asset = { id: "lokales-original", projectId: "project-cms", sha256: "c".repeat(64), bytes: 120, mimeType: "image/png", attribution: "Foto FN" };
     document.images = [1, 2].map(number => ({ id: `bildverwendung-${number}`, assetId: asset.id,
-      alt: "", decorative: true, caption: "Am Fluss", asset: { ...asset } }));
+      alt: "", decorative: !(missingAlt && number === 1), caption: "Am Fluss", asset: { ...asset } }));
   }
   const { structure } = composePage({ id: "pruefentwurf", revision: PLAN_HASH, document }, new Map());
   const expectation = createCmsReadbackExpectation(document, structure);
@@ -52,7 +55,7 @@ function fixture({ images = true, longIntroduction = false } = {}) {
   }));
   const gallery = images ? { status: "rendered-figures-confirmed", blockId: contentOrder.find(block => block.kind === "gallery").id,
     items: mediaBindings.map(({ usageId, cmsAssetId, cmsItemId }, index) => ({ usageId, cmsAssetId, cmsItemId, position: index + 1,
-      alt: "", caption: "Am Fluss", attribution: "Foto FN" })),
+      alt: "", caption: "Am Fluss", attribution: "Foto FN", ...(missingAlt && index === 0 && { missingAlt: true }) })),
   } : { status: "no-gallery-planned" };
   const saved = { observationId: OBSERVATION_ID, pageId: PAGE_ID, path: structure.path, savedTextConfirmed: true, reopened: true, disabledConfirmed: true,
     settings: { title: structure.title, navigationTitle: structure.title, slug: structure.path.slice(1), enabled: false, saveAvailable: false },
@@ -88,6 +91,15 @@ test("Die Quittung gruppiert beobachtete Textblöcke und Quellen neu und bindet 
   verify(f, proof);
   proof.readback.blocks[1].blocks[0].text = "Nicht mehr dieselbe Fassung";
   assert.deepEqual(f.saved, snapshot);
+});
+
+test("Die Quittung unterscheidet bestätigten fehlenden Alternativtext von einem dekorativen Bild", () => {
+  const f = fixture({ missingAlt: true });
+  const proof = createSquarespacePageReadback(f.plan, f.saved);
+  assert.deepEqual(proof.readback.blocks.find(block => block.type === "gallery").items.map(item => item.decorative), [false, true]);
+  verify(f, proof);
+  delete f.saved.gallery.items[0].missingAlt;
+  assert.throws(() => createSquarespacePageReadback(f.plan, f.saved), invalid);
 });
 
 test("Abweichende Seiteneinstellungen, Textdaten, Reihenfolge oder CMS-Blockkennungen verweigern die Quittung", () => {
@@ -153,4 +165,78 @@ test("Ein nachweislich nicht vorhandener Galerieblock ergibt den leeren Planslot
     mutate(saved);
     assert.throws(() => createSquarespacePageReadback(f.plan, saved), invalid);
   }
+});
+
+test("Das Titelbild braucht dieselbe hochgeladene Datei und denselben Bildfokus in der wieder geöffneten Artseite", () => {
+  const { plan, saved } = fixture();
+  const { usageId, assetId, sha256, bytes, mimeType } = saved.mediaBindings[0];
+  plan.structure.presentation = { hero: { imageId: usageId, assetId, sha256, bytes, mimeType, x: 0.3, y: 0.6 }, overview: null };
+  const binding = bindSquarespaceHero(plan, saved.mediaBindings);
+  assert.equal(binding.cmsAssetId, ASSET_ID);
+  for (const update of [
+    { sourceUrl: HERO_SOURCE.replace(ASSET_ID, OBSERVATION_ID) }, { y: 0.59 }, { x: -0.1 }, { x: Infinity },
+  ]) {
+    assert.equal(confirmSquarespaceHero(binding, { sourceUrl: HERO_SOURCE, x: 0.3, y: 0.6, ...update }), null);
+  }
+  assert.throws(() => createSquarespacePageReadback(plan, saved), invalid);
+  saved.hero = confirmSquarespaceHero(binding, { sourceUrl: HERO_SOURCE, x: 0.304, y: 0.597 });
+  assert.deepEqual(createSquarespacePageReadback(plan, saved).readback.hero, { cmsAssetId: ASSET_ID, x: 0.304, y: 0.597 });
+  saved.mediaBindings[0].sha256 = "f".repeat(64);
+  assert.throws(() => createSquarespacePageReadback(plan, saved), invalid);
+});
+
+test("Der native Hintergrund wird nur im eigenen ersten Abschnitt vor dem erwarteten Inhaltsabschnitt gelesen", () => {
+  const heroId = "0".repeat(24), contentId = "1".repeat(24);
+  function observe({ first = heroId, second = contentId, observedId = PAGE_ID, focal = "0.304,0.597", hasBlock = false, backgroundOwnsImage = true } = {}) {
+    const image = { getAttribute: name => ({ "data-image": HERO_SOURCE, "data-image-focal-point": focal })[name] };
+    const background = { contains: node => backgroundOwnsImage && node === image };
+    const hero = { getAttribute: name => ({ "data-section-id": first, "data-sqsp-section": "fluid-engine" })[name],
+      contains: () => false, querySelector: () => hasBlock ? {} : null,
+      querySelectorAll: selector => selector === "img" ? [image] : [background] };
+    const content = { getAttribute: () => second };
+    const article = { querySelectorAll: () => [hero, content] };
+    const result = vm.runInNewContext(`(${squarespaceHeroPreviewDom.toString()})(payload)`, {
+      document: { body: { id: `collection-${observedId}` }, querySelectorAll: () => [article] },
+      payload: { pageId: PAGE_ID, heroSectionId: heroId, contentSectionId: contentId },
+    });
+    return structuredClone(result);
+  }
+  assert.deepEqual(observe(), { status: "observed", sourceUrl: HERO_SOURCE, x: 0.304, y: 0.597 });
+  for (const options of [
+    { first: contentId, second: heroId }, { observedId: heroId }, { hasBlock: true }, { focal: "100,300" }, { backgroundOwnsImage: false },
+  ]) assert.equal(observe(options), null);
+});
+
+test("Der Bildauswahldialog akzeptiert nur den gebundenen Abschnitt und das bestätigte Bibliotheksbild", () => {
+  const admin = "https://vanilla-gerbil-jwnp.squarespace.com/config/pages";
+  const pageUrl = "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/pruefart";
+  const sectionId = "0".repeat(24);
+  const panelKey = "settings-current";
+  function locate({ operation, requestedPanel = panelKey, panelSection = sectionId, src = HERO_SOURCE, selected = false, overlaid = false }) {
+    const node = (attrs = {}) => ({
+      getAttribute: name => attrs[name] ?? null, getClientRects: () => [{}], matches: () => false, closest: () => null,
+      contains: item => item === attrs.element, getBoundingClientRect: () => ({ left: 10, right: 50, top: 20, bottom: 60 }),
+    });
+    const tab = node({ "aria-label": "Hintergrund" });
+    const photo = { ...node(), src };
+    const card = { ...node({ "aria-selected": String(selected), element: photo }), querySelectorAll: selector => selector === "img" ? [photo] : [] };
+    const panel = { ...node({ id: panelKey }), closest: () => node({ "data-section-id": panelSection }), querySelectorAll: () => [tab] };
+    const insert = node({ "aria-label": "Einfügen" });
+    insert.contains = item => item === insert;
+    const library = { ...node({ id: "library" }), querySelectorAll: selector => selector === '[data-test="asset-item"]' ? [card] : [insert] };
+    const document = { URL: admin, documentElement: { clientWidth: 800, clientHeight: 600 },
+      elementFromPoint: () => overlaid ? null : selected ? insert : photo,
+      querySelectorAll: selector => selector.startsWith("iframe") ? [{ ...node(), src: pageUrl }] : [panel, library] };
+    return structuredClone(vm.runInNewContext(`(${squarespaceHeroControlsDom.toString()})(payload)`, {
+      document, URL, performance: { timeOrigin: 1000 }, getComputedStyle: () => ({ opacity: 1 }),
+      payload: { operation, pageUrl, sectionId, epoch: 1000, cmsAssetId: ASSET_ID, panelKey: requestedPanel },
+    }));
+  }
+  const target = { point: { x: 30, y: 40 }, viewport: { width: 800, height: 600 }, epoch: 1000 };
+  assert.deepEqual(locate({ operation: "select-asset" }), target);
+  assert.deepEqual(locate({ operation: "apply-asset", selected: true }), target);
+  for (const options of [
+    { requestedPanel: "settings-previous" }, { panelSection: "1".repeat(24) }, { src: HERO_SOURCE.replace(ASSET_ID, OBSERVATION_ID) },
+    { src: HERO_SOURCE.replace("67556be0338df718ea064210", "5".repeat(24)) }, { overlaid: true }, { selected: true },
+  ]) assert.equal(locate({ operation: "select-asset", ...options }), null);
 });

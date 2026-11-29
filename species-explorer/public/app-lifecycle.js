@@ -74,7 +74,7 @@
     }
 
     function setupEditingMode() {
-      elements.editModeToggle.addEventListener("click", () => applyEditingMode(!state.editMode));
+      elements.editModeToggle.addEventListener("click", () => { if (!state.rubricDraft) applyEditingMode(!state.editMode); });
       applyEditingMode(false);
     }
 
@@ -99,6 +99,7 @@
     }
 
     async function loadData({ reload = false } = {}) {
+      if (state.rubricDraft) { state.pendingRevisionReload = true; return null; }
       const ticket = ++loadTicket, workspace = state.workspace || "local", epoch = state.workspaceEpoch || 0;
       const dialogWasOpen = hasOpenDialog();
       state.dataLoading = true;
@@ -112,7 +113,7 @@
           failureMessage: "Lokale Daten konnten nicht geladen werden.",
         });
         if (ticket !== loadTicket || workspace !== (state.workspace || "local") || epoch !== (state.workspaceEpoch || 0)) return null;
-        if (!dialogWasOpen && hasOpenDialog()) {
+        if (state.rubricDraft || !dialogWasOpen && hasOpenDialog()) {
           state.pendingRevisionReload = true;
           return null;
         }
@@ -142,13 +143,13 @@
           }
         } else {
           elements.detailPanel.innerHTML = `<div class="empty-state"><h2>Keine Art ausgewählt</h2><p>${workspace === "shared-project"
-            ? "Der gemeinsame Bestand enthält noch keine vollständig eingerichtete Art. Die Projektverbindung und die vorbereitete Anfangsübernahme findest du unter Gemeinsames Projekt."
+            ? "Der Artbestand enthält noch keine vollständig eingerichtete Art. Prüfe die Anmeldung unter Einstellungen → Projektverbindung."
             : "Keine Art im ausgewählten Bestand vorhanden."}</p></div>`;
         }
         return snapshot;
       } catch (error) {
         if (ticket !== loadTicket || workspace !== (state.workspace || "local") || epoch !== (state.workspaceEpoch || 0)) return null;
-        if (!dialogWasOpen && hasOpenDialog()) {
+        if (state.rubricDraft || !dialogWasOpen && hasOpenDialog()) {
           state.pendingRevisionReload = true;
           return null;
         }
@@ -180,7 +181,7 @@
         const current = await fetchRevision();
         if (!current) return;
         if (state.dataRevision && current.revision !== state.dataRevision && !state.dataLoading) {
-          if (hasOpenDialog()) {
+          if (state.rubricDraft || hasOpenDialog()) {
             state.pendingRevisionReload = true;
           } else {
             await loadData();

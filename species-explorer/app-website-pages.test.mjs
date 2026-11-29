@@ -31,6 +31,7 @@ test("FN-Artseite als sichere neue Registerkarte, genauer Slug und belegte mehre
 test("Fehlende öffentliche Seite bekommt Hinweis; Quellenfehler oder laufende Prüfung bedeuten nicht fehlend", () => {
   assert.equal(api.pagePresentation("newbird", ready("jynxtorquilla")).status, "missing");
   assert.match(api.renderWebsiteHint("newbird", ready(), { escapeHtml }), /automatisch verknüpft/);
+  assert.doesNotMatch(api.renderWebsiteStatus("newbird", ready(), { escapeHtml }), /nicht veröffentlicht/);
   for (const snapshot of [null, { status: "checking", pages: [] }, { status: "unknown", pages: [] },
     { status: "unavailable", pages: [] }]) {
     assert.notEqual(api.pagePresentation("newbird", snapshot).status, "missing");
@@ -97,6 +98,51 @@ test("Neue Veröffentlichung erscheint nach erneuter Prüfung ohne Linkeingabe o
   h.controller.stop();
 });
 
+test("Umbenannte gemeinsame Art behält ihre Auswahl und bevorzugt die neu bestätigte Website-Adresse", async () => {
+  let snapshot = ready("oldpublic");
+  snapshot.pages.push({ slug: "oldpublic", url: href("oldpublic", "island") });
+  const h = fixture(async () => snapshot);
+  h.state.species[0] = { id: "jynxtorquilla", slug: "newpublic", source: "shared-project",
+    editorial: { websiteUrl: href("oldpublic") }, germanName: "Testart", iucn: {} };
+  await h.controller.start();
+  assert.match(h.slot.innerHTML, new RegExp(href("oldpublic")));
+  assert.doesNotMatch(h.slot.innerHTML, /island/);
+  assert.equal(h.hint.hidden, true);
+  assert.equal(h.slot.dataset.speciesWebsite, "jynxtorquilla");
+  snapshot = ready("oldpublic", "newpublic");
+  await h.controller.refresh({ refresh: true });
+  assert.match(h.slot.innerHTML, new RegExp(href("newpublic")));
+  assert.doesNotMatch(h.slot.innerHTML, /oldpublic/);
+  assert.equal(h.hint.hidden, true);
+  assert.equal(h.slot.dataset.speciesWebsite, "jynxtorquilla");
+  assert.equal(context.SpeciesExplorerFilters.filterSpecies([h.state.species[0]],
+    { flag: "website-missing", websitePagesSnapshot: snapshot }).length, 0);
+  assert.match(h.elements.websitePagesSummary.textContent, /für 1 Art noch kein bestätigter Link/);
+  h.controller.stop();
+});
+
+test("Beim Bestandswechsel erscheint der regional belegte Link der gemeinsamen neuen Art", async () => {
+  const urls = [];
+  let unblock;
+  const initialHeld = new Promise(resolve => { unblock = resolve; });
+  const h = fixture(async url => {
+    urls.push(url);
+    if (!url.includes("workspace=shared-project")) { await initialHeld; return ready("newbird"); }
+    return { ...ready("newbird"), pages: [{ slug: "pantheraleo", url: href("pantheraleo", "afrika") }] };
+  });
+  const loading = h.controller.start();
+  h.state.workspace = "shared-project";
+  h.state.species = [{ id: "jynxtorquilla", slug: "pantheraleo", source: "shared-project" }];
+  h.controller.workspaceChanged();
+  unblock();
+  await loading;
+  await new Promise(setImmediate);
+  assert.deepEqual(urls, ["/api/website/species-pages", "/api/website/species-pages?workspace=shared-project"]);
+  assert.match(h.slot.innerHTML, /\/wildlife\/afrika\/pantheraleo/);
+  assert.equal(h.hint.hidden, true);
+  h.controller.stop();
+});
+
 test("Späte Antwort aktualisiert die inzwischen ausgewählte Art und liest keine alte Auswahl zurück", async () => {
   let resolve;
   const h = fixture(() => new Promise((done) => { resolve = done; }));
@@ -138,4 +184,24 @@ test("Nicht verfügbare Websiteantwort erhält bestätigte Links bis zu einer ne
   await h.controller.refresh({ refresh: true });
   assert.equal(api.pagePresentation("jynxtorquilla", h.state.websitePagesSnapshot).status, "missing");
   assert.doesNotMatch(h.slot.innerHTML, /href=/);
+});
+
+test("Ein ungeprüfter regionaler Link bleibt beim Nachladen sichtbar, bis ein vollständiger Abruf ihn widerlegt", async () => {
+  let snapshot = ready("jynxtorquilla", "otherbird");
+  const h = fixture(async () => snapshot);
+  await h.controller.start();
+  snapshot = { ...ready("newbird"), uncheckedSlugs: ["jynxtorquilla", "newunseen"] };
+  await h.controller.refresh();
+  assert.match(h.slot.innerHTML, /Auf FN-Website öffnen/);
+  assert.match(h.slot.innerHTML, /Letzter bestätigter Stand/);
+  assert.equal(h.hint.hidden, true);
+  assert.equal(api.pagePresentation("newunseen", h.state.websitePagesSnapshot).status, "unknown");
+  assert.equal(api.pagePresentation("otherbird", h.state.websitePagesSnapshot).status, "missing");
+  assert.match(h.elements.websitePagesSummary.textContent, /teilweise geprüft/);
+
+  snapshot = ready("newbird");
+  await h.controller.refresh();
+  assert.doesNotMatch(h.slot.innerHTML, /href=/);
+  assert.equal(h.hint.hidden, false);
+  h.controller.stop();
 });

@@ -3,13 +3,16 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
 import vm from "node:vm";
-import { assessSquarespaceGalleryField, createSquarespaceGalleryDriver, squarespacePageNames } from "./squarespace-gallery-driver.mjs";
+import { assessSquarespaceGalleryField, createSquarespaceGalleryDriver, existingSpeciesNavigationTitles, squarespacePageNames } from "./squarespace-gallery-driver.mjs";
 import { createSquarespaceBrowserAdapter } from "./squarespace-browser.mjs";
-import { prepareSquarespaceFigureGallery } from "./squarespace-page-gallery.mjs";
+import { createSquarespaceGalleryReadback, prepareSquarespaceFigureGallery, uploadSquarespaceLibraryImages } from "./squarespace-page-gallery.mjs";
 import { isCurrentSquarespaceDisabledPage } from "./squarespace-page-text.mjs";
 import { createCmsDispatchBinding, validateCmsTargetObservation } from "../page-authoring/cms-dispatch.mjs";
 import { createCmsContentSteps } from "../page-authoring/cms-content-steps.mjs";
+import { cmsGalleryAssetUrl, cmsGalleryFileName, cmsGalleryItemId } from "../page-authoring/cms-gallery-progress.mjs";
+import { fingerprint } from "../page-authoring/contract.mjs";
 import { FN_MAP_CODE, FN_SPECIES_CODE } from "../page-authoring/templates.mjs";
+import { websiteGalleryUploadFileName } from "../page-authoring/website-gallery-reorder.mjs";
 
 const sourceUrl = "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/9622dd4a-4c08-4910-b3ed-32487f5454cb/IMGP2101.JPG";
 const pageUrl = "https://www.fnwildlifetravel.de/reisen/2019-griechenland/athen";
@@ -283,18 +286,18 @@ test("Die Inhaltsbibliothek bindet zwei identische Dateinamensbefunde an den FN-
 });
 
 function draftSettingsFixture({ enabled = true, occupiedOnRecheck = false, changedCollection = false, retainOldSlug = false,
-  persistedBlank = false } = {}) {
+  persistedBlank = false, continuationPreview = false, assignedPreview = false } = {}) {
   const admin = "https://vanilla-gerbil-jwnp.squarespace.com/config/pages";
   const plan = { planHash: "a".repeat(64), target: { path: "/wildlife/heimische-tierwelt/pruefart" },
     structure: { title: "Prüfart" } };
   const dispatchBinding = createCmsDispatchBinding({ projectId: "p-test", attemptId: "a-test", dispatchId: "d-test",
     planHash: plan.planHash, targetPath: plan.target.path });
   const pageId = "6ae89f789cf13b0c388e4ccf";
-  const neutralPath = persistedBlank ? "/neue-seite" : "/fn-artseitenentwurf-d-test";
-  const initialTitle = persistedBlank ? "Neue Seite" : dispatchBinding.placeholderTitle;
+  const neutralPath = assignedPreview ? plan.target.path : persistedBlank ? "/neue-seite" : "/fn-artseitenentwurf-d-test";
+  const initialTitle = assignedPreview ? plan.structure.title : persistedBlank ? "Neue Seite" : dispatchBinding.placeholderTitle;
   const url = path => new URL(path, "https://www.fnwildlifetravel.de").href;
   const events = [];
-  let serial = 0, observations = 0, open = true, focused = null;
+  let serial = 0, observations = 0, open = !continuationPreview, focused = null;
   let entry, epoch = 100, editing = false, editReads = 0, editorPolls = 0, collectionReads = 0, disableReads = 0;
   let editorReadyAt = 0;
   let configuredPreview = url(neutralPath);
@@ -326,6 +329,9 @@ function draftSettingsFixture({ enabled = true, occupiedOnRecheck = false, chang
     if (operation === "draft-settings-open") {
       return !open && requested === frame.url && names[0] === saved.navigationTitle ? point(4) : null;
     }
+    if (continuationPreview && operation === (assignedPreview ? "select-bound-draft-row" : "select-neutral-draft-row")) {
+      return requested === frame.url && names[0] === initialTitle ? point(9) : null;
+    }
     if (!open || requested !== frame.url) return null;
     if (operation === "settings-state") return state();
     assert.deepEqual(expected, state());
@@ -347,6 +353,9 @@ function draftSettingsFixture({ enabled = true, occupiedOnRecheck = false, chang
       const second = ++collectionReads === 2;
       return { id: entry === "collection-drift" && second ? "e".repeat(24) : pageId,
         epoch: entry === "frame-reloaded" && second ? 201 : 200 };
+    }
+    if (continuationPreview && request.operation === "neutral-draft-empty-preview") {
+      return entry !== "nonempty-editor" && request.pageId === pageId && request.pageUrl === frame.url;
     }
     if (request.operation === "section-catalog-anchor") {
       assert.equal(request.sectionId, null);
@@ -389,6 +398,7 @@ function draftSettingsFixture({ enabled = true, occupiedOnRecheck = false, chang
         editing = true;
         if (["slow-editor-frame", "slow-first-section-control"].includes(entry)) editorReadyAt = performance.now() + 140;
         break;
+      case 9: events.push("select"); break;
       default: throw new Error(`Unexpected input: ${x}`);
     }
   }, async insertText(value) {
@@ -427,6 +437,38 @@ function draftSettingsFixture({ enabled = true, occupiedOnRecheck = false, chang
     }),
   };
 }
+
+test("Fortsetzen verlangt die eindeutige leere, deaktivierte und öffentlich gesperrte Seite vor dem Journalstart", async () => {
+  for (const mode of ["disabled", "active", "nonempty", "other-collection", "public", "assigned", "assigned-other-id", "bound-neutral"]) {
+    const assignedPreview = mode.startsWith("assigned");
+    const f = draftSettingsFixture({ enabled: mode === "active", changedCollection: mode === "other-collection",
+      continuationPreview: true, assignedPreview });
+    if (mode === "nonempty") f.setEntry("nonempty-editor");
+    const publicReads = [], claims = [];
+    const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, waitMs: 1, timeoutMs: 55,
+      fetchPublicTarget: async (url, options) => {
+        assert.equal(options.credentials, "omit");
+        publicReads.push(url);
+        const target = url.endsWith(f.neutralPath);
+        const head = target ? "<title>FN Wildlife &amp; Travel</title>"
+          : `<title>Heimische Tierwelt</title><link rel="canonical" href="${url}">`;
+        const response = new Response(`<!doctype html><html><head>${head}</head><body${target ? "" : ` id="collection-${f.options.pageId}"`}></body></html>`,
+          { status: target && mode !== "public" ? 404 : 200, headers: { "Content-Type": "text/html" } });
+        Object.defineProperty(response, "url", { value: url });
+        return response;
+      },
+    });
+    await assert.rejects(driver.continueUnpublishedPage(f.contents, { ...f.plan, publish: false }, {
+      dispatchBinding: f.options.dispatchBinding,
+      ...((assignedPreview || mode === "bound-neutral") && { existingPageId: mode === "assigned-other-id" ? "e".repeat(24) : f.options.pageId }),
+      beforeContinuation: async pageId => { claims.push(pageId); return false; },
+      rememberSaveBinding: () => assert.fail("No content could have been saved"),
+    }), { code: mode === "public" ? "SQUARESPACE_PUBLIC_TARGET_UNCONFIRMED" : "SQUARESPACE_DRAFT_CONTINUATION_UNCONFIRMED" });
+    assert.deepEqual(claims, ["disabled", "assigned", "bound-neutral"].includes(mode) ? [f.options.pageId] : []);
+    assert.deepEqual(f.events, ["nonempty", "other-collection", "assigned-other-id"].includes(mode) ? ["select"] : ["select", "open"]);
+    assert.equal(publicReads.length, ["disabled", "public", "assigned", "bound-neutral"].includes(mode) ? 2 : 0);
+  }
+});
 
 test("neutrale Seite zuerst deaktiviert speichern und wieder öffnen, danach Ziel separat speichern und prüfen", async () => {
   const f = draftSettingsFixture();
@@ -492,7 +534,6 @@ test("Editorübergang stoppt bei geändertem Dialog, fremder Vorschau, fehlender
     ["dirty-settings", []], ["changed-modal", []], ["changed-epoch", ["close"]], ["foreign-preview", ["close"]],
     ["moved-edit", ["close"]], ["approval-withdrawn", ["close"]], ["persistent-blank", ["close", "edit"]],
     ["dirty-editor", ["close", "edit"]], ["nonempty-editor", ["close", "edit"]], ["foreign-collection", ["close", "edit"]],
-    ["missing-first-section-control", ["close", "edit"]],
   ]) {
     const f = draftSettingsFixture();
     const disabledPage = await f.assign(await f.disable());
@@ -503,6 +544,18 @@ test("Editorübergang stoppt bei geändertem Dialog, fremder Vorschau, fehlender
     }), { code: "SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED" }, scenario);
     assert.deepEqual(f.events, expected, scenario);
   }
+});
+
+test("Der leere Editor öffnet sich vor dem Abschnittskatalog und klickt ohne bestätigtes Steuerelement keinen Abschnitt", async () => {
+  const f = draftSettingsFixture();
+  const disabledPage = await f.assign(await f.disable());
+  const options = { ...f.options, disabledPage };
+  f.events.length = 0;
+  f.setEntry("missing-first-section-control");
+  assert.equal((await f.driver.openAssignedDraftEditor(f.contents, f.plan, options)).status, "editing");
+  await assert.rejects(f.driver.openPageSectionCatalog(f.contents, f.plan, { ...options, afterSectionId: null }),
+    { code: "SQUARESPACE_SECTION_CATALOG_UNCONFIRMED" });
+  assert.deepEqual(f.events, ["close", "edit"]);
 });
 
 test("Erneute Deaktivierungsprüfung ist an Auftrag und Seite gebunden und meldet eine wieder aktivierte Seite", async () => {
@@ -520,7 +573,8 @@ test("Erneute Deaktivierungsprüfung ist an Auftrag und Seite gebunden und melde
 
 async function authoringSaveFixture({ preChanged = false, reopenedChanged = false, reloadChangesEpoch = true, keepDirty = false,
   staleSettings = false, withGallery = false, reversedAfterReload = false, extraPreviewImage = false,
-  moduleDrift = null, blankAfterReload = false, blankAfterEdit = false, codeDrift = null, blankPreviewDocument, auxiliaryFramesAfterReload = [],
+  moduleDrift = null, blankAfterReload = false, blankAfterEdit = false, codeDrift = null, blankPreviewDocument = blankAfterReload,
+  auxiliaryFramesAfterReload = [], collectionDriftAfterReload = false,
   showGalleryCaptions = false, galleryTextDrift = null, figuresInsertion = null, codeInsertion = null, layoutDrift = null,
   onSaveControlRead, classicPicker, sectionCatalog, renderedText, fluidOrderDrift, nativeTextIds, nativeCodeMode, nativePublicMode,
   createFromBlank = false, groupedMap, preselectedCode = false, retainsCodeSelection = false, recheckMode, restoreDefaultOnEmptyClose = false,
@@ -592,7 +646,7 @@ async function authoringSaveFixture({ preChanged = false, reopenedChanged = fals
   const input = code => JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
   const top = { async executeJavaScript(code) {
     const request = input(code);
-    if (recheckMode && request.operation === "select-page") {
+    if (recheckMode && ["select-page", "select-bound-draft-row"].includes(request.operation)) {
       assert.ok(request.names.includes(title));
       return !editing && !modal ? { name: title, point: { x: 162, y: 1 } } : null;
     }
@@ -646,7 +700,8 @@ async function authoringSaveFixture({ preChanged = false, reopenedChanged = fals
           ...(blank && { iframeDocumentBlank: recheckMode !== "blank-unqualified" }) };
       }
       case "save-page": {
-        onSaveControlRead?.();
+        const override = onSaveControlRead?.();
+        if (override !== undefined) return override;
         return retainsCodeSelection && selectedBlock && request.allowBlockEdit !== true ? null : { point: { x: 101, y: 1 } };
       }
       case "exit-page": return retainsCodeSelection && selectedBlock && request.allowBlockEdit !== true ? null : { point: { x: 102, y: 1 } };
@@ -656,8 +711,8 @@ async function authoringSaveFixture({ preChanged = false, reopenedChanged = fals
   } };
   const child = { parent: top, url: preview, async executeJavaScript(code) {
     const request = input(code);
-    if (recheckMode && request.operation === "draft-collection-identity") return !["foreign-collection", "selection-foreign-collection", "blank-foreign"].includes(recheckMode)
-      && request.pageId === pageId;
+    if (request.operation === "draft-collection-identity") return !["foreign-collection", "selection-foreign-collection", "blank-foreign"].includes(recheckMode)
+      && request.pageId === pageId && !(reloaded && collectionDriftAfterReload);
     if (recheckMode && request.operation === "draft-collection-observation") return { id: pageId, epoch };
     if (recheckMode === "section" && request.scope === "frame" && request.expectedFluidSectionId) return { status: "unknown" };
     if (request.scope === "editor-layout") {
@@ -881,13 +936,13 @@ test("Eine fremde oder veränderte Seite bleibt bei der rein lesenden Rückprüf
     ["blank-unqualified", "open-bound-editor", ["select"]],
     ["blank-foreign", "open-bound-editor", ["reopen"]],
     ["dirty-editor", "open-bound-editor", ["reopen"]],
-    ["section", "compare-saved-content", ["reopen"]],
-    ["block", "compare-saved-content", ["reopen"]],
-    ["different-text", "compare-saved-content", ["reopen"]],
+    ["section", "compare-saved-content", []],
+    ["block", "compare-saved-content", []],
+    ["different-text", "compare-saved-content", []],
     ["wrong-code", "compare-saved-code", ["reopen"]],
-    ["gallery-order", "compare-saved-content", ["reopen"]],
-    ["foreign-library", "compare-saved-content", ["reopen"]],
-    ["gallery-credit", "compare-saved-content", ["reopen"]],
+    ["gallery-order", "compare-saved-content", []],
+    ["foreign-library", "compare-saved-content", []],
+    ["gallery-credit", "compare-saved-content", []],
     ["enabled", "recheck-disabled-page", ["reopen", "exit", "settings"]],
     ["public", "recheck-public-access", ["reopen", "exit", "settings"]],
     ["actor-changed", "open-bound-editor", []],
@@ -923,14 +978,15 @@ test("Abschnittsauswahl öffnet einmal und bestätigt den Dialog ausschließlich
   }
 });
 
-async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, blockFocus, blockTriggerDrift, placement, fullFlowMode, layoutAfterFirstBlock, withGallery = false, nativePublicMode,
+async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, blockFocus, blockTriggerDrift, blockChoiceMoves, placement, fullFlowMode, layoutAfterFirstBlock, withGallery = false, nativePublicMode,
   firstSection = false, firstSectionControl, createFromBlank = false, groupedMap, retainsCodeSelection = false,
-  restoreDefaultOnEmptyClose = false, corruptReplacement = false } = {}) {
+  restoreDefaultOnEmptyClose = false, corruptReplacement = false, galleryWidth = "already-wide" } = {}) {
   const f = await authoringSaveFixture({
     ...(fullFlowMode && { nativeTextIds: true, codeInsertion: "ready", layoutDrift: "append-blocks", nativeCodeMode: fullFlowMode,
       withGallery, nativePublicMode, createFromBlank, groupedMap, retainsCodeSelection, renderedText: retainsCodeSelection ? "clickable" : undefined,
       figuresInsertion: withGallery ? "ready" : null, restoreDefaultOnEmptyClose, corruptReplacement }),
-    ...((blockMapping || blockTriggerDrift || layoutAfterFirstBlock || restoreDefaultOnEmptyClose) && { timeoutMs: 100 }),
+    ...((blockMapping || blockTriggerDrift || layoutAfterFirstBlock || restoreDefaultOnEmptyClose || galleryWidth === "no-resize"
+      || placement === "partial-no-progress") && { timeoutMs: 100 }),
   });
   const afterSectionId = firstSection ? null : "6ae8a8ce46aa540e7bd07797", sectionId = "6af35a7b8156a8608eec7c4f";
   const blockIds = { text: "block-yui_3_17_2_1_1794333258856_1314", code: "block-yui_3_17_2_1_1794333258856_1528" };
@@ -946,11 +1002,20 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
     f.writtenCode.set(f.speciesId, "<p>Hello, World!</p>");
   }
   const from = { x: 402, y: 210 }, to = { x: 402, y: 333 };
+  const partialPlacement = placement?.startsWith("partial");
+  const nextFrom = { x: 402, y: 282 }, nextTo = { x: 402, y: 406 };
+  let partialProgress = false;
+  let grewGrid = false;
+  let gridSettingsOpen = false, gridFieldFocused = false, gridFieldValue = 8;
+  const reserveEmptyGrid = fullFlowMode === "reserve-empty-grid";
+  const gridSettingsPoint = { x: 680, y: 80 }, gridFieldPoint = { x: 700, y: 115 };
+  const resizeFrom = { x: 410, y: 200 }, resizeTo = { x: 705, y: 200 }, resizeEvents = [];
   const map = ({ x, y }) => ({ x: x + 20, y: y + 40 });
   const frameSectionPoint = { x: 151, y: 71 }, frameSectionViewport = { width: 800, height: 500 };
-  let dropped = false, placementActive = false, sectionTriggerReads = 0, frameSectionReads = 0;
+  let dropped = false, placementActive = false, sectionTriggerReads = 0, frameSectionReads = 0, resizeDragging = false, resized = false, revealCalls = 0;
+  let placementReveals = 0;
   let blockMappings = 0, firstLayoutReads = 0;
-  let blockTriggerReads = 0;
+  let blockTriggerReads = 0, blockChoiceReads = 0;
   let sectionFocused = false;
   let catalogOpen = sectionFailure === "already-open", pickerOpen = blockFailure === "already-open";
   const top = f.webContents.mainFrame, frame = top.framesInSubtree[1];
@@ -958,6 +1023,12 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
   const readRequest = code => JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
   top.executeJavaScript = async (code) => {
     const request = readRequest(code);
+    if (request.operation === "fluid-section-settings-trigger") {
+      return gridSettingsOpen ? null : { point: gridSettingsPoint, epoch: 100 };
+    }
+    if (request.operation === "fluid-section-row-count") {
+      return gridSettingsOpen ? { point: gridFieldPoint, epoch: 100, value: gridFieldValue, min: 1, max: 10000, focused: gridFieldFocused } : null;
+    }
     if (request.operation === "preview-state") {
       const state = await readTop(code);
       return { ...state, dialogOpen: catalogOpen || state.dialogOpen };
@@ -996,12 +1067,18 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
       mappedPoints.push(request.framePoint);
       return { point: map(request.framePoint) };
     }
+    if (request.operation === "map-gallery-hover" && [resizeFrom.x, resizeTo.x].includes(request.framePoint?.x)) {
+      return { point: map(request.framePoint) };
+    }
     return readTop(code);
   };
   frame.executeJavaScript = async (code) => {
     const request = readRequest(code);
-    if (request.scope === "editor-layout" && blocks.length === 1 && layoutAfterFirstBlock
-        && (++firstLayoutReads === 1 || layoutAfterFirstBlock !== "settles")) {
+    const waitingForSection = layoutAfterFirstBlock === "section-settles";
+    if (request.scope === "editor-layout" && layoutAfterFirstBlock
+        && blocks.length === (waitingForSection ? 0 : 1)
+        && (!waitingForSection || request.expectedFluidSectionId === sectionId)
+        && (++firstLayoutReads === 1 || !["settles", "section-settles"].includes(layoutAfterFirstBlock))) {
       return { status: "unknown", reasonCodes: [layoutAfterFirstBlock === "wrong-page"
         ? "collection-identity-mismatch" : "editor-layout-unqualified"] };
     }
@@ -1018,7 +1095,13 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
         epoch: firstSectionControl === "epoch-changed" && ++frameSectionReads > 1 ? 101 : 100 };
     }
     if (request.operation === "fluid-page-sections") return structuredClone(sections);
-    if (request.operation === "fluid-block-list") return { blocks: structuredClone(blocks), pickerOpen };
+    if (request.operation === "fluid-empty-grid") return blocks.length ? null : {
+      rows: reserveEmptyGrid ? (grewGrid ? gridFieldValue : 8) : 40, baseline: { sections: structuredClone(sections) },
+    };
+    if (request.operation === "fluid-block-list") {
+      if (request.diagnoseBlocks && blockFailure === "missing-layout") return { blockListDiagnostic: "gridcell" };
+      return { blocks: structuredClone(blocks), pickerOpen };
+    }
     if (request.operation === "fluid-section-focus" && blockFocus) return {
       points: [{ x: 290, y: 210 }, { x: 480, y: 255 }], viewport: { width: 800, height: 500 },
     };
@@ -1030,25 +1113,96 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
       const aligned = ["already-aligned", "not-created"].includes(placement) || dropped;
       const previousTop = placement === "previous-moved" && dropped ? 180 : 170;
       const previous = [{ id: blockIds.text, bounds: [140, previousTop, 760, 240] }];
-      return { aligned, previous, ...(!aligned && { from, to, viewport: { width: 800, height: 500 } }) };
+      if (placement?.startsWith("grow-") && !grewGrid) return { aligned: false, previous, extraRows: 3 };
+      if (partialPlacement && !aligned) {
+        const start = partialProgress ? nextFrom : from, end = partialProgress ? nextTo : to;
+        return { aligned: false, ...(!partialProgress && { partial: true }), previous, from: start, to: end,
+          move: { distance: end.y - start.y }, viewport: { width: 800, height: 500 } };
+      }
+      const move = { left: 402, top: 120, distance: 123 };
+      if (["below-fold", "target-moved-on-scroll"].includes(placement) && placementReveals === 0) {
+        if (request.revealPlacement) placementReveals++;
+        return { aligned: false, previous, move, needsReveal: true };
+      }
+      assert.equal(request.revealPlacement, false);
+      if (placement === "target-moved-on-scroll") move.distance++;
+      return { aligned, previous, ...(!aligned && { move, from, to, viewport: { width: 800, height: 500 } }) };
     }
+    if (request.operation === "fluid-placement-grid") {
+      return { rows: grewGrid ? 11 : 8, baseline: {
+        previous: [{ id: blockIds.text, bounds: [140, grewGrid && placement === "grow-moved" ? 180 : 170, 760, 240] }],
+        blocks: structuredClone(blocks), pitch: 36,
+        ...(partialPlacement && { source: partialProgress ? [20, 172, 200, 270] : [20, 100, 200, 198] }),
+      } };
+    }
+    if (request.operation === "fluid-gallery-width") {
+      assert.equal(request.pageId, f.options.pageId);
+      assert.equal(request.sectionId, sectionId);
+      assert.equal(request.blockId, f.figureBlockId);
+      assert.equal(request.figureTwoColumnsRem, 29);
+      const offscreen = galleryWidth === "below-fold" || galleryWidth === "moved-on-scroll";
+      const wide = galleryWidth === "already-wide" || resized && galleryWidth !== "no-resize";
+      const position = { anchor: { left: 140, top: 320 }, previous: [{ id: f.mapId, bounds: [140, 200, 600,
+        resized && galleryWidth === "other-block-moved" || revealCalls && galleryWidth === "moved-on-scroll" ? 301 : 300] }] };
+      if (offscreen && !revealCalls) {
+        if (request.revealGallery) revealCalls++;
+        return { ...position, needsReveal: true };
+      }
+      assert.equal(request.revealGallery, false);
+      return { ...position, wide,
+      ...(!wide && { from: resizeFrom, to: resizeTo, viewport: { width: 800, height: 500 } }) };
+    }
+    if (request.operation === "code-block-selected" && request.blockId === f.figureBlockId && !resized && galleryWidth !== "already-wide") return true;
     if (request.operation === "fluid-block-choice") {
       if (!pickerOpen || blockFailure === "ambiguous-choice") return null;
       assert.ok(request.kind === "text" || request.kind === "code");
+      if (blockChoiceMoves && ++blockChoiceReads === 2) return { point: { x: 177, y: 1 }, viewport: { width: 800, height: 500 } };
       return { ...point(request.kind), viewport: { width: 800, height: 500 } };
     }
     return readFrame(code);
   };
   const send = f.webContents.sendInputEvent.bind(f.webContents);
+  const insert = f.webContents.insertText.bind(f.webContents);
+  f.webContents.insertText = async text => {
+    if (!gridSettingsOpen || !gridFieldFocused) return insert(text);
+    gridFieldValue = Number(text);
+  };
   f.webContents.sendInputEvent = event => {
+    if (placement?.startsWith("grow-") && placementActive || reserveEmptyGrid && gridFieldValue >= 8 && blocks.length === 0) {
+      if (event.y === gridSettingsPoint.y && event.x === gridSettingsPoint.x) {
+        if (event.type === "mouseUp") gridSettingsOpen = true;
+        return;
+      }
+      if (event.y === gridFieldPoint.y && event.x === gridFieldPoint.x) {
+        if (event.type === "mouseUp") gridFieldFocused = true;
+        return;
+      }
+      if (event.type === "keyUp" && event.keyCode === "Tab") grewGrid = (reserveEmptyGrid ? gridFieldValue > 8 : gridFieldValue === 11)
+        && placement !== "grow-unchanged";
+      if (event.type === "keyUp" && event.keyCode === "Escape") gridSettingsOpen = false;
+      if (event.type === "keyUp" || event.type === "keyDown") return;
+    }
+    if (event.type === "mouseDown" && event.x === map(resizeFrom).x && event.y === map(resizeFrom).y) resizeDragging = true;
+    if (resizeDragging) {
+      resizeEvents.push(event);
+      if (event.type === "mouseUp") {
+        resizeDragging = false;
+        resized = event.x === map(resizeTo).x && event.y === map(resizeTo).y;
+      }
+      return;
+    }
     if (placementActive) {
       dragEvents.push(event);
-      const end = map(to);
-      if (event.type === "mouseUp" && event.x === end.x && event.y === end.y) dropped = true;
+      const end = map(partialProgress ? nextTo : to);
+      if (event.type === "mouseUp" && event.x === end.x && event.y === end.y) {
+        if (!partialPlacement || partialProgress) dropped = true;
+        else if (placement !== "partial-no-progress") partialProgress = true;
+      }
       return send(event);
     }
     const control = Object.keys(controls).find(name => controls[name] === event.x);
     if (!control) return send(event);
+    if (blockFailure === "picker-closes-on-hover" && event.type === "mouseMove" && control === "code") pickerOpen = false;
     if (event.type === "mouseDown" || event.type === "mouseUp") events.push([event.type, control]);
     if (event.type !== "mouseUp") return;
     if (control === "section") catalogOpen = true;
@@ -1063,18 +1217,41 @@ async function nativeFluidFixture({ sectionFailure, blockFailure, blockMapping, 
     if (control === "picker") pickerOpen = true;
     if (control === "focus") sectionFocused = true;
     if (control === "text" || control === "code") {
-      pickerOpen = false;
+      if (blockFailure === "no-new-block") return;
+      pickerOpen = blockFailure === "picker-persists";
       const kind = blockFailure === "wrong-kind" ? "code" : control;
       const id = fullFlowMode ? plannedBlocks[blocks.length] : blockIds[kind];
-      blocks.push({ id, kind });
+      if (blockFailure === "insert-before-existing") blocks.unshift({ id, kind });
+      else blocks.push({ id, kind });
       if (fullFlowMode && fullFlowMode !== "already-empty" && kind === "code") f.writtenCode.set(id,
         fullFlowMode === "different-source" ? "<p>Geänderter Inhalt</p>" : "<p>Hello, World!</p>");
       if (blockFailure === "additional") blocks.push({ id: "block-" + "d".repeat(24), kind: "code" });
     }
   };
-  return { ...f, afterSectionId, sectionId, blockIds, events, sections, blocks, dragEvents, mappedPoints, from, to, map,
-    beginPlacement: () => { placementActive = true; } };
+  return { ...f, afterSectionId, sectionId, blockIds, events, sections, blocks, dragEvents, mappedPoints, from, to, map, resizeEvents, resizeFrom, resizeTo,
+    beginPlacement: () => { placementActive = true; }, revealCalls: () => revealCalls, placementReveals: () => placementReveals,
+    gridRowCount: () => grewGrid ? gridFieldValue : 8 };
 }
+
+test("Ein volles Fluid-Raster wächst vor dem einzigen Blockzug und verlangt dieselben alten Positionen", async () => {
+  for (const placement of ["grow-settings", "grow-moved", "grow-unchanged"]) {
+    const f = await nativeFluidFixture({ placement });
+    const { sectionId } = await f.driver.createBlankFluidSection(f.webContents, f.plan, { ...f.options, afterSectionId: f.afterSectionId });
+    const settings = { ...f.options, sectionId };
+    await f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...settings, kind: "text" });
+    const { blockId } = await f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...settings, kind: "code" });
+    f.beginPlacement();
+    const place = () => f.driver.placeFluidEditorBlock(f.webContents, f.plan, { ...settings, blockId });
+    const success = placement === "grow-settings";
+    if (success) assert.deepEqual(await place(), { blockId, positioned: true });
+    else {
+      await assert.rejects(place(), { code: "SQUARESPACE_FLUID_PLACEMENT_UNCONFIRMED", stage: "confirm-section-grid" });
+      await assert.rejects(place(), { code: "SQUARESPACE_FLUID_PLACEMENT_UNCONFIRMED" });
+    }
+    const pressed = f.dragEvents.filter(event => event.type === "mouseDown");
+    assert.deepEqual(pressed.map(({ x, y }) => ({ x, y })), success ? [f.map(f.from)] : []);
+  }
+});
 
 const nativeClicks = (...controls) => controls.flatMap(name => [["mouseDown", name], ["mouseUp", name]]);
 
@@ -1146,6 +1323,41 @@ test("Native Fluid-Blockanlage stoppt bei offener oder mehrdeutiger Auswahl und 
   }
 });
 
+test("Die Bestätigung nach der Blockauswahl meldet nur gebundene Zustände und klickt kein zweites Mal", async () => {
+  for (const [blockFailure, confirmationState, blockListDiagnostic] of [
+    ["missing-layout", "layout-unobserved", "gridcell"],
+    ["no-new-block", "picker-without-new-block"],
+    ["picker-persists", "picker-still-open"],
+  ]) {
+    const f = await nativeFluidFixture({ blockFailure });
+    f.sections.splice(1, 0, { id: f.sectionId, kind: "fluid-engine" });
+    await assert.rejects(f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...f.options, sectionId: f.sectionId, kind: "text" }),
+      { code: "SQUARESPACE_FLUID_BLOCK_UNCONFIRMED", stage: "confirm-added-block", blockKind: "text", confirmationState,
+        ...(blockListDiagnostic && { blockListDiagnostic }) });
+    assert.deepEqual(f.events, nativeClicks("picker", "text"));
+  }
+});
+
+test("Ein beim Positionieren des Zeigers geschlossener Blockkatalog wird nicht angeklickt", async () => {
+  const f = await nativeFluidFixture({ blockFailure: "picker-closes-on-hover" });
+  f.sections.splice(1, 0, { id: f.sectionId, kind: "fluid-engine" });
+  await assert.rejects(f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...f.options, sectionId: f.sectionId, kind: "code" }),
+    { code: "SQUARESPACE_FLUID_BLOCK_UNCONFIRMED", stage: "choose-block", choiceState: "picker-unobserved" });
+  assert.deepEqual(f.events, nativeClicks("picker"));
+  assert.deepEqual(f.blocks, []);
+});
+
+test("Squarespace kann einen neuen Textblock vor einem vorhandenen Codeblock melden", async () => {
+  const f = await nativeFluidFixture({ blockFailure: "insert-before-existing" });
+  f.sections.splice(1, 0, { id: f.sectionId, kind: "fluid-engine" });
+  const existing = { id: f.blockIds.code, kind: "code" };
+  f.blocks.push(existing);
+  const result = await f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...f.options, sectionId: f.sectionId, kind: "text" });
+  assert.deepEqual(result, { blockId: f.blockIds.text });
+  assert.deepEqual(f.blocks, [{ id: f.blockIds.text, kind: "text" }, existing]);
+  assert.deepEqual(f.events, nativeClicks("picker", "text"));
+});
+
 test("Die Blockauswahl wartet auf einen treffbaren Punkt und bestätigt ihn erneut vor dem Klick", async () => {
   for (const blockMapping of ["transient", "blocked", "blocked-after-confirmation"]) {
     const f = await nativeFluidFixture({ blockMapping });
@@ -1180,7 +1392,7 @@ test("Die Blockauswahl fokussiert nur eine unverdeckte Stelle im gebundenen Rast
 
 test("Die Blockauswahl wartet auf eine stabile Abschnittswerkzeugleiste vor dem einzigen Klick", async () => {
   for (const blockTriggerDrift of ["transient", "persistent"]) {
-    const f = await nativeFluidFixture({ blockTriggerDrift });
+    const f = await nativeFluidFixture({ blockTriggerDrift, blockChoiceMoves: true });
     f.sections.splice(1, 0, { id: f.sectionId, kind: "fluid-engine" });
     const append = f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...f.options, sectionId: f.sectionId, kind: "text" });
     if (blockTriggerDrift === "transient") {
@@ -1194,7 +1406,7 @@ test("Die Blockauswahl wartet auf eine stabile Abschnittswerkzeugleiste vor dem 
 });
 
 test("Native Fluid-Blockpositionierung zieht nur bei Bedarf und verlangt unveränderte vorherige Blöcke", async () => {
-  for (const placement of ["already-aligned", "needs-drag", "previous-moved", "not-created"]) {
+  for (const placement of ["already-aligned", "needs-drag", "below-fold", "target-moved-on-scroll", "previous-moved", "not-created"]) {
     const f = await nativeFluidFixture({ placement });
     const blockId = f.blockIds.code;
     const { sectionId } = await f.driver.createBlankFluidSection(f.webContents, f.plan, { ...f.options, afterSectionId: f.afterSectionId });
@@ -1205,22 +1417,39 @@ test("Native Fluid-Blockpositionierung zieht nur bei Bedarf und verlangt unverä
     f.beginPlacement();
     const place = () => f.driver.placeFluidEditorBlock(f.webContents, f.plan, { ...f.options, sectionId, blockId });
     const result = place();
-    if (placement === "previous-moved" || placement === "not-created") await assert.rejects(result, { statusCode: 409 });
+    if (["previous-moved", "not-created", "target-moved-on-scroll"].includes(placement)) await assert.rejects(result, { statusCode: 409 });
     else assert.deepEqual(await result, { blockId, positioned: true });
     if (placement === "previous-moved") await assert.rejects(place(), { statusCode: 409 });
     assert.deepEqual(f.actions, [], placement);
-    if (placement === "already-aligned" || placement === "not-created") {
+    assert.equal(f.placementReveals(), ["below-fold", "target-moved-on-scroll"].includes(placement) ? 1 : 0);
+    if (["already-aligned", "not-created", "target-moved-on-scroll"].includes(placement)) {
       assert.deepEqual(f.dragEvents, []);
       assert.deepEqual(f.mappedPoints, []);
       continue;
     }
-    const [down, ...rest] = f.dragEvents;
+    const [move, down, ...rest] = f.dragEvents;
     const up = rest.pop();
+    assert.deepEqual(move, { type: "mouseMove", ...f.map(f.from) }, placement);
     assert.deepEqual({ type: down.type, x: down.x, y: down.y }, { type: "mouseDown", ...f.map(f.from) }, placement);
     assert.deepEqual({ type: up.type, x: up.x, y: up.y }, { type: "mouseUp", ...f.map(f.to) }, placement);
-    assert.ok(rest.length >= 2 && rest.every(event => event.type === "mouseMove"), placement);
+    assert.ok(rest.length >= 2 && rest.every(event => event.type === "mouseMove" && event.modifiers?.includes("leftButtonDown")), placement);
     assert.ok(f.mappedPoints.some(point => point.x === f.from.x && point.y === f.from.y), placement);
     assert.ok(f.mappedPoints.some(point => point.x === f.to.x && point.y === f.to.y), placement);
+  }
+});
+
+test("Eine lange Blockverschiebung setzt erst nach einem geometrisch bestätigten Teilstück fort", async () => {
+  for (const placement of ["partial", "partial-no-progress"]) {
+    const f = await nativeFluidFixture({ placement });
+    const { sectionId } = await f.driver.createBlankFluidSection(f.webContents, f.plan, { ...f.options, afterSectionId: f.afterSectionId });
+    const options = { ...f.options, sectionId };
+    await f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...options, kind: "text" });
+    const { blockId } = await f.driver.appendFluidEditorBlock(f.webContents, f.plan, { ...options, kind: "code" });
+    f.beginPlacement();
+    const result = f.driver.placeFluidEditorBlock(f.webContents, f.plan, { ...options, blockId });
+    if (placement === "partial") assert.deepEqual(await result, { blockId, positioned: true });
+    else await assert.rejects(result, { code: "SQUARESPACE_FLUID_PLACEMENT_UNCONFIRMED", stage: "confirm-new-position" });
+    assert.equal(f.dragEvents.filter(event => event.type === "mouseDown").length, placement === "partial" ? 2 : 1);
   }
 });
 
@@ -1356,9 +1585,98 @@ test("Die HTML-Galerie erhält getrennte freigegebene Angaben und bindet ausschl
   assert.ok(gallery.html.includes("&lt;script&gt;Wortlaut&lt;/script&gt;\nweiter") && gallery.html.includes("Foto: FN &amp; Travel"));
   assert.ok(!gallery.html.includes("<script>") && !gallery.html.includes(items[0].id) && !gallery.html.includes(items[0].sha256));
   assert.deepEqual(gallery.figures.map(item => item.cmsAssetId), f.assetIds);
+  const region = "/wildlife/costarica";
+  const plan = { structure: { ...f.plan.structure, path: `${region}/test-art`, presentation: {
+    hero: null,
+    overview: { imageId: items[1].id, title: "Testart", text: "<Kurztext> & Standort", x: 0.32, y: 0.71 },
+  } } };
+  const withOverview = prepareSquarespaceFigureGallery(items, upload, plan);
+  assert.deepEqual(withOverview.figures, gallery.figures);
+  assert.match(withOverview.html, /<\/div>\n<div hidden data-fn-region-card="1" data-region="\/wildlife\/costarica" data-species-path="\/wildlife\/costarica\/test-art" data-title="Testart" data-image-index="1" data-focus-x="0.32" data-focus-y="0.71">&lt;Kurztext&gt; &amp; Standort<\/div>$/u);
+  assert.equal(withOverview.overview.imageIndex, 1);
   for (const sourceUrl of [mediaBindings[1].sourceUrl, mediaBindings[0].sourceUrl.replace("images.squarespace-cdn.com", "example.invalid")]) {
     assert.throws(() => prepareSquarespaceFigureGallery(items, { ...upload, mediaBindings: [{ ...mediaBindings[0], sourceUrl }, mediaBindings[1]] }),
       { code: "SQUARESPACE_PAGE_GALLERY_BINDING" });
+  }
+});
+
+test("Die markierte Galerie unterscheidet ausdrücklich fehlende Alternativtexte von dekorativen Bildern", async () => {
+  const fixture = await authoringSaveFixture({ withGallery: true });
+  const { slots } = fixture.plan.structure, images = slots.at(-1).items;
+  Object.assign(images[0], { alt: "", decorative: false });
+  Object.assign(images[1], { alt: "", decorative: true });
+  const mediaBindings = fixture.options.galleryUpload.mediaBindings.map((binding, index) => ({ ...binding,
+    cmsItemId: `fn-figure-${String(index + 1).padStart(24, "0")}`,
+    sourceUrl: `https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/${fixture.assetIds[index]}/probe.png` }));
+  const upload = { layout: "figures", blockId: "block-000000000000000000000099", mediaBindings };
+  const gallery = prepareSquarespaceFigureGallery(images, upload);
+  assert.doesNotMatch(gallery.figures[0].html, /\salt=/u);
+  assert.equal(gallery.figures[0].missingAlt, true);
+  assert.match(gallery.figures[1].html, /\salt=""/u);
+  assert.equal(Object.hasOwn(gallery.figures[1], "missingAlt"), false);
+
+  const previewImages = gallery.figures.map(({ cmsAssetId, cmsItemId, alt, caption, attribution, missingAlt }, index) => ({
+    status: "observed", identity: { assetId: cmsAssetId },
+    renderedText: { cmsItemId, alt, caption, attribution, position: index + 1, ...(missingAlt && { missingAlt }) },
+  }));
+  const observation = { reasonCodes: [], galleries: [{ blockId: gallery.blockId, previewImages }] };
+  const read = createSquarespaceGalleryReadback(slots, upload);
+  assert.equal(read(observation)?.items[0]?.missingAlt, true);
+  delete previewImages[0].renderedText.missingAlt;
+  assert.equal(read(observation), null);
+});
+
+test("Die Bibliothek prüft unterbrochene Uploads anhand der Originalbytes und übergibt nur neue Dateien", async () => {
+  const dispatchId = "gallery-resume", pageId = "1".repeat(24);
+  const originals = [Buffer.from("p1"), Buffer.from("p2"), Buffer.from("p3")];
+  const images = originals.map((bytes, order) => ({ id: `image-${order}`, assetId: `asset-${order}`, order, bytes: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"), mimeType: "image/png" }));
+  const receipts = images.map(({ order, mimeType }) => {
+    const fileName = cmsGalleryFileName(dispatchId, order, mimeType);
+    const assetId = `00000000-0000-0000-0000-${String(order + 1).padStart(12, "0")}`;
+    return { fileName, assetId, sourceUrl: cmsGalleryAssetUrl(assetId, fileName) };
+  });
+  for (const outcome of ["recovered", "missing", "changed"]) {
+    const actions = [], progress = { pageId, items: [
+      { fileName: receipts[0].fileName, receipt: receipts[0] }, { fileName: receipts[1].fileName },
+    ] };
+    const journal = { dispatchId, read: async () => structuredClone(progress), async record({ index, fileName, receipt }) {
+      actions.push([receipt ? "confirm" : "intent", index]);
+      if (receipt) progress.items[index].receipt = receipt;
+      else progress.items.push({ fileName });
+      return true;
+    } };
+    const perform = () => uploadSquarespaceLibraryImages(images, {
+      journal, assertDraft: async () => {}, readMedia: async assetId => originals[Number(assetId.at(-1))],
+      async uploadLibraryImage({ image, findOnly, fileName, beforeSubmit }) {
+        assert.equal(fileName, receipts[image.order].fileName);
+        if (findOnly) {
+          assert.equal(beforeSubmit, undefined);
+          actions.push(["find", image.order]);
+          return image.order === 1 && outcome === "missing" ? null : receipts[image.order];
+        }
+        await beforeSubmit();
+        actions.push(["upload", image.order]);
+        return receipts[image.order];
+      },
+      async fetchLibraryImage(url, options) {
+        assert.equal(options.credentials, "omit");
+        assert.equal(options.redirect, "error");
+        const index = receipts.findIndex(value => value.sourceUrl === url);
+        actions.push(["verify", index]);
+        return new Response(index === 1 && outcome === "changed" ? Buffer.from("pX") : originals[index],
+          { headers: { "content-type": "image/png" } });
+      },
+    });
+    if (outcome !== "recovered") {
+      await assert.rejects(perform(), { code: "SQUARESPACE_GALLERY_UPLOAD_UNRESOLVED" });
+      assert.deepEqual(actions, [["find", 0], ["verify", 0], ["find", 1], ...(outcome === "changed" ? [["verify", 1]] : [])]);
+      continue;
+    }
+    const bindings = await perform();
+    assert.deepEqual(bindings.map(value => value.cmsItemId), receipts.map(receipt => cmsGalleryItemId(receipt.fileName)));
+    assert.deepEqual(actions, [["find", 0], ["verify", 0], ["find", 1], ["verify", 1], ["confirm", 1],
+      ["intent", 2], ["upload", 2], ["confirm", 2]]);
   }
 });
 
@@ -1433,11 +1751,18 @@ test("Die vorbereitete Artseite ordnet alle Editorblöcke dem Plan zu und speich
   }
 });
 
+test("Der leere Fluid-Abschnitt erhält Rasterzeilen, bevor die Artseitenblöcke eingefügt werden", async () => {
+  const f = await nativeFluidFixture({ firstSection: true, fullFlowMode: "reserve-empty-grid" });
+  const result = await f.driver.fillPreparedPageContent(f.webContents, f.plan, { ...f.options, afterFluidSectionId: null });
+  assert.equal(result.reopened, true);
+  assert.equal(f.gridRowCount(), 24);
+});
+
 test("Nach einem neu eingefügten Fluid-Textblock wartet der Treiber auf den Layoutnachweis ohne erneuten Klick", async () => {
-  for (const layoutAfterFirstBlock of ["settles", "unobserved", "wrong-page"]) {
+  for (const layoutAfterFirstBlock of ["settles", "section-settles", "unobserved", "wrong-page"]) {
     const f = await nativeFluidFixture({ firstSection: true, fullFlowMode: "ready", layoutAfterFirstBlock });
     const operation = f.driver.fillPreparedPageContent(f.webContents, f.plan, { ...f.options, afterFluidSectionId: null });
-    if (layoutAfterFirstBlock === "settles") {
+    if (["settles", "section-settles"].includes(layoutAfterFirstBlock)) {
       assert.equal((await operation).reopened, true);
     } else {
       await assert.rejects(operation, { code: "SQUARESPACE_PAGE_LAYOUT_CHANGED", stage: "confirm-new-text-block",
@@ -1539,7 +1864,7 @@ test("Die native Inhaltsübernahme entfernt ausschließlich den exakt markierten
     } else {
       await assert.rejects(operation, /Codefeld|Standardtext|Editorblöcke/u);
       assert.equal(f.codeActions.includes("clear-default"), false);
-      assert.deepEqual(f.pasted, fullFlowMode === "partial-selection" ? [f.textIds[0]] : []);
+      assert.deepEqual(f.pasted, fullFlowMode === "existing-default" ? [] : [f.textIds[0]]);
       assert.deepEqual([f.inserted, f.actions], [[], []]);
       if (fullFlowMode === "existing-default") assert.deepEqual(f.events, []);
     }
@@ -1569,6 +1894,31 @@ test("Neu gebundener Standardcode wird im selben Dialog durch den freigegebenen 
     assert.deepEqual(f.inserted, content);
     assert.deepEqual(f.replacementEvents, blocks.flatMap(id => [["clear", id], ["insert", id], ["close", id]]));
     assert.deepEqual(f.actions, ["save", "exit", "reload", "reopen", "exit", "reconfirm"]);
+  }
+});
+
+test("Die Galerie wird einmal verbreitert und nur mit unveränderter Blockfolge gespeichert", async () => {
+  for (const galleryWidth of ["already-wide", "needs-resize", "below-fold", "moved-on-scroll", "other-block-moved", "no-resize"]) {
+    const f = await nativeFluidFixture({ firstSection: true, fullFlowMode: "ready", withGallery: true, galleryWidth });
+    const libraryBindings = f.plan.structure.slots.at(-1).items.map((image, index) => ({
+      usageId: image.id, assetId: image.assetId, sha256: image.sha256, bytes: image.bytes, mimeType: image.mimeType,
+      cmsAssetId: f.assetIds[index], cmsItemId: `fn-figure-${String(index + 1).repeat(24)}`,
+      sourceUrl: `https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/${f.assetIds[index]}/fixture.png`,
+    }));
+    const operation = f.driver.fillPreparedPageContent(f.webContents, f.plan,
+      { ...f.options, afterFluidSectionId: null, galleryUpload: undefined, libraryBindings });
+    if (["other-block-moved", "moved-on-scroll", "no-resize"].includes(galleryWidth)) {
+      await assert.rejects(operation, { code: "SQUARESPACE_FLUID_GALLERY_WIDTH_UNCONFIRMED" });
+      assert.deepEqual([f.inserted, f.actions], [[FN_SPECIES_CODE, FN_MAP_CODE], []]);
+    } else {
+      assert.equal((await operation).reopened, true);
+      assert.equal(f.actions.filter(action => action === "save").length, 1);
+    }
+    const buttons = f.resizeEvents.filter(event => event.type !== "mouseMove").map(({ type, x, y }) => ({ type, x, y }));
+    assert.equal(f.revealCalls(), ["below-fold", "moved-on-scroll"].includes(galleryWidth) ? 1 : 0);
+    assert.deepEqual(buttons, ["already-wide", "moved-on-scroll"].includes(galleryWidth) ? [] : [
+      { type: "mouseDown", ...f.map(f.resizeFrom) }, { type: "mouseUp", ...f.map(f.resizeTo) },
+    ]);
   }
 });
 
@@ -1957,6 +2307,36 @@ test("Der Artseiteneditor hält vor dem Speichern an, wenn die Zuordnung fehlt o
   }
 });
 
+test("Inhalt und Speicherschaltfläche bleiben auch während der letzten Rechteprüfung gebunden", async () => {
+  for (const change of ["content", "save-control", "none"]) {
+    let saveChecked = false, changedAfterAuthorization = false;
+    const f = await authoringSaveFixture({ onSaveControlRead() {
+      saveChecked = true;
+      return change === "save-control" && changedAfterAuthorization ? { point: { x: 201, y: 1 } } : undefined;
+    } });
+    const frame = f.webContents.mainFrame.framesInSubtree[1];
+    const read = frame.executeJavaScript.bind(frame);
+    frame.executeJavaScript = async script => {
+      if (change === "content" && changedAfterAuthorization && script.includes('"scope":"frame"')) return { status: "unknown" };
+      return read(script);
+    };
+    const save = f.driver.saveAndReopenPageContent(f.webContents, f.plan, { ...f.options,
+      assertWritable: async () => {
+        if (saveChecked) changedAfterAuthorization = true;
+        return true;
+      },
+    });
+    if (change === "none") {
+      assert.equal((await save).reopened, true);
+      assert.equal(f.actions.filter(action => action === "save").length, 1);
+    } else {
+      await assert.rejects(save, { code: "SQUARESPACE_PAGE_SAVE_TARGET_CHANGED", stage: "send-save" });
+      assert.deepEqual(f.actions, []);
+    }
+    assert.equal(changedAfterAuthorization, true);
+  }
+});
+
 test("Eine automatisch als Neue Seite gespeicherte Leerseite wird vor der Zieleingabe deaktiviert", async () => {
   const f = await completedDraftFixture({ createFromBlank: true, persistedBlank: true });
   const proof = await f.driver.createUnpublishedPage(f.webContents, f.plan,
@@ -2162,10 +2542,19 @@ test("Der Artseiteneditor öffnet eine korrekt zugeordnete leere Vorschau genau 
   assert.deepEqual(stalled.actions, ["save", "exit", "reload", "reopen"]);
 });
 
+test("Beim Wiederöffnen sperrt dieselbe Adresse mit einer anderen Seitenkennung die Bestätigung", async () => {
+  for (const blankAfterReload of [false, true]) {
+    const f = await authoringSaveFixture({ blankAfterReload, collectionDriftAfterReload: true });
+    await assert.rejects(f.driver.saveAndReopenPageContent(f.webContents, f.plan, f.options),
+      { code: "SQUARESPACE_PAGE_SAVE_UNCONFIRMED", stage: "reopen-saved-editor" });
+    assert.deepEqual(f.actions, ["save", "exit", "reload", ...(blankAfterReload ? ["reopen"] : [])]);
+  }
+});
+
 test("Beim Wiederöffnen neben Hilfsrahmen gilt nur der nachweislich leere benannte Seitenrahmen", async () => {
   const auxiliaryFramesAfterReload = ["https://example.invalid/helper", "about:blank", "https://example.invalid/session"];
   for (const blankPreviewDocument of [true, false, undefined]) {
-    const f = await authoringSaveFixture({ withGallery: true, blankAfterReload: true, blankPreviewDocument, auxiliaryFramesAfterReload });
+    const f = await authoringSaveFixture({ withGallery: true, blankAfterReload: true, blankPreviewDocument: blankPreviewDocument ?? null, auxiliaryFramesAfterReload });
     const operation = f.driver.saveAndReopenPageContent(f.webContents, f.plan, f.options);
     if (blankPreviewDocument === true) {
       assert.equal((await operation).reopened, true);
@@ -2201,6 +2590,7 @@ function cmsDomFixture({ innerWidth, innerHeight } = {}) {
     const tag = simple.match(/^[a-z][\w-]*/i)?.[0];
     const id = simple.match(/#([\w-]+)/)?.[1];
     if (tag && tag.toLowerCase() !== node.tagName.toLowerCase() || id && node.getAttribute("id") !== id) return false;
+    if ([...simple.split("[", 1)[0].matchAll(/\.([\w-]+)/g)].some(([, name]) => !node.classList.contains(name))) return false;
     for (const attr of simple.matchAll(/\[([\w-]+)(?:(\^=|=)(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\]/g)) {
       const value = node.getAttribute(attr[1]);
       const expected = attr[3] ?? attr[4] ?? attr[5];
@@ -2291,6 +2681,45 @@ test("Seiteneinstellungen benötigen den treffbaren Zahnrad-Button der sichtbare
   assert.equal(read("draft-settings-open"), null, "eine mehrdeutige Seitenzeile bleibt geschützt");
 });
 
+test("Gebundene bestehende Artseiten akzeptieren die genaue CMS-Bezeichnung ohne wissenschaftlichen Namenszusatz", () => {
+  const { document, element, box, operation } = cmsDomFixture();
+  const fullTitle = "Alpenstrandläufer (Calidris alpina)", shortTitle = "Alpenstrandläufer";
+  const pageUrl = "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/calidrisalpina";
+  const url = "https://vanilla-gerbil-jwnp.squarespace.com/wildlife/heimische-tierwelt/calidrisalpina";
+  const names = squarespacePageNames({ pageUrl, pageTitle: fullTitle });
+  const exactNames = existingSpeciesNavigationTitles(fullTitle);
+  const row = (title, top) => element("div", { attrs: { role: "button", "data-test": "pages-panel-item",
+    "aria-roledescription": "sortable" }, rect: box(25, top, 270, 44) }, [
+    element("p", { text: title, rect: box(45, top + 10, 145, 24) }),
+    element("button", { attrs: { "data-test": "collection-settings", "aria-label": `Seiteneinstellungen ${title}` },
+      rect: box(240, top + 10, 24, 24) }),
+  ]);
+  const panel = element("nav", { attrs: { "data-test": "pages-panel" }, rect: box(0, 0, 310, 1000) }, [row(shortTitle, 260)]);
+  document.append(element("nav", { attrs: { "aria-label": "Website-Vorschau und Bearbeitungstools" }, rect: box(320, 0, 1080, 60) }, [
+    element("button", { text: "Bearbeiten", rect: box(330, 10, 100, 30) }),
+  ]), element("iframe", { attrs: { id: "sqs-site-frame", src: url }, rect: box(320, 60, 1080, 940) }), panel);
+  const read = (name, options = {}) => JSON.parse(JSON.stringify(operation({ operation: name, pageUrl, names: exactNames, ...options })));
+
+  assert.deepEqual(names, [fullTitle, "calidrisalpina"]);
+  assert.deepEqual(exactNames, [fullTitle, shortTitle]);
+  assert.deepEqual(existingSpeciesNavigationTitles("Gämse (junger Bock)"), ["Gämse (junger Bock)"]);
+  assert.equal(read("select-page", { names }), null);
+  assert.equal(read("select-page", { names, exactNames }).name, shortTitle);
+  assert.deepEqual(read("select-bound-draft-row"), { point: { x: 117, y: 282 } });
+  assert.deepEqual(read("draft-settings-open"), { point: { x: 252, y: 282 } });
+  assert.equal(read("draft-settings-open", { pageUrl: pageUrl.replace("calidrisalpina", "corvuscorax") }), null);
+
+  panel.append(row(fullTitle, 320));
+  assert.equal(read("select-page", { names, exactNames }), null);
+  assert.equal(read("select-bound-draft-row"), null);
+  assert.equal(read("draft-settings-open"), null);
+
+  panel.children = [row(`${shortTitle} - Galerie`, 380)];
+  assert.equal(read("select-page", { names, exactNames }), null, "der zusätzliche Name wird nur als exakter Vergleich verwendet");
+  assert.equal(read("select-bound-draft-row"), null);
+  assert.equal(read("draft-settings-open"), null);
+});
+
 test("Die Collection-Kennung wird nur aus dem geladenen Dokument am erwarteten Pfad gelesen", () => {
   const { document, operation } = cmsDomFixture();
   const pageUrl = "https://www.fnwildlifetravel.de/fn-artseitenentwurf-d-test", id = "a".repeat(24);
@@ -2344,6 +2773,141 @@ test("Neu angelegter Fluid-Engine-Text benötigt seine eigene Grid-Kennung zur A
   assert.equal(operation(payload)?.active, true);
   cell.attrs["data-block-id"] = "andere-kennzeichnung";
   assert.equal(operation(payload), null);
+});
+
+test("Die Galeriebreite verwendet den beobachteten rechten Anfasser und eine freie Rasterspalte", () => {
+  const { document, element, box, operation, calls } = cmsDomFixture();
+  const pageId = "6ae89f789cf13b0c388e4ccf", sectionId = "6af35a7b8156a8608eec7c4f";
+  const blockId = "block-yui_3_17_2_1_1794661919743_423";
+  document.body = { id: `collection-${pageId}` };
+  document.URL = pageUrl;
+  document.documentElement.css = { fontSize: "16px" };
+  const block = element("div", { attrs: { id: blockId, "data-sqsp-block": "code", "data-definition-name": "website.components.code" } });
+  const cell = element("div", { attrs: { class: "fe-block", role: "gridcell", "aria-selected": "true", "data-block-id": blockId.slice(6) },
+    rect: box(50, 200, 110, 100) }, [block]);
+  const resizeHandle = element("div", { css: { cursor: "col-resize", pointerEvents: "auto" }, rect: box(148, 238, 24, 24) });
+  const overlay = element("div", { attrs: { class: `fluid-engine-block-wrapper fluid-engine-block-editing-indicator-${blockId.slice(6)}` },
+    rect: box(50, 200, 110, 100) }, [resizeHandle]);
+  const grid = element("div", { attrs: { class: "fluid-engine" }, css: { display: "grid", columnGap: "10px",
+    gridTemplateColumns: ["40px", ...Array(24).fill("50px"), "40px"].join(" ") }, rect: box(0, 200, 1530, 100) }, [cell, overlay]);
+  const section = element("section", { attrs: { "data-section-id": sectionId, "data-sqsp-section": "fluid-engine" },
+    rect: grid.rect }, [grid]);
+  document.append(element("main", {}, [element("article", {}, [section])]));
+  const query = { operation: "fluid-gallery-width", pageUrl, pageId, sectionId, blockId, figureTwoColumnsRem: 29 };
+  const read = () => operation(query);
+  const match = read();
+  assert.deepEqual([match?.wide, match?.from.x, match?.from.y, match?.to.x, match?.to.y], [false, 160, 250, 580, 250]);
+
+  resizeHandle.css.cursor = "ne-resize";
+  assert.equal(read(), null);
+  resizeHandle.css.cursor = "col-resize";
+  cell.attrs["aria-selected"] = "false";
+  assert.equal(read()?.needsSelection, true);
+  cell.attrs["aria-selected"] = "true";
+  const glass = element("button", { rect: box(560, 230, 40, 40) });
+  document.append(glass);
+  assert.equal(read(), null);
+  document.children.pop();
+  overlay.attrs.class = "fluid-engine-block-wrapper fluid-engine-block-editing-indicator-other";
+  assert.equal(read(), null);
+
+  section.rect = grid.rect = box(0, 1450, 1530, 100);
+  cell.rect = box(50, 1450, 110, 100);
+  const below = read();
+  assert.equal(below.needsReveal, true);
+  assert.deepEqual(calls, []);
+  assert.equal(operation({ ...query, revealGallery: true, pageId: "f".repeat(24) }), null);
+  assert.deepEqual(calls, []);
+  assert.equal(operation({ ...query, revealGallery: true })?.needsReveal, true);
+  assert.deepEqual(calls, [["scroll", cell]]);
+
+  section.rect = grid.rect = box(0, 200, 1530, 100);
+  cell.rect = box(50, 200, 530, 100);
+  assert.equal(read()?.wide, true);
+  assert.deepEqual(document.children.length, 1);
+});
+
+test("Die Blockpositionierung scrollt nur innerhalb des gebundenen Seitenfensters und erst nach Freigabe des Ziels", () => {
+  const { document, element, box, operation } = cmsDomFixture({ innerWidth: 1000, innerHeight: 500 });
+  const pageId = "6ae89f789cf13b0c388e4ccf", sectionId = "6af35a7b8156a8608eec7c4f";
+  const blockId = "block-" + "a".repeat(24);
+  document.body = { id: `collection-${pageId}` };
+  document.URL = pageUrl;
+  const wrapper = (id, rect) => element("div", { attrs: { class: "fe-block", role: "gridcell", "data-block-id": id.slice(6) }, rect }, [
+    element("div", { attrs: { id, "data-sqsp-block": "code", "data-definition-name": "website.components.code" }, rect }, [
+      element("div", { attrs: { class: "sqs-editing-overlay" }, rect }),
+    ]),
+  ]);
+  const previous = wrapper("block-" + "b".repeat(24), box(10, 300, 400, 180));
+  const block = wrapper(blockId, box(10, 430, 200, 50));
+  const grid = element("div", { attrs: { class: "fluid-engine" }, css: { display: "grid", rowGap: "10px",
+    gridTemplateRows: Array(18).fill("40px").join(" ") }, rect: box(0, 20, 900, 900) }, [previous, block]);
+  const section = element("section", { attrs: { "data-section-id": sectionId, "data-sqsp-section": "fluid-engine" }, rect: grid.rect }, [grid]);
+  document.append(element("main", {}, [element("article", {}, [section])]));
+  const shifts = [];
+  document.scrollingElement = { scrollTop: 0, scrollHeight: 1100, clientHeight: 500, scrollTo({ top }) { shifts.push(top); } };
+  const query = { operation: "fluid-block-placement", pageUrl, pageId, sectionId, blockId };
+  const fullGrid = grid.rect;
+  grid.rect = section.rect = box(0, 20, 900, 570);
+  assert.equal(operation({ ...query, diagnoseBlocks: true, revealPlacement: true })?.extraRows, 1);
+  assert.deepEqual(shifts, []);
+  grid.rect = section.rect = fullGrid;
+  const before = operation(query);
+  assert.equal(before?.needsReveal, true);
+  assert.deepEqual(shifts, []);
+  grid.children.reverse();
+  assert.equal(operation(query), null);
+  assert.deepEqual(operation({ ...query, expectedPreviousIds: [previous.attrs["data-block-id"].replace(/^/, "block-")] }), before);
+  assert.equal(operation({ ...query, expectedPreviousIds: [] }), null);
+  grid.children.reverse();
+  assert.equal(operation({ ...query, blockId: "block-" + "b".repeat(24), revealPlacement: true }), null);
+  assert.deepEqual(shifts, []);
+  assert.equal(operation({ ...query, revealPlacement: true })?.needsReveal, true);
+  assert.deepEqual(shifts, [280]);
+
+  const offset = shifts[0];
+  for (const target of [section, grid, previous, block, ...block.children, ...block.children[0].children]) {
+    const { left, top, width, height } = target.rect;
+    target.rect = box(left, top - offset, width, height);
+  }
+  document.scrollingElement.scrollTop = offset;
+  const hit = document.elementFromPoint;
+  document.elementFromPoint = (x, y) => y === 325 ? grid : hit(x, y);
+  const after = operation(query);
+  assert.equal(after?.needsReveal, undefined);
+  assert.equal(after?.from.y, 175);
+  assert.equal(after?.to.y, 325);
+  assert.deepEqual(after.move, before.move);
+  document.elementFromPoint = (x, y) => x === after.from.x && y === after.from.y ? previous
+    : y === 312 ? grid : hit(x, y);
+  const alternative = operation(query);
+  assert.equal(alternative?.from.x, 160);
+  assert.equal(alternative?.move.distance, after.move.distance);
+  document.elementFromPoint = (_x, y) => y === 325 ? previous : y === 312 ? grid : block.children[0].children[0];
+  assert.deepEqual(operation(query)?.to, alternative.to);
+
+  const nativeSurface = block.children[0];
+  document.elementFromPoint = (x, y) => y === 325 ? grid : nativeSurface;
+  nativeSurface.css.cursor = "grab";
+  assert.equal(operation({ ...query, diagnoseBlocks: true })?.blockListDiagnostic, "placement-source-hit-test");
+  block.attrs["aria-selected"] = "true";
+  assert.deepEqual(operation(query)?.from, after.from);
+  nativeSurface.css.cursor = "col-resize";
+  assert.equal(operation(query), null);
+  nativeSurface.css.cursor = "grab";
+  nativeSurface.attrs.contenteditable = "true";
+  assert.equal(operation(query), null);
+
+  for (const target of [section, grid, previous, block, ...block.children, ...block.children[0].children]) {
+    const { left, top, width, height } = target.rect;
+    target.rect = box(left, top + 45, width, height);
+  }
+  document.scrollingElement.scrollTop = offset - 45;
+  document.elementFromPoint = (x, y) => y >= 345 ? document : hit(x, y);
+  assert.equal(operation(query)?.needsReveal, true);
+  assert.deepEqual(shifts, [280]);
+  assert.equal(operation({ ...query, revealPlacement: true })?.needsReveal, true);
+  assert.deepEqual(shifts, [280, 280]);
 });
 
 test("Abschnittskatalog bindet den sichtbaren Editor-Rahmen und verwirft fremde oder doppelte Kontrollen", () => {
@@ -2544,6 +3108,20 @@ test("Nur das beobachtete Squarespace-Bediengerüst zählt als leerer Inhaltsart
     assert.equal(operation(trigger), null);
     restore();
   }
+  const preview = { ...anchor, operation: "neutral-draft-empty-preview" };
+  assert.equal(operation(preview), false, "Bedienplatzhalter im Editor ist kein Vorschau-Nachweis");
+  content.children.length = 0;
+  const emptyTitle = element("div", { attrs: { class: "sqs-empty-title" }, text: "Leere Seite" });
+  const description = element("div", { attrs: { class: "sqs-empty-description" },
+    text: "Erstelle eine professionelle Seite, indem du Abschnitte hinzufügst und kombinierst." });
+  content.append(emptyTitle, description);
+  assert.equal(operation(preview), true);
+  assert.equal(operation({ ...preview, pageId: "b".repeat(24) }), false);
+  content.append(element("img", { css: { display: "none" } }));
+  assert.equal(operation(preview), false, "Auch ein verborgenes Bild ist Seiteninhalt");
+  content.children.pop();
+  description.innerText = "Anderer Seiteninhalt";
+  assert.equal(operation(preview), false);
   region.children.length = 0;
   const id = "e".repeat(24);
   const fluid = element("section", { attrs: { "data-section-id": id, "data-sqsp-section": "fluid-engine" } },
@@ -2556,6 +3134,26 @@ test("Nur das beobachtete Squarespace-Bediengerüst zählt als leerer Inhaltsart
   region.children.pop();
   editLabel.append(element("img"));
   assert.equal(operation(sections), null);
+});
+
+test("Die gespeicherte Leerseite ist auch mit vollständig geladener Collection-Region ohne Editor-Overlay erkennbar", () => {
+  const { document, element, operation } = cmsDomFixture();
+  const pageId = "a".repeat(24);
+  document.body = { id: `collection-${pageId}` };
+  document.URL = pageUrl;
+  const region = element("section", { attrs: { class: "region", "data-region-id": "b".repeat(24), "data-region-source": "collection" } });
+  const article = element("article", {}, [region]);
+  document.append(element("main", {}, [article]));
+  const request = { operation: "neutral-draft-empty-preview", pageUrl, pageId };
+  document.readyState = "interactive";
+  assert.equal(operation(request), false);
+  document.readyState = "complete";
+  assert.equal(operation(request), true);
+  region.append(element("img", { css: { display: "none" } }));
+  assert.equal(operation(request), false);
+  region.children.pop();
+  region.attrs["data-region-source"] = "foreign";
+  assert.equal(operation(request), false);
 });
 
 test("Der sichtbare Block-hinzufügen-Knopf bleibt an seinem Treffpunkt und ist an den Abschnitt gebunden", () => {
@@ -2656,6 +3254,27 @@ test("Fluid-Engine-Blockauswahl bestätigt den Code-Eintrag erst nach dem Scroll
   assert.deepEqual(JSON.parse(JSON.stringify(operation(request))), target);
   assert.deepEqual(JSON.parse(JSON.stringify(operation(request))), target);
   assert.equal(scrolls, 2);
+});
+
+test("Der gespeicherte Code bleibt in einem höheren Rasterblock über eine sichtbare eigene Fläche erreichbar", () => {
+  const { document, element, box, operation } = cmsDomFixture({ innerWidth: 1000, innerHeight: 500 });
+  const pageId = "6af4934c305b39408cc75520", sectionId = "e".repeat(24), blockId = `block-${"a".repeat(24)}`;
+  document.body = { id: `collection-${pageId}` };
+  document.URL = pageUrl;
+  document.documentElement = { clientWidth: 1000, clientHeight: 500 };
+  const rect = box(120, -100, 450, 900);
+  const code = element("div", { attrs: { id: blockId, "data-sqsp-block": "code", "data-definition-name": "website.components.code" }, rect });
+  const gridCell = element("div", { attrs: { role: "gridcell", "data-block-id": blockId.slice(6) }, rect }, [code]);
+  const section = element("section", { attrs: { "data-section-id": sectionId } }, [gridCell]);
+  document.append(element("main", {}, [element("article", {}, [section])]));
+  const query = { operation: "code-block-point", pageUrl, pageId, sectionId, blockId };
+  assert.deepEqual({ ...operation(query)?.point }, { x: 345, y: 250 });
+  const button = element("button", { rect });
+  code.append(button);
+  document.elementFromPoint = () => button;
+  assert.equal(operation(query), null);
+  document.elementFromPoint = () => code;
+  assert.equal(operation({ ...query, sectionId: "f".repeat(24) }), null);
 });
 
 test("Klassischer Blockeinfügepunkt bindet Plus, Abschnitt und Seite auch neben anderen Einfügepunkten", () => {
@@ -3988,4 +4607,451 @@ test("Top-Portal wird nur nach eindeutiger Auswahl der Zielgalerie geöffnet", a
     assert.equal(portalClicks, selected ? 1 : 0);
     assert.equal(result.results[0].status, selected ? "written" : "failed");
   }
+});
+
+const existingGalleryUrl = "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/alcedoatthis";
+const existingGalleryPageId = "a0".repeat(12), existingGallerySectionId = "b1".repeat(12), nativeGalleryItemId = "c2".repeat(12);
+const existingGalleryModalId = "m12345678-1234-1234-1234-123456789012";
+const publicGalleryItemId = "679xnasad5jabrsiqsy8lmlezu7acl";
+const existingGalleryTarget = { url: existingGalleryUrl, collectionId: existingGalleryPageId,
+  nativeGallery: { sectionId: existingGallerySectionId, items: [{ itemId: publicGalleryItemId, source: sourceUrl }] } };
+
+function existingGalleryProbeFixture({ dirty = false, wrongSection = false, foreignManager = false, unboundClose = false, replacedFrame = false } = {}) {
+  const admin = "https://vanilla-gerbil-jwnp.squarespace.com/config/pages", actions = [];
+  let editing = dirty, manager = false, expectedEpoch = 11;
+  const request = code => JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
+  const renderedImage = `${sourceUrl}?format=750w`;
+  const top = { framesInSubtree: [], async executeJavaScript(code) {
+    const { operation, scope, modalId } = request(code);
+    if (scope === "top") return { iframeCount: 1, iframeSource: frame.url, modalOpen: manager,
+      galleryEditor: manager ? { status: "observed", modalId: existingGalleryModalId, items: [{ cmsItemId: nativeGalleryItemId,
+        index: "0", sourceCount: 1, sourceUrl: foreignManager ? sourceUrl.replace("9622dd4a", "22222222") : renderedImage }] }
+        : { status: "unknown", items: [] } };
+    if (operation === "session") return { adminNavigation: true };
+    if (operation === "document-epoch") return 10;
+    if (operation === "preview-state") return { iframeCount: 1, iframeSrc: frame.url, mode: editing ? "editing" : "preview", saveDisabled: !dirty, dialogOpen: manager };
+    if (operation === "edit-page") return { point: { x: 1, y: 10 } };
+    if (operation === "map-gallery-hover") {
+      if (replacedFrame) expectedEpoch++;
+      return { point: { x: 2, y: 20 } };
+    }
+    if (operation === "gallery-control") return { point: { x: 3, y: 30 } };
+    if (operation === "close-gallery") {
+      assert.equal(modalId, existingGalleryModalId);
+      return unboundClose ? null : { point: { x: 4, y: 40 } };
+    }
+    if (operation === "exit-page") return { point: { x: 5, y: 50 } };
+    assert.fail(`Unexpected gallery probe operation: ${operation}`);
+  } };
+  const frame = { parent: top, url: existingGalleryUrl, async executeJavaScript(code) {
+    const { operation, scope, sectionId, pageId, sourceUrl: anchorSource } = request(code);
+    if (scope === "frame") return { status: "partial", page: { id: existingGalleryPageId, url: frame.url }, reasonCodes: [],
+      galleries: [{ sectionId: wrongSection ? "ee".repeat(12) : existingGallerySectionId, previewImageCount: 1, previewImages: [{ sourceUrl: renderedImage }] }] };
+    if (operation === "draft-collection-identity") return pageId === existingGalleryPageId;
+    if (operation === "document-epoch") return expectedEpoch;
+    if (operation === "gallery-hover") {
+      assert.equal(pageId, existingGalleryPageId);
+      assert.equal(sectionId, existingGallerySectionId);
+      assert.equal(anchorSource, renderedImage);
+      return { point: { x: 250, y: 300 }, viewport: { width: 900, height: 700 } };
+    }
+    assert.fail(`Unexpected gallery frame operation: ${operation}`);
+  } };
+  top.framesInSubtree = [frame];
+  return { actions, state: () => ({ editing, manager }), contents: { mainFrame: top, getURL: () => admin,
+    sendInputEvent(event) {
+      assert.ok(["mouseDown", "mouseUp", "mouseMove"].includes(event.type));
+      if (event.type !== "mouseUp") return;
+      actions.push(event.x);
+      if (event.x === 1) editing = true;
+      else if (event.x === 3) manager = true;
+      else if (event.x === 4) manager = false;
+      else if (event.x === 5) editing = false;
+      else assert.fail(`Unexpected gallery probe click: ${event.x}`);
+    },
+    insertText() { assert.fail("The gallery probe must never write to the website."); },
+    loadURL() { assert.fail("The gallery probe is already in the page administration."); },
+  } };
+}
+
+test("Der Galerietest öffnet und schließt nur die geprüfte Galerie in einem sauberen Editor", async () => {
+  assert.equal(createSquarespaceGalleryDriver().probeExistingGallery, undefined);
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 30, waitMs: 1 });
+  const fixture = existingGalleryProbeFixture();
+  const binding = await driver.probeExistingGallery(fixture.contents, existingGalleryTarget, { pageTitle: "Eisvogel" });
+  assert.deepEqual(binding, { pageId: existingGalleryPageId, path: new URL(existingGalleryUrl).pathname, sectionId: existingGallerySectionId,
+    modalId: existingGalleryModalId, items: [{ itemId: publicGalleryItemId, cmsItemId: nativeGalleryItemId,
+      assetId: "9622dd4a-4c08-4910-b3ed-32487f5454cb", source: `${sourceUrl}?format=750w` }] });
+  assert.deepEqual(fixture.actions, [1, 3, 4, 5]);
+  assert.deepEqual(fixture.state(), { editing: false, manager: false });
+});
+
+test("Der Galerietest lässt offene Änderungen und einen nicht bestätigten Dialog unangetastet", async () => {
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 30, waitMs: 1 });
+  for (const [options, actions, manager] of [
+    [{ dirty: true }, [], false], [{ wrongSection: true }, [], false], [{ replacedFrame: true }, [1], false],
+    [{ foreignManager: true }, [1, 3], true], [{ unboundClose: true }, [1, 3], true],
+  ]) {
+    const fixture = existingGalleryProbeFixture(options);
+    await assert.rejects(driver.probeExistingGallery(fixture.contents, existingGalleryTarget), { statusCode: 409 });
+    assert.deepEqual(fixture.actions, actions, JSON.stringify(options));
+    assert.equal(fixture.state().manager, manager);
+  }
+});
+
+test("Der gebundene Galerieabschluss akzeptiert nur dieselbe sichtbare Dialogkennung", () => {
+  const gallery = galleryModalFixture();
+  gallery.dialog.attrs["data-modal-id"] = existingGalleryModalId;
+  gallery.dialog.append(gallery.element("button", { text: "Schließen", rect: gallery.box(900, 105, 80, 35) }));
+  const request = { operation: "close-gallery", modalId: existingGalleryModalId };
+  assert.ok(gallery.operation(request)?.point);
+  assert.equal(gallery.operation({ ...request, modalId: "m12345678-1234-1234-1234-123456789022" }), null);
+  gallery.document.append(gallery.element("div", { attrs: { role: "alertdialog" }, rect: gallery.box(300, 600, 100, 100) }));
+  assert.equal(gallery.operation(request), null);
+});
+
+test("Gebundener Galeriehover verlangt die richtige Sammlung und den eindeutigen Abschnitt im Artikel", () => {
+  const dom = cmsDomFixture({ innerWidth: 1000, innerHeight: 700 });
+  dom.document.body = dom.document;
+  dom.document.id = `collection-${existingGalleryPageId}`;
+  dom.document.URL = existingGalleryUrl;
+  const renderedSrc = `${sourceUrl}?format=750w`;
+  const section = dom.element("section", { attrs: { "data-section-id": existingGallerySectionId, "data-sqsp-section": "gallery" },
+    rect: dom.box(20, 20, 900, 600) }, [dom.element("img", { attrs: { src: renderedSrc, "data-src": sourceUrl.replace("IMGP2101", "different") },
+    rect: dom.box(20, 20, 900, 600) })]);
+  dom.document.append(dom.element("main", {}, [dom.element("article", {}, [section])]));
+  const request = { operation: "gallery-hover", pageUrl: existingGalleryUrl, pageId: existingGalleryPageId,
+    sectionId: existingGallerySectionId, sourceUrl: renderedSrc };
+  assert.ok(dom.operation(request)?.point);
+  assert.equal(dom.operation({ ...request, pageId: "ee".repeat(12) }), null);
+  assert.equal(dom.operation({ ...request, sectionId: "ee".repeat(12) }), null);
+  section.append(dom.element("div", { attrs: { class: "gallery-grid", "data-controller": "GalleryGrid", "data-section-id": existingGallerySectionId } }));
+  assert.ok(dom.operation(request)?.point);
+  dom.document.append(dom.element("section", { attrs: { "data-section-id": existingGallerySectionId } }));
+  assert.equal(dom.operation(request), null);
+  assert.equal(dom.calls.filter(([type]) => type === "click").length, 0);
+});
+
+function existingGallerySortFixture({ missingSorter = false, wrongDestination = false, previewStale = false, corruptDrop = false } = {}) {
+  const items = Array.from({ length: 4 }, (_, index) => ({ itemId: `public-image-${index + 1}`, cmsItemId: `${index + 1}`.repeat(24),
+    source: sourceUrl.replace("9622dd4a", `${index + 1}`.repeat(8)) }));
+  const order = [items[2], items[1], items[3], items[0]].map(item => item.itemId);
+  const target = { ...existingGalleryTarget, nativeGallery: { sectionId: existingGallerySectionId,
+    items: items.map(({ itemId, source }) => ({ itemId, source })) } };
+  const assets = items.map(({ itemId }, index) => ({ itemId, assetId: `draft-photo-${index + 1}`,
+    bytes: 100, mimeType: "image/jpeg", sha256: `${index + 1}`.repeat(64) }));
+  const body = { schemaVersion: 1, target, order, beforeFingerprint: "ab".repeat(32), surroundingsFingerprint: "ab".repeat(32), assets };
+  const plan = { ...body, planFingerprint: fingerprint(body) };
+  const fixture = existingGalleryProbeFixture(), { contents } = fixture;
+  const top = contents.mainFrame, frame = top.framesInSubtree[0], primarySource = `${items[0].source}?format=750w`;
+  const readTop = top.executeJavaScript, readFrame = frame.executeJavaScript, send = contents.sendInputEvent;
+  let rows = [...items], preview = [...items], focusedId = null, active = null, overIndex = null, announcement = "";
+  const keystrokes = [], authorizations = [];
+  const input = code => JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
+  top.executeJavaScript = async code => {
+    const request = input(code);
+    if (request.operation === "gallery-sort-state") {
+      assert.equal(request.modalId, existingGalleryModalId);
+      if (missingSorter || !fixture.state().manager || !rows.every((item, index) => item.cmsItemId === request.expectedPreviousIds[index])) return null;
+      if (request.placeFocus) focusedId = request.cmsItemId;
+      return { modalId: existingGalleryModalId, focusedId, announcement, rows: rows.map(({ cmsItemId, source }, index) => ({ cmsItemId,
+        source: `${source}?format=300w`, x: 100 + (index % 2) * 180, y: 100 + Math.floor(index / 2) * 160 })) };
+    }
+    const result = await readTop(code);
+    if (request.scope === "top" && result.modalOpen) result.galleryEditor.items = rows.map(({ cmsItemId, source }, index) => ({ cmsItemId,
+      index: String(index), sourceCount: 1, sourceUrl: `${source}?format=750w` }));
+    return result;
+  };
+  frame.executeJavaScript = async code => {
+    const request = input(code);
+    if (request.operation === "gallery-hover") {
+      assert.equal(request.sectionId, existingGallerySectionId);
+      assert.equal(request.sourceUrl, primarySource);
+      return { point: { x: 300, y: 300 }, viewport: { width: 900, height: 700 } };
+    }
+    const result = await readFrame(code);
+    if (request.scope === "frame") result.galleries = [{ sectionId: existingGallerySectionId, previewImageCount: preview.length,
+      previewImages: preview.map(({ source }) => ({ sourceUrl: `${source}?format=750w` })) }];
+    return result;
+  };
+  contents.sendInputEvent = event => {
+    if (event.type === "keyDown") {
+      keystrokes.push(event.keyCode);
+      return;
+    }
+    if (event.type !== "keyUp") {
+      send(event);
+      if (event.type === "mouseUp" && event.x === 4 && !previewStale) preview = [...rows];
+      return;
+    }
+    assert.equal(keystrokes.at(-1), event.keyCode);
+    const key = event.keyCode;
+    if (key === "Space" && active) {
+      const mover = rows.find(item => item.cmsItemId === active), overId = rows[overIndex].cmsItemId;
+      rows = rows.filter(item => item !== mover);
+      rows.splice(overIndex, 0, mover);
+      if (corruptDrop) rows.reverse();
+      announcement = `Draggable item item-${active} was dropped over droppable area item-${overId}`;
+      focusedId = active = null;
+      return;
+    }
+    if (key === "Space") {
+      active = focusedId;
+      overIndex = rows.findIndex(item => item.cmsItemId === active);
+    } else if (wrongDestination) overIndex = (overIndex + 1) % rows.length;
+    else overIndex += { Left: -1, Right: 1, Up: -2 }[key];
+    announcement = `Draggable item item-${active} was moved over droppable area item-${rows[overIndex].cmsItemId}.`;
+  };
+  const scope = { pageId: existingGalleryPageId, path: new URL(existingGalleryUrl).pathname, sectionId: existingGallerySectionId,
+    planFingerprint: plan.planFingerprint };
+  return { ...fixture, plan, scope, keystrokes, authorizations, order: () => rows.map(item => item.itemId),
+    forgetFocus() { focusedId = null; }, auth(phase, observed) { assert.deepEqual(observed, scope); authorizations.push([phase, keystrokes.length]); return true; } };
+}
+
+test("Die native Galerie-Neusortierung prüft Freigabe, Ziel und Reihenfolge bei jeder Taste", async () => {
+  const f = existingGallerySortFixture();
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 100, waitMs: 1 });
+  const report = await driver.reorderExistingGallery(f.contents, f.plan, {
+    beforeWrite: async bound => f.auth("start", bound), assertWritable: async bound => f.auth("continue", bound),
+  });
+  assert.deepEqual(report, { ...f.scope, phase: "after", order: f.plan.order });
+  assert.deepEqual(f.order(), f.plan.order);
+  assert.deepEqual(f.actions, [1, 3, 4, 5]);
+  assert.deepEqual(f.keystrokes, ["Space", "Up", "Space", "Space", "Up", "Right", "Space", "Space", "Left", "Space"]);
+  assert.deepEqual(f.authorizations, [...f.keystrokes.map((_key, index) => [index ? "continue" : "start", index]),
+    ["continue", f.keystrokes.length]]);
+});
+
+test("Die native Galerie-Neusortierung stoppt vor zweifelhaften Eingaben und wiederholt keine Taste", async () => {
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 40, waitMs: 1 });
+  for (const [options, keys] of [
+    [{ missingSorter: true }, []], [{ loseFocus: true }, []], [{ revoke: true }, ["Space"]],
+    [{ wrongDestination: true }, ["Space", "Up"]], [{ corruptDrop: true }, ["Space", "Up", "Space"]],
+  ]) {
+    const f = existingGallerySortFixture(options);
+    await assert.rejects(driver.reorderExistingGallery(f.contents, f.plan, {
+      beforeWrite: async bound => { if (options.loseFocus) f.forgetFocus(); return f.auth("start", bound); },
+      assertWritable: async bound => f.auth("continue", bound) && !options.revoke,
+    }), { statusCode: 409 });
+    assert.deepEqual(f.keystrokes, keys, JSON.stringify(options));
+    assert.deepEqual(f.actions, [1, 3]);
+    if (options.missingSorter) assert.deepEqual(f.authorizations, []);
+  }
+});
+
+test("Die Galerie-Neusortierung gilt erst mit der nach Schließen bestätigten Vorschau", async () => {
+  const f = existingGallerySortFixture({ previewStale: true });
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 40, waitMs: 1 });
+  await assert.rejects(driver.reorderExistingGallery(f.contents, f.plan, {
+    beforeWrite: async bound => f.auth("start", bound), assertWritable: async bound => f.auth("continue", bound),
+  }), { statusCode: 409 });
+  assert.deepEqual(f.order(), f.plan.order);
+  assert.deepEqual(f.actions, [1, 3, 4]);
+});
+
+test("Ein Widerruf vor dem Schließen lässt die bereits abgelegte Galeriereihenfolge zur Prüfung geöffnet", async () => {
+  const f = existingGallerySortFixture();
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 40, waitMs: 1 });
+  await assert.rejects(driver.reorderExistingGallery(f.contents, f.plan, {
+    beforeWrite: async bound => f.auth("start", bound),
+    assertWritable: async bound => f.auth("continue", bound) && f.keystrokes.length < 10,
+  }), { statusCode: 409 });
+  assert.deepEqual(f.order(), f.plan.order);
+  assert.deepEqual(f.actions, [1, 3]);
+  assert.equal(f.state().manager, true);
+});
+
+test("Die Sortierbindung fokussiert genau den beobachteten nativen Griff neben dem Bild", () => {
+  const gallery = galleryModalFixture({ paneCount: 2 });
+  gallery.dialog.attrs["data-modal-id"] = existingGalleryModalId;
+  const ids = ["11".repeat(12), "22".repeat(12)];
+  const handles = gallery.thumbnails.map((row, index) => {
+    row.attrs["data-itemid"] = ids[index];
+    row.attrs["data-index"] = String(index);
+    const handle = gallery.element("button", { attrs: { "data-cypress": "draggable-handle" } });
+    row.append(handle);
+    return handle;
+  });
+  const announcement = gallery.element("div", { attrs: { "aria-live": "assertive" }, text: "" });
+  gallery.dialog.append(announcement);
+  const request = { operation: "gallery-sort-state", modalId: existingGalleryModalId, expectedPreviousIds: ids, cmsItemId: ids[1], placeFocus: true };
+  assert.equal(gallery.operation(request)?.focusedId, ids[1]);
+  assert.equal(gallery.document.activeElement, handles[1]);
+  gallery.document.activeElement = handles[0];
+  assert.equal(gallery.operation({ ...request, placeFocus: false })?.focusedId, ids[0]);
+  assert.equal(gallery.operation({ ...request, expectedPreviousIds: [...ids].reverse() }), null);
+  gallery.thumbnails[1].append(gallery.element("button", { attrs: { "data-cypress": "draggable-handle" } }));
+  assert.equal(gallery.operation(request), null);
+});
+
+function existingGalleryAppendFixture({ invalidBytes = false, foreignSlot = false, receiptFails = false, showCaptions = true, captionMode = showCaptions,
+  corruptPreview = false, revokeDescription = false } = {}) {
+  const fixture = existingGalleryProbeFixture(), { contents } = fixture, actions = [], uploads = [];
+  const top = contents.mainFrame, frame = top.framesInSubtree[0], readTop = top.executeJavaScript, readFrame = frame.executeJavaScript;
+  const send = contents.sendInputEvent, parse = code => JSON.parse(code.slice(code.lastIndexOf(")(") + 2, -1));
+  const source = item => item.sourceUrl.replace("/content/v1/", "/content/v2/namespaces/website/libraries/") + "?format=750w";
+  const rows = [{ cmsItemId: nativeGalleryItemId, sourceUrl, description: "Bestehendes Foto" }];
+  const media = new Map(), additions = ["Erstes neues Foto", "Zweites neues Foto"].map((alt, index) => {
+    const id = `gallery-usage-${index + 1}`, assetId = `draft-photo-${index + 1}`, bytes = Buffer.from(`approved photograph ${index + 1}`);
+    const sha256 = createHash("sha256").update(bytes).digest("hex"), mimeType = "image/jpeg";
+    const fileName = websiteGalleryUploadFileName({ id, sha256, mimeType }, index + 1);
+    media.set(assetId, bytes);
+    return { id, assetId, sha256, bytes: bytes.length, mimeType, alt, caption: showCaptions ? alt : "", attribution: "", fileName };
+  });
+  let selected, focus = false, currentUploads = 0, previewCount = 1;
+  top.executeJavaScript = async code => {
+    const request = parse(code);
+    if (request.accept === "image/png,image/gif,image/jpeg,image/webp") {
+      assert.equal(request.frameUrl, existingGalleryUrl);
+      assert.equal(fixture.state().manager, true);
+      if (request.confirming) return request.expected.modalId === existingGalleryModalId;
+      const current = { modalId: existingGalleryModalId, rowIds: rows.map(row => row.cmsItemId) };
+      if (!request.file) return current;
+      assert.deepEqual(request.expected, current);
+      const expected = additions[currentUploads], file = request.file;
+      assert.equal(file.name, expected.fileName);
+      assert.deepEqual(Buffer.from(file.base64, "base64"), media.get(expected.assetId));
+      actions.push(`upload-${++currentUploads}`);
+      const cmsAssetId = `${currentUploads}`.repeat(8) + "-4c08-4910-b3ed-32487f5454cb";
+      const newRow = { cmsItemId: `${currentUploads + 1}`.repeat(24), cmsAssetId, description: "", sourceUrl: sourceUrl
+        .replace("9622dd4a-4c08-4910-b3ed-32487f5454cb", cmsAssetId).replace("IMGP2101.JPG", file.name) };
+      if (foreignSlot) rows.unshift(newRow);
+      else rows.push(newRow);
+      return true;
+    }
+    if (request.operation === "gallery-bound-order") {
+      assert.equal(request.modalId, existingGalleryModalId);
+      return { modalId: existingGalleryModalId, rows: rows.map(item => ({ cmsItemId: item.cmsItemId, source: source(item) })) };
+    }
+    if (["select-image", "description", "focus-description", "blur-description"].includes(request.operation)) {
+      const row = rows.find(item => item.cmsItemId === request.cmsItemId && item.sourceUrl === request.sourceUrl);
+      assert.ok(row && row.cmsItemId !== nativeGalleryItemId);
+      assert.equal(request.modalId, existingGalleryModalId);
+      if (request.operation === "select-image") return { point: { x: 6, y: Number(row.cmsItemId[0]) } };
+      if (row !== selected || request.expectedDescription !== undefined && request.expectedDescription !== row.description) return null;
+      if (request.operation === "description") return { sourceUrl: source(row), description: row.description,
+        plainText: true, focused: focus, selected: focus };
+      focus = request.operation === "focus-description";
+      return true;
+    }
+    return readTop(code);
+  };
+  frame.executeJavaScript = async code => {
+    const request = parse(code);
+    if (request.operation === "gallery-caption-state") {
+      assert.equal(request.sectionId, existingGallerySectionId);
+      return captionMode;
+    }
+    const result = await readFrame(code);
+    if (request.scope === "frame") result.galleries = [{ sectionId: existingGallerySectionId, previewImageCount: previewCount,
+      previewImages: rows.slice(0, previewCount).map((item, index) => ({ sourceUrl: `${item.sourceUrl}?format=750w`,
+        renderedText: { alt: corruptPreview && index === 1 ? "andere Beschreibung" : item.description,
+          caption: captionMode ? item.description : null } })) }];
+    return result;
+  };
+  contents.sendInputEvent = event => {
+    if (event.x === 6) {
+      if (event.type === "mouseUp") selected = rows.find(item => Number(item.cmsItemId[0]) === event.y);
+      return;
+    }
+    send(event);
+    if (event.type === "mouseUp" && event.x === 4) previewCount = rows.length;
+  };
+  contents.insertText = async text => {
+    assert.equal(focus, true);
+    const usage = additions.find(item => item.alt === text);
+    assert.equal(uploads.some(item => item.cmsItemId === selected.cmsItemId && item.usageId === usage.id), true);
+    actions.push(`text-${usage.id}`);
+    selected.description = text;
+  };
+  const body = { schemaVersion: 1, operationId: "a1234567-1234-4234-8234-123456789012", target: existingGalleryTarget,
+    assets: [{ itemId: publicGalleryItemId, assetId: "retained-image", sha256: "aa".repeat(32), bytes: 50, mimeType: "image/jpeg" }],
+    additions, showCaptions, beforeFingerprint: "ab".repeat(32), surroundingsFingerprint: "cd".repeat(32) };
+  const plan = { ...body, planFingerprint: fingerprint(body) };
+  const scope = { pageId: existingGalleryPageId, path: new URL(existingGalleryUrl).pathname, sectionId: existingGallerySectionId,
+    planFingerprint: plan.planFingerprint };
+  const callbacks = {
+    readMedia: async id => invalidBytes ? Buffer.from("wrong contents") : media.get(id),
+    async beforeWrite(bound) { assert.deepEqual(bound, scope); actions.push("start"); return true; },
+    async assertWritable(bound) { assert.deepEqual(bound, scope); actions.push("authorise"); return !revokeDescription || !focus; },
+    async rememberUpload(bound, receipt) {
+      assert.deepEqual(bound, scope);
+      assert.equal(receipt.fileName, additions[uploads.length].fileName);
+      uploads.push(receipt);
+      actions.push(`remember-${uploads.length}`);
+      return !receiptFails;
+    },
+  };
+  return { ...fixture, plan, scope, callbacks, fileActions: actions, uploads, rows };
+}
+
+test("Der veröffentlichte Galerieanhang bestätigt jede neue Datei und speichert den Beleg vor dem Bildtext", async () => {
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 100, waitMs: 1 });
+  assert.equal(createSquarespaceGalleryDriver().appendExistingGallery, undefined);
+  for (const showCaptions of [false, true]) {
+    const f = existingGalleryAppendFixture({ showCaptions });
+    const result = await driver.appendExistingGallery(f.contents, f.plan, f.callbacks);
+    const items = f.rows.map(({ cmsItemId, sourceUrl: url, cmsAssetId }) => ({ cmsItemId,
+      cmsAssetId: cmsAssetId || "9622dd4a-4c08-4910-b3ed-32487f5454cb", sourceUrl: url }));
+    assert.deepEqual(result, { ...f.scope, phase: "after", items, uploads: f.uploads });
+    assert.deepEqual(f.rows.map(row => row.description), ["Bestehendes Foto", ...f.plan.additions.map(item => item.alt)]);
+    assert.deepEqual(f.fileActions.filter(action => action !== "authorise"), ["start", "upload-1", "remember-1", "text-gallery-usage-1",
+      "upload-2", "remember-2", "text-gallery-usage-2"]);
+    assert.equal(f.fileActions[f.fileActions.indexOf("upload-2") - 1], "authorise");
+    assert.deepEqual(f.actions, [1, 3, 4, 5]);
+  }
+});
+
+test("Der Galerieanhang stoppt bei abweichenden Dateien, Platzierung, Beschriftungsmodus und Beleg", async () => {
+  const driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 60, waitMs: 1 });
+  for (const [options, script] of [
+    [{ invalidBytes: true }, []], [{ captionMode: false }, []],
+    [{ foreignSlot: true }, ["start", "upload-1"]], [{ receiptFails: true }, ["start", "upload-1", "remember-1"]],
+    [{ revokeDescription: true }, ["start", "upload-1", "remember-1"]],
+  ]) {
+    const f = existingGalleryAppendFixture(options);
+    await assert.rejects(driver.appendExistingGallery(f.contents, f.plan, f.callbacks), { statusCode: 409 });
+    assert.deepEqual(f.fileActions.filter(action => action !== "authorise"), script);
+    assert.deepEqual(f.actions, [1, 3]);
+  }
+});
+
+test("Der Galerieanhang meldet bei abweichender Bildbeschreibung in der Vorschau keinen Erfolg", async () => {
+  const f = existingGalleryAppendFixture({ corruptPreview: true }), driver = createSquarespaceGalleryDriver({ enablePageAuthoring: true, timeoutMs: 60, waitMs: 1 });
+  await assert.rejects(driver.appendExistingGallery(f.contents, f.plan, f.callbacks), { statusCode: 409 });
+  assert.equal(f.uploads.length, 2);
+  assert.deepEqual(f.actions, [1, 3, 4]);
+});
+
+test("Die Bildbeschreibung ist im Galerieanhang an Dialog, Editorzeile, CDN-Quelle und Text gebunden", () => {
+  const gallery = galleryModalFixture({ paneCount: 1 });
+  gallery.dialog.attrs["data-modal-id"] = existingGalleryModalId;
+  const cmsItemId = "ef".repeat(12), alias = sourceUrl.replace("/content/v1/", "/content/v2/namespaces/website/libraries/");
+  gallery.thumbnails[0].attrs["data-itemid"] = cmsItemId;
+  gallery.thumbnails[0].attrs["data-index"] = "0";
+  for (const image of [gallery.thumbnails[0].querySelector("img"), gallery.panes[0].querySelector("img")]) image.currentSrc = `${alias}?format=750w`;
+  const modal = { modalId: existingGalleryModalId, cmsItemId, sourceUrl, sourceAliases: [alias] };
+  assert.equal(gallery.operation({ ...modal, operation: "gallery-bound-order" })?.rows[0].cmsItemId, cmsItemId);
+  assert.equal(gallery.operation({ ...modal, operation: "focus-description", expectedDescription: "abgewichener Text" }), null);
+  assert.equal(gallery.operation({ ...modal, cmsItemId: "ee".repeat(12), operation: "description" }), null);
+  assert.equal(gallery.operation({ ...modal, operation: "focus-description", expectedDescription: gallery.field.value }), true);
+  assert.equal(gallery.operation({ ...modal, operation: "description" }).focused, true);
+  assert.equal(gallery.operation({ ...modal, operation: "blur-description", expectedDescription: gallery.field.value }), true);
+});
+
+test("Das Einlesen des Beschriftungsmodus verlangt den eindeutigen Galeriecontroller der Artseite", () => {
+  const dom = cmsDomFixture();
+  dom.document.body = dom.document;
+  dom.document.id = `collection-${existingGalleryPageId}`;
+  dom.document.URL = existingGalleryUrl;
+  const attrs = { class: "gallery-grid", "data-controller": "GalleryGrid", "data-section-id": existingGallerySectionId, "data-show-captions": "true" };
+  const controller = dom.element("div", { attrs });
+  const section = dom.element("section", { attrs: { "data-section-id": existingGallerySectionId, "data-sqsp-section": "gallery" } }, [controller]);
+  dom.document.append(dom.element("main", {}, [dom.element("article", {}, [section])]));
+  const scope = { operation: "gallery-caption-state", pageId: existingGalleryPageId, sectionId: existingGallerySectionId, pageUrl: existingGalleryUrl };
+  assert.equal(dom.operation(scope), true);
+  attrs["data-show-captions"] = "false";
+  assert.equal(dom.operation(scope), false);
+  section.append(dom.element("div", { attrs: { ...attrs } }));
+  assert.equal(dom.operation(scope), null);
 });

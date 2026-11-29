@@ -76,6 +76,7 @@ function fixture({ editMode = false, realSettings = false } = {}) {
   }
   const controller = context.SpeciesExplorerHeader.setupHeader({ state, elements, documentRef,
     createDialogController: context.SpeciesExplorerDialogs.createDialogController,
+    onProjectLogin: () => calls.push(["project-login"]),
     onDatabaseActions: (options) => options.section === "settings" && realSettings ? settingsController.openSettings() : calls.push(["database", options.section]) });
   nodes.get("#pipeline-menu-button").addEventListener("click", () => calls.push(["pipeline"]));
   nodes.get("#website-pages-check").addEventListener("click", () => calls.push(["website"]));
@@ -130,6 +131,57 @@ test("Änderungen offen öffnet die Übertragungsvorschau nur als verfügbare Ak
   assert.deepEqual(f.calls, [["database", "transfer"]]);
 });
 
+test("Direkte Projektanmeldung funktioniert im Lesemodus und bleibt an die aktuelle Schreibsitzung gebunden", () => {
+  const f = fixture();
+  const button = f.nodes.get("#database-transfer-button");
+  button.hidden = false;
+  button.setAttribute("aria-controls", "shared-project-dialog");
+  f.state.workspace = "shared-project";
+  const status = { connection: "online", readOnlySession: true, readerAccount: false };
+  f.state.workspaceStatus = status;
+  button.click();
+  assert.deepEqual(f.calls, [["project-login"]]);
+  for (const change of [{ readerAccount: true }, { connection: "offline" }, { editorUpdateRequired: true }, { readOnlySession: false }]) {
+    f.state.workspaceStatus = { ...status, ...change };
+    button.click();
+  }
+  f.state.workspaceStatus = status;
+  f.foreign.open = true;
+  button.click();
+  assert.deepEqual(f.calls, [["project-login"]]);
+});
+
+test("Abgleich offen öffnet die Prüfhinweise ohne Fachaktion und bleibt an den aktuellen Projektzugriff gebunden", () => {
+  const f = fixture({ editMode: true });
+  const action = f.nodes.get("#database-transfer-button");
+  action.hidden = false;
+  const online = { available: true, connection: "online", pending: 1, permissions: { canEdit: true } };
+  Object.assign(f.state, { workspace: "shared-project", workspaceStatus: online });
+  f.appButton.click();
+  action.click();
+  assert.equal(f.inspection.open, true);
+  assert.equal(f.appMenu.hidden, true);
+  assert.deepEqual(f.calls, []);
+  f.nodes.get("#inspection-close").click();
+  assert.equal(f.documentRef.activeElement, action);
+  for (const changed of [{ connection: "offline" }, { readOnlySession: true }, { readerAccount: true }, { available: false },
+    { editorUpdateRequired: true }, { permissions: { canEdit: false } }, { pending: 0 }]) {
+    f.state.workspaceStatus = { ...online, ...changed };
+    action.click();
+    assert.equal(f.inspection.open, false);
+  }
+  f.state.workspaceStatus = online;
+  action.click();
+  action.hidden = true;
+  f.nodes.get("#inspection-close").click();
+  assert.equal(f.documentRef.activeElement, f.appButton);
+  action.hidden = false;
+  f.foreign.open = true;
+  action.click();
+  assert.equal(f.inspection.open, false);
+  assert.deepEqual(f.calls, []);
+});
+
 test("Pfeiltasten/Home/End, Escape und Tab führen Fokus ohne versteckte Ziele oder fremde Dialoge", () => {
   const f = fixture({ editMode: true });
   f.appButton.dispatch("keydown", { key: "ArrowDown" });
@@ -172,12 +224,13 @@ test("HTML trennt reine Statusinfo und Modustext von Aktionen und hält alle Bes
   const inspection = html.slice(html.indexOf('<dialog id="inspection-dialog"'), html.indexOf('<dialog id="website-alt-texts-dialog"'));
   assert.match(header, /<div id="database-status"[^>]*role="status"/);
   assert.doesNotMatch(header, /<button[^>]*id="database-status"/);
-  assert.match(header, /<button id="database-transfer-button"[^>]*aria-haspopup="dialog"[^>]*hidden>Änderungen offen/);
+  assert.match(header, /<button id="database-transfer-button"[^>]*aria-haspopup="dialog"[^>]*hidden><span data-database-action-label>Änderungen offen/);
   assert.match(header, /<button id="edit-mode-toggle"[^>]*>🔒<\/button>/);
   assert.match(header, /id="edit-mode-status">Lesemodus<\/span>/);
-  assert.match(header, /id="species-count"/); assert.match(header, /value="local">Lokaler Bestand/);
-  assert.match(header, /value="shared-project">Gemeinsamer FN-Bestand/);
-  for (const id of ["species-count", "species-workspace", "pipeline-menu-button", "website-pages-check", "website-alt-texts-open",
+  assert.match(header, /class="header-workspace-label">Artbestand<\/span>/);
+  assert.doesNotMatch(header, /<select\b|Lokaler Bestand|Gemeinsamer FN-Bestand/);
+  assert.doesNotMatch(html, /Bestandsauswahl|id="shared-project-import-root"/);
+  for (const id of ["species-count", "pipeline-menu-button", "website-pages-check", "website-alt-texts-open",
     "asset-issues", "nc-count", "manual-map-count", "validation-details", "validation-overall", "species-workspace-refresh", "species-workspace-sync"]) {
     assert.equal([...html.matchAll(new RegExp(`id="${id}"`, "g"))].length, 1, id);
   }

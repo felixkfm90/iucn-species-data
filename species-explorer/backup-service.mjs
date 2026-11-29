@@ -60,6 +60,8 @@ function initialBackupState(backupRoot) {
   };
 }
 
+const settingsWrites = new Map();
+
 export async function createBackupService({
   repoRoot,
   defaultBackupRoot,
@@ -72,6 +74,7 @@ export async function createBackupService({
   readArchives = readNasBackupArchives,
   tempSession = null,
   deviceBackupProvider = null,
+  workspaceProfileId = null,
 }) {
   let processHandle = null;
   let runPromise = null, previewPromise = null, operationController = null, closing = false;
@@ -102,6 +105,27 @@ export async function createBackupService({
     await atomicWriteJson(localSettingsPath, nextSettings);
   }
 
+  const hiddenProfiles = (value) => Array.isArray(value.hiddenLocalWorkspaceProfiles) ? value.hiddenLocalWorkspaceProfiles : [];
+
+  function updateSettings(mutate) {
+    const write = (settingsWrites.get(localSettingsPath) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const next = await loadExplorerSettings();
+      const nextBackupRoot = mutate(next);
+      next.updatedAt = new Date().toISOString();
+      await writeExplorerSettings(next);
+      settings = next;
+      if (nextBackupRoot !== undefined) {
+        currentBackupRoot = nextBackupRoot;
+        state.backupRoot = currentBackupRoot;
+      }
+      return publicSettingsPayload();
+    });
+    settingsWrites.set(localSettingsPath, write);
+    return write.finally(() => {
+      if (settingsWrites.get(localSettingsPath) === write) settingsWrites.delete(localSettingsPath);
+    });
+  }
+
   function publicSettingsPayload() {
     return {
       backupRoot: currentBackupRoot,
@@ -111,6 +135,7 @@ export async function createBackupService({
       maxBackups: MAX_BACKUPS,
       retentionPolicy: RETENTION_POLICY,
       deviceProfilesConfigured: Boolean(deviceBackupProvider),
+      localWorkspaceHidden: workspaceProfileId ? hiddenProfiles(settings).includes(workspaceProfileId) : null,
     };
   }
 
@@ -119,23 +144,26 @@ export async function createBackupService({
   }
 
   async function saveBackupSettings(payload = {}) {
-    if (isBackupActive()) {
-      const error = new Error("Während eines laufenden NAS-Backups kann der Backup-Pfad nicht geändert werden.");
-      error.statusCode = 409;
-      throw error;
+    return updateSettings(next => {
+      if (isBackupActive()) throw Object.assign(new Error("Während eines laufenden NAS-Backups kann der Backup-Pfad nicht geändert werden."), { statusCode: 409 });
+      const nextBackupRoot = payload.reset === true ? defaultBackupRoot : validateBackupRoot(payload.backupRoot);
+      if (nextBackupRoot === defaultBackupRoot) delete next.nasBackupRoot;
+      else next.nasBackupRoot = nextBackupRoot;
+      return nextBackupRoot;
+    });
+  }
+
+  async function saveWorkspaceSettings(payload) {
+    if (!workspaceProfileId) throw Object.assign(new Error("Das persönliche Explorer-Profil ist nicht verfügbar."), { statusCode: 409 });
+    if (typeof payload?.hidden !== "boolean" || Object.keys(payload).length !== 1) {
+      throw Object.assign(new Error("Die Sichtbarkeit des lokalen Bestands muss eindeutig angegeben werden."), { statusCode: 400 });
     }
-    const nextBackupRoot = payload.reset === true
-      ? defaultBackupRoot
-      : validateBackupRoot(payload.backupRoot);
-    const nextSettings = { ...settings };
-    if (nextBackupRoot === defaultBackupRoot) delete nextSettings.nasBackupRoot;
-    else nextSettings.nasBackupRoot = nextBackupRoot;
-    nextSettings.updatedAt = new Date().toISOString();
-    await writeExplorerSettings(nextSettings);
-    settings = nextSettings;
-    currentBackupRoot = nextBackupRoot;
-    state.backupRoot = currentBackupRoot;
-    return publicSettingsPayload();
+    return updateSettings(next => {
+      const profiles = hiddenProfiles(next).filter(id => id !== workspaceProfileId);
+      if (payload.hidden) profiles.push(workspaceProfileId);
+      if (profiles.length) next.hiddenLocalWorkspaceProfiles = profiles;
+      else delete next.hiddenLocalWorkspaceProfiles;
+    });
   }
 
   function powershellExecutable() {
@@ -381,6 +409,7 @@ export async function createBackupService({
   return {
     publicSettingsPayload,
     saveBackupSettings,
+    saveWorkspaceSettings,
     previewNasBackup,
     startNasBackup,
     isBackupActive,

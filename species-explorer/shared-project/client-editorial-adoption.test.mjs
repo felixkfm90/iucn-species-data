@@ -11,6 +11,7 @@ import { objectJson, transportJson, digest } from './security.mjs';
 import { validateSpeciesRecord } from './species-record.mjs';
 import { speciesPageSourceHash } from './species-editorial.mjs';
 import { buildPageEditorialAdoption } from './species-editorial-adoption.mjs';
+import { projectSpeciesRecordToReader } from './reader-projection.mjs';
 import { initialDocument, normalizeSpeciesSnapshot, NORMAL_ASSET_FILES } from '../page-authoring/model.mjs';
 import { encodePageAuthoringDraft, pageAuthoringObjectId } from '../page-authoring/shared.mjs';
 
@@ -78,6 +79,27 @@ async function scoped(fn) {
   }
 }
 
+test('public website address reaches the shared species through preview, sync and a separate client', () => scoped(async ({ store, a, b, species, object, filename, client, connect }) => {
+  const url = 'https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/fixture-owl';
+  const document = structuredClone(object.data.document);
+  document.sources.push({ id: 'public-fn-artseite', label: 'Öffentliche FN-Artseite', url, sha256: digest('published content') });
+  const data = encodePageAuthoringDraft({ id: object.data.pageId, revision: digest('published edition'), document });
+  assert.equal(store.submitChange(a.token, { changeId: randomUUID(), kind: 'page', id: object.id,
+    baseRevision: object.revision, data }).status, 'applied');
+  const editor = client();
+  await connect(editor);
+  const preview = await editor.previewPageEditorial(object.id, species.id);
+  assert.equal(preview.proposedEditorial.websiteUrl, url);
+  assert.equal(store.getObject(a.token, 'species', species.id).data.editorial.websiteUrl, null);
+  await editor.adoptPageEditorial(preview.token);
+  await editor.sync();
+  const second = client({ filename: path.join(path.dirname(filename), 'second-editor.sqlite') });
+  await connect(second, b.user.username);
+  await second.refresh();
+  assert.equal((await second.getObject('species', species.id)).data.editorial.websiteUrl, url);
+  assert.equal(store.getObject(a.token, 'species', species.id).approval, 'draft');
+}));
+
 test('editorial preview is curated, detached and read-only; adoption only stages the exact reader draft', () => scoped(async ({ store, a, species, object, filename, client, connect }) => {
   const requests = [], value = client({ fetchImpl: (url, options) => { requests.push({ url, method: options.method }); return fetch(url, options); } });
   await connect(value); const start = requests.length;
@@ -120,6 +142,91 @@ test('a staged editorial adoption survives restart and is sent only by explicit 
   assert.deepEqual(confirmed.data.editorial, staged.object.data.editorial);
   for (const key of readonlyKeys) assert.deepEqual(confirmed.data[key], species.data[key], key);
   assert.ok(!sealed.includes(f.password));
+}));
+
+test('rubric choices stay sealed through restart and an older service cannot send the pending change', () => scoped(async ({ store, a, species, object, filename, client, connect }) => {
+  const current = structuredClone(species.data);
+  current.editorialRubrics = { appearance: { state: 'active', text: 'Manuell gepflegtes Aussehen' },
+    observation: { state: 'active', text: 'Eigener Beobachtungstipp' }, habitat: { state: 'in-preparation', text: 'Interner Text' },
+    food: { state: 'not-relevant', text: '' } };
+  const source = store.submitChange(a.token, { changeId: randomUUID(), kind: 'species', id: species.id, baseRevision: species.revision, data: current }).object;
+  const credentials = createMemoryCredentialStore(), sent = [];
+  let legacy = true;
+  const fetchImpl = async (url, options) => {
+    if (url.endsWith('/changes')) sent.push(options.body);
+    const response = await fetch(url, options);
+    if (!legacy || !url.endsWith('/capabilities') || response.status !== 200) return response;
+    const data = await response.json(); delete data.pageEditorialRubricChoices;
+    return Response.json(data);
+  };
+  const first = client({ credentialStore: credentials, fetchImpl }); await connect(first);
+  const choices = { appearance: 'use-page', observation: 'keep-current' };
+  let preview = await first.previewPageEditorial(object.id, species.id);
+  assert.equal(preview.rubricChoicesAvailable, false);
+  await assert.rejects(first.adoptPageEditorial(preview.token, choices), denied('editorial_rubric_choices_server_required'));
+  assert.deepEqual(rows(filename), []);
+  legacy = false;
+  preview = await first.previewPageEditorial(object.id, species.id);
+  assert.equal(preview.rubricChoicesAvailable, true);
+  assert.deepEqual(preview.rubricComparisons.filter(row => row.requiresChoice).map(row => row.id), ['appearance', 'observation']);
+  assert.equal(preview.rubricComparisons.find(row => row.id === 'habitat').state, 'in-preparation');
+  assert.match(preview.rubricComparisons.find(row => row.id === 'appearance').pageText, /Erster Eintrag/);
+  await assert.rejects(first.adoptPageEditorial(preview.token), denied('editorial_rubric_choices_required'));
+  assert.deepEqual(rows(filename), []);
+  await first.adoptPageEditorial(preview.token, choices);
+  const sealed = rows(filename)[0].request_json;
+  assert.equal(JSON.parse(sealed).intent.schemaVersion, 2);
+  assert.deepEqual(JSON.parse(sealed).intent.rubricChoices, choices);
+  await first.close();
+
+  const reopened = client({ credentialStore: credentials, fetchImpl });
+  legacy = true;
+  await assert.rejects(reopened.sync(), denied('editorial_rubric_choices_server_required'));
+  assert.equal(rows(filename)[0].state, 'queued');
+  assert.equal(rows(filename)[0].request_json, sealed);
+  assert.deepEqual(sent, []);
+  assert.equal(store.getObject(a.token, 'species', species.id).revision, source.revision);
+  legacy = false;
+  await reopened.sync();
+  assert.deepEqual(sent, [sealed]);
+  const persisted = store.getObject(a.token, 'species', species.id);
+  assert.equal(persisted.data.editorialRubrics.appearance, undefined);
+  assert.deepEqual(persisted.data.editorialRubrics.observation, current.editorialRubrics.observation);
+  assert.deepEqual(persisted.data.editorialRubrics.habitat, current.editorialRubrics.habitat);
+  assert.deepEqual(persisted.data.editorialRubrics.food, current.editorialRubrics.food);
+  const reader = projectSpeciesRecordToReader(persisted.data, { projectId: a.projectId });
+  assert.equal(reader.content.sections.find(section => section.id === 'appearance').blocks[1].type, 'bullet-list');
+  assert.equal(reader.content.sections.find(section => section.id === 'observation').blocks[0].text, 'Eigener Beobachtungstipp');
+  assert.ok(!reader.content.sections.some(section => section.id === 'habitat' || section.id === 'food'));
+  assert.equal(persisted.approval, 'draft');
+}));
+
+test('after a rubric adoption conflict was resolved elsewhere, the losing choice cannot be rebased by the client', () => scoped(async ({ store, a, b, species, object, client, connect }) => {
+  const original = structuredClone(species.data);
+  original.editorialRubrics = { appearance: { state: 'active', text: 'Manuelle Fassung vor beiden Übernahmen' } };
+  const base = store.submitChange(a.token, { changeId: randomUUID(), kind: 'species', id: species.id,
+    baseRevision: species.revision, data: original }).object;
+  const value = client(); await connect(value);
+  const preview = await value.previewPageEditorial(object.id, species.id);
+  await value.adoptPageEditorial(preview.token, { appearance: 'keep-current' });
+  const adopted = buildPageEditorialAdoption({ pageObject: object, speciesObject: base, projectId: b.projectId,
+    actor: { id: b.user.id, projectId: b.projectId, role: b.user.role }, rubricChoices: { appearance: 'use-page' } });
+  const current = store.submitChange(b.token, { kind: 'species', id: species.id, changeId: randomUUID(),
+    baseRevision: base.revision, data: adopted.data, intent: adopted.intent }).object;
+  await value.sync();
+  const conflict = (await value.listConflicts())[0];
+  assert.ok(conflict);
+  assert.deepEqual(conflict.proposed.editorial, conflict.current.editorial);
+  store.resolveConflict(b.token, conflict.id, { strategy: 'current', expectedRevision: current.revision });
+  await value.refresh();
+  assert.ok((await value.listConflicts())[0].resolvedAt);
+  await assert.rejects(value.resolveConflict(conflict.id, { strategy: 'proposed', expectedRevision: current.revision }), denied('editorial_adoption_review_required'));
+  await assert.rejects(value.resolveConflict(conflict.id, { strategy: 'merged', data: conflict.proposed, expectedRevision: current.revision }), denied('editorial_adoption_review_required'));
+  assert.equal((await value.status()).pending, 1);
+  const accepted = await value.resolveConflict(conflict.id, { strategy: 'current', expectedRevision: current.revision });
+  assert.equal(accepted.localPending, false);
+  assert.equal((await value.status()).pending, 0);
+  assert.deepEqual(store.getObject(a.token, 'species', species.id).data, current.data);
 }));
 
 test('a lost adoption acknowledgement replays the same sealed change after restart without a second version', () => scoped(async ({ store, a, species, object, filename, client, connect }) => {

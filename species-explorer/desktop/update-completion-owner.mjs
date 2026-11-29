@@ -19,7 +19,8 @@ export async function readTrustedCompletionPresentation(window, baseUrl, context
       new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("Unbekannter Eingabestatus.")), timeoutMs); }),
     ]);
     if (typeof result?.uiDrafts !== "boolean" || typeof result?.countdownVisible !== "boolean") throw new Error("Unbekannter Eingabestatus.");
-    return { known: true, uiDrafts: result.uiDrafts, countdownVisible: result.countdownVisible };
+    return { known: true, uiDrafts: result.uiDrafts, countdownVisible: result.countdownVisible,
+      ...(["local", "shared-project"].includes(result.workspace) && { workspace: result.workspace }) };
   } catch { return { known: false, uiDrafts: undefined, countdownVisible: false }; }
   finally { clearTimeout(timeout); }
 }

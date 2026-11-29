@@ -72,14 +72,14 @@ export async function readActiveTaxonomyPointer(taxonomyRoot) {
   }
 }
 
-export async function atomicWriteJson(filePath, value) {
+export async function atomicWriteJson(filePath, value, { flush = false } = {}) {
   const absolutePath = path.resolve(filePath);
   const previousWrite = atomicWriteLocks.get(absolutePath) || Promise.resolve();
   const currentWrite = previousWrite.catch(() => {}).then(async () => {
     await fs.mkdir(path.dirname(absolutePath), { recursive: true });
     const temporaryPath = `${absolutePath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     try {
-      await fs.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+      await fs.writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", flush });
       try {
         await fs.rename(temporaryPath, absolutePath);
       } catch (error) {

@@ -53,6 +53,14 @@ function unavailablePayload(reason, message) {
   };
 }
 
+function missingReferenceError() {
+  return createHttpError(
+    "Noch keine lokale Taxonomiereferenz installiert.",
+    503,
+    ["Die Namen können weiterhin manuell eingegeben werden."],
+  );
+}
+
 function normalizeSearchOptions({
   query,
   kind = "all",
@@ -291,10 +299,14 @@ export class TaxonomyReferenceService {
     }
   }
 
-  closeStore() {
+  closeReferenceStore() {
     this.store?.close?.();
     this.store = null;
     this.activeRelease = "";
+  }
+
+  closeStore() {
+    this.closeReferenceStore();
     this.masterStore?.close?.();
     this.masterStore = null;
     this.activeMasterCandidate = "";
@@ -315,12 +327,12 @@ export class TaxonomyReferenceService {
     this.assertOpen();
     const pointer = await this.readPointer(this.taxonomyRoot);
     if (!pointer?.activeRelease) {
-      this.closeStore();
+      this.closeReferenceStore();
       return null;
     }
     if (this.store && this.activeRelease === pointer.activeRelease) return this.store;
 
-    this.closeStore();
+    this.closeReferenceStore();
     const opened = await this.openStore({
       taxonomyRoot: this.taxonomyRoot,
       releaseId: pointer.activeRelease,
@@ -395,12 +407,14 @@ export class TaxonomyReferenceService {
       }
       return {
         ...(store?.status?.() || {}),
+        available: true,
         master: masterStore?.status?.() || {
           available: false,
           reason: "not-installed",
         },
         supplements,
-        message: "Die lokale Taxonomiereferenz ist einsatzbereit.",
+        message: store ? "Die lokale Taxonomiereferenz ist einsatzbereit."
+          : "Die lokale Taxonomie-Masterdatenbank ist für die Artanlage verfügbar.",
         manualEntryAvailable: true,
       };
     } catch (error) {
@@ -412,30 +426,33 @@ export class TaxonomyReferenceService {
     }
   }
 
-  async requireStore() {
+  async requireStore({ allowMissing = false } = {}) {
     try {
       const store = await this.ensureStore();
-      if (store) return store;
+      if (store || allowMissing) return store;
     } catch (error) {
-      this.closeStore();
+      this.closeReferenceStore();
       throw createHttpError(
         "Die lokale Taxonomiereferenz ist nicht lesbar.",
         503,
         [error.message],
       );
     }
-    throw createHttpError(
-      "Noch keine lokale Taxonomiereferenz installiert.",
-      503,
-      ["Die Namen können weiterhin manuell eingegeben werden."],
-    );
+    throw missingReferenceError();
+  }
+
+  async requireSearchStores() {
+    const store = await this.requireStore({ allowMissing: true });
+    const masterStore = await this.ensureMasterStore();
+    if (!store && !masterStore) throw missingReferenceError();
+    return { store, masterStore };
   }
 
   async kingdoms() {
-    const store = await this.requireStore();
-    const masterStore = await this.ensureMasterStore();
-    const reference = store.kingdoms();
+    const { store, masterStore } = await this.requireSearchStores();
     const master = masterStore?.kingdoms?.() || { values: [] };
+    if (!store) return { available: true, ...master };
+    const reference = store.kingdoms();
     const values = new Map();
     for (const entry of [...master.values, ...reference.values]) {
       const current = values.get(entry.id);
@@ -456,11 +473,11 @@ export class TaxonomyReferenceService {
 
   async search(options) {
     const searchOptions = normalizeSearchOptions(options);
-    const store = await this.requireStore();
-    const masterStore = await this.ensureMasterStore();
+    const { store, masterStore } = await this.requireSearchStores();
     const master = masterStore
       ? masterStore.search(searchOptions)
       : { results: [] };
+    if (!store) return { available: true, ...master, masterAvailable: true };
     const base = store.search(searchOptions);
     const localResults = mergeMasterAndReferenceResults(
       searchOptions.query,
@@ -532,9 +549,10 @@ export class TaxonomyReferenceService {
 
   async taxon(reference, { assignmentBinding = false } = {}) {
     const normalizedReference = normalizeTaxonReference(reference);
-    const store = await this.requireStore();
-    const masterStore = await this.ensureMasterStore();
-    let result = normalizedReference.startsWith("mtx_")
+    const { store, masterStore } = await this.requireSearchStores();
+    const masterReference = normalizedReference.startsWith("mtx_");
+    if (!store && !masterReference) throw missingReferenceError();
+    let result = masterReference
       ? masterStore?.taxon(normalizedReference)
       : normalizedReference.startsWith("stx_")
         ? await this.supplementService?.taxon(normalizedReference)
@@ -563,7 +581,7 @@ export class TaxonomyReferenceService {
     if (!result) {
       throw createHttpError("Das ausgewählte Taxon wurde nicht gefunden.", 404);
     }
-    if (this.supplementService) {
+    if (store && this.supplementService) {
       result = await this.supplementService.augmentTaxon(result);
     }
     result = {

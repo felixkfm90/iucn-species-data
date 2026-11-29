@@ -11,6 +11,7 @@ const DECISIONS = new Set(["refresh-and-build", "rebuild-master", "build-correct
 const RUNNING = new Set(["sources", "building", "activating", "applying-corrections", "syncing-lightroom"]);
 const WAITING = new Set(["waiting-lightroom", "waiting-usage"]);
 const STOPPED = new Set(["failed", "partial", "stale", "interrupted", "paused", "pausing"]);
+const SAVED_WITHOUT_WORKER = new Set(["failed", "partial", "stale", "interrupted", "paused", "waiting-decisions"]);
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const text = (value) => String(value ?? "").trim();
 const candidateId = (status) => text(status.lifecycle?.candidate?.candidateId);
@@ -94,6 +95,12 @@ export class TaxonomyUpdateCoordinator {
   }
 
   isBusy() { return Boolean(this.job && !["completed", "idle"].includes(this.job.status)); }
+
+  blocksProgramUpdate() {
+    // The paused or pending decision stays in the journal across program updates.
+    // A waiting automatic phase can still start work and must keep blocking.
+    return this.isBusy() && !SAVED_WITHOUT_WORKER.has(this.job.status);
+  }
 
   exclusive(operation) {
     const current = this.serial.catch(() => {}).then(operation);

@@ -131,6 +131,24 @@ async function readAssets({ assetsRoot, binding, catalog, issues }) {
     evidence: assetFiles.map(([filename]) => ({ filename, ...(files[filename] ? { present: true, ...files[filename] } : { present: false }) })) };
 }
 
+/** Capture the original JSON bytes again against the hash of the already bound working record. */
+export async function readSpeciesWorkingMetadata(record, assetsRoot) {
+  const checked = validateSpeciesRecord(record, record?.id);
+  const directory = path.join(assetsRoot, checked.assets.assetName);
+  const chain = await directoryChain(directory), observed = new Map(), metadata = {};
+  for (const filename of ["credits.json", "portrait.json"]) {
+    const expected = checked.assets.files[filename];
+    const original = await stableFile(path.join(directory, filename), true);
+    if (Boolean(expected) !== Boolean(original) || expected && (expected.sha256 !== original.sha256 || expected.bytes !== original.bytes)) {
+      throw problem("asset-set-changed");
+    }
+    observed.set(filename, original);
+    if (original) metadata[filename] = new TextDecoder("utf-8", { fatal: true }).decode(original.content);
+  }
+  await unchangedAssets(directory, chain, observed);
+  return metadata;
+}
+
 /** Read-only preparation from explicit snapshots. No discovery, import, approval, network or writes. */
 export async function buildSpeciesWorkingRecords({ speciesList, speciesData, catalog, assetOverrides, taxonomyOverrides,
   assessmentBindings, bindings, assetsRoot } = {}) {

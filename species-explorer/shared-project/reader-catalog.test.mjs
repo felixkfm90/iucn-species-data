@@ -45,6 +45,15 @@ function species(id = 'fixture-owl') {
 const envelope = values => ({ projectId, revision: 7, generatedAt: '2026-11-01T10:00:00.000Z', species: values });
 function freeze(value) { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; }
 
+test('an optional overview is bounded plain text and preserves paragraphs', () => {
+  const input = species();
+  assert.equal(Object.hasOwn(validateReaderSpecies(input, context), 'overviewText'), false);
+  for (const overviewText of ['Erster Absatz\n\nZweiter\tAbsatz', '🪶'.repeat(750)])
+    assert.equal(validateReaderSpecies({ ...input, overviewText }, context).overviewText, overviewText);
+  for (const overviewText of [null, '  ', 'A\u0000B', 'A\rB', 'A\u007fB', 'A\u0085B', 'A\u009fB', '🪶'.repeat(751), { body: 'Entwurfsdaten' }])
+    assert.throws(() => validateReaderSpecies({ ...input, overviewText }, context));
+});
+
 test('all four media variants preserve their exact fields and never construct private endpoint URLs', () => {
   for (const value of [publicMedia(), publicMedia({ bytes: 123, sha256: sha, mimeType: 'image/jpeg', attribution: '' }),
     projectImage(), normal(), normal({ id: 'fixture:sound', mimeType: 'audio/mpeg', bytes: NORMAL_BYTES }), unavailable()]) {

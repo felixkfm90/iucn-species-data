@@ -32,7 +32,7 @@ function object({ fresh = false } = {}) {
       editorial: { websiteUrl: null, sections: [], gallery: [], generalSectionId: null, embeddedGeneralText: null } } };
 }
 
-async function fixture(t, { fresh = false, incomplete = false, sourceChanged = false, omitOptional = false, assessment = 123,
+async function fixture(t, { fresh = false, incomplete = false, sourceChanged = false, omitOptional = false, omitMap = false, assessment = 123,
   alternateSound = false, prepareOptions = {} } = {}) {
   const root = await fs.mkdtemp(path.join(tmpdir(), "shared-enrichment-preparer-")), sessions = [], requests = [], reads = [], messages = [], original = object({ fresh });
   t.after(async () => { assertTestTempPath(root); await fs.rm(root, { recursive: true, force: true }); });
@@ -55,6 +55,7 @@ async function fixture(t, { fresh = false, incomplete = false, sourceChanged = f
     id: `${original.id}:asset:${slot}`, sha256: digest(buffer), bytes: buffer.length,
     mimeType: slot === "map.jpg" ? "image/jpeg" : slot === "sound.mp3" ? "audio/mpeg" : "image/webp",
   };
+  if (omitMap) delete original.data.assets.files["map.jpg"];
   const before = objectJson(original.data), expected = speciesEnrichmentSourceBindings(original, projectId);
   let allowed = true;
   const assertCurrent = async binding => { assert.deepEqual(binding, expected); return allowed; };
@@ -197,7 +198,45 @@ test("Bestehende NC-Suche bleibt ein gezielter Tonlauf ohne Fachdaten-/Kartenabr
   assert.equal(result.run.fetched, false);
   assert.equal(result.media.length, 0);
   assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.reads.sort(), ["sound.mp3", "spectrogram.webp"]);
   assert.deepEqual(result.data.generated, f.original.data.generated);
+  await f.closed();
+});
+
+test("Fachdaten einzeln beziehen, ohne Dateien oder Zugang für Xeno-Canto", async t => {
+  const f = await fixture(t, { fresh: true, prepareOptions: { xenoToken: "" } });
+  const result = await f.prepare({ mode: "data-only" });
+  assert.equal(result.complete, true);
+  assert.equal(result.data.generated["Assessment ID"], 123);
+  assert.equal(result.data.assessmentBinding, null);
+  assert.deepEqual(result.data.assets, f.original.data.assets);
+  assert.deepEqual(result.media, []);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.sessions, []);
+  assert.deepEqual(f.requests.map(url => new URL(url).pathname), ["/api/v4/taxa/scientific_name", "/api/v4/assessment/123"]);
+  await f.closed();
+});
+
+test("Fehlende Fachdaten liefern keinen speicherbaren Platzhalter", async t => {
+  const f = await fixture(t, { fresh: true, incomplete: true });
+  const result = await f.prepare({ mode: "data-only" });
+  assert.equal(result.complete, false);
+  assert.equal(result.data.generated, null);
+  assert.deepEqual(result.changes, []);
+  assert.ok(result.issues.some(issue => issue.code === "species_enrichment_data_unavailable" && issue.blocking));
+  await f.closed();
+});
+
+test("Gezielte Kartensuche ergänzt eine fehlende Karte mit ihrer eigenen Bewertungsbindung", async t => {
+  const f = await fixture(t, { omitMap: true, prepareOptions: { xenoToken: "" } });
+  const result = await f.prepare({ mode: "manual-maps" });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.data.generated, f.original.data.generated);
+  assert.deepEqual(result.data.assets.credits, f.original.data.assets.credits);
+  assert.deepEqual(result.media.map(file => file.slot), ["map.jpg"]);
+  assert.equal(result.sourceResult.assessmentBinding, 123);
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.requests.map(url => new URL(url).pathname), ["/api/v4/assessments/123/distribution_map/jpg"]);
   await f.closed();
 });
 

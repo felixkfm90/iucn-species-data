@@ -73,7 +73,7 @@ function emptyDecision(section, document) {
  * A valid page approval/CMS receipt remains only part of the source fingerprint.
  * Gallery registry membership and actual media bytes need the later server boundary.
  */
-export function projectPageEditorial({ pageObject, speciesObject, projectId } = {}) {
+export function projectPageEditorial({ pageObject, speciesObject, projectId, adoptWebsiteUrl = true } = {}) {
   identifier(projectId);
   const page = currentObject(pageObject, 'page'), species = currentObject(speciesObject, 'species');
   const record = validateSpeciesRecord(species.data, species.id);
@@ -99,16 +99,24 @@ export function projectPageEditorial({ pageObject, speciesObject, projectId } = 
     page: { objectId: page.id, objectRevision: page.revision, dataRevision: data.revision,
       contentHash: data.contentHash, imagesHash: data.imagesHash, dataHash: fingerprint(data) },
     species: { id: species.id, objectRevision: species.revision, dataHash: digest(objectJson(record)), sourceHash } });
+  const overviewText = document.presentation?.overview?.text.trim().replace(/\r\n?/gu, '\n');
+  const publicSlug = record.generated.URLSlug || record.id;
+  const capturedPage = document.sources.find(source => source.id === 'public-fn-artseite');
+  const expectedUrl = `https://www.fnwildlifetravel.de${document.parentPath}/${publicSlug}`;
+  const websiteUrl = record.editorial.websiteUrl ?? (adoptWebsiteUrl && capturedPage?.sha256
+    && /^\/wildlife\/[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(document.parentPath)
+    && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(publicSlug) && capturedPage.url === expectedUrl ? expectedUrl : null);
 
   return {
     kind: 'page-editorial-projection', schemaVersion: 1,
     sourceBindings,
     title: document.title, introduction: clone(document.introduction),
+    ...(overviewText && { overviewText }),
     sections: document.sections.map(section => ({ id: section.id, kind: section.kind, title: section.title,
       requested: section.requested, blocks: clone(section.blocks), sources: clone(section.sources),
       emptyDecision: emptyDecision(section, document) })),
     sources: clone(document.sources), galleryRequested: document.galleryRequested, gallery,
-    normalAssets: actualNormalAssets, websiteUrl: record.editorial.websiteUrl,
+    normalAssets: actualNormalAssets, websiteUrl,
     readerApproved: false, externalPublication: 'not-performed',
   };
 }

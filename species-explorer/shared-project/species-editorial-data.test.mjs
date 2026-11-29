@@ -56,6 +56,13 @@ test("projection conversion removes only exact internal envelope fields and pres
   }
 });
 
+test("the stored overview uses the reader's plain-text boundary", () => {
+  const original = fixture(), overviewText = "Erster Absatz\n\nZweiter\tAbsatz";
+  assert.equal(validateReaderEditorial({ ...original, overviewText }).overviewText, overviewText);
+  for (const marker of ["\r", "\u001f", "\u007f", "\u0085", "\u009f"])
+    assert.throws(() => validateReaderEditorial({ ...original, overviewText: `Absatz${marker}Text` }), denied("invalid_reader_editorial"));
+});
+
 test("module roles and section order remain explicit while editorial sections may retain their actual chosen order", () => {
   const original = fixture(); [original.sections[1], original.sections[2]] = [original.sections[2], original.sections[1]];
   assert.deepEqual(validateReaderEditorial(original).sections.map(value => value.id), ["general", "food", "appearance", "map"]);

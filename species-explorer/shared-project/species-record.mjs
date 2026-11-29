@@ -2,8 +2,10 @@ import { check } from "./errors.mjs";
 import { canonicalJson } from "./security.mjs";
 import { validateCatalogSpecies } from "./catalog.mjs";
 import { validateReaderEditorial } from "./species-editorial-data.mjs";
+import { projectLegacySpeciesSections, validateSpeciesRubrics } from "./species-rubrics.mjs";
 import { NORMAL_ASSET_FILES } from "../page-authoring/model.mjs";
 import { sanitizeAssetName } from "../species-model.mjs";
+import { EDITABLE_TAXONOMY_FIELDS, mergeNormalizedTaxonomyFields, normalizeTaxonomyFields } from "../../scripts/taxonomy-overrides.mjs";
 
 export const SPECIES_RECORD_TYPE = "fn-species-record";
 export function sharedSpeciesScientificIdentity(value) {
@@ -17,6 +19,18 @@ export function sharedSpeciesCollisionKeys(value) {
   return { scientific: sharedSpeciesScientificIdentity(value).normalize("NFC"), german: normalized(german), asset: normalized(assetName),
     slugs: [...new Set([value?.id, typed ? value.generated?.URLSlug : null].map(normalized).filter(Boolean))] };
 }
+
+/** Published and local consumers still derive the exact media path from the German name. */
+export function assertSharedSpeciesDisplayNameCorrection(before, next) {
+  if (before?.type !== SPECIES_RECORD_TYPE || next?.type !== SPECIES_RECORD_TYPE) return false;
+  check(before.input.genus === next.input.genus && before.input.species === next.input.species, 409, "species_identity_adapter_required",
+    "Der wissenschaftliche Name ist an Artkennung, Website und IUCN-Daten gebunden. Für eine Änderung muss diese Zuordnung eigens geprüft werden.");
+  if (before.input.german === next.input.german) return false;
+  check(sanitizeAssetName(next.input.german) === before.assets.assetName && next.assets.assetName === before.assets.assetName,
+    409, "species_identity_adapter_required",
+    "Diese Schreibweise würde den verknüpften Medienordner ändern. Bitte Art, Medien und öffentliche Verweise gemeinsam umbenennen.");
+  return true;
+}
 const manualKeys = ["german", "english", "genus", "species", "size", "weight", "life_expectancy"];
 const limits = { german: 160, english: 160, genus: 100, species: 100, size: 240, weight: 240, life_expectancy: 240 };
 const generalFields = ["Wissenschaftlicher Name", "Deutscher Name", "Englischer Name", "Größe", "Gewicht", "Lebenserwartung",
@@ -28,8 +42,9 @@ const isRecord2 = (value) => value?.type === SPECIES_RECORD_TYPE && value?.schem
 const recordJson = (value) => canonicalJson(value, isRecord2(value) ? record2Limits : {});
 const clone = (value) => JSON.parse(recordJson(value));
 function record(value) { return value && typeof value === "object" && !Array.isArray(value); }
-function fields(value, keys) {
-  check(record(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key)),
+function fields(value, keys, optional = []) {
+  check(record(value) && keys.every((key) => Object.hasOwn(value, key))
+    && Object.keys(value).every((key) => keys.includes(key) || optional.includes(key)),
     400, "invalid_species_record", "Der gemeinsame Artdatensatz hat eine unbekannte oder unvollständige Struktur.");
 }
 function text(value, max, allowEmpty = true) {
@@ -40,7 +55,7 @@ function safeComponent(value) {
   return typeof value === "string" && value.length > 0 && value.length <= 512 && value === value.trim()
     && ![".", ".."].includes(value) && !/[\/\\:*?"<>|\x00-\x1f\x7f]/.test(value) && !/[. ]$/.test(value);
 }
-function generatedGeneral(generated) {
+export function generatedGeneral(generated) {
   return generalFields.filter((key) => present(generated?.[key])).map((key) => `${key}: ${generated[key]}`).join("\n");
 }
 function publicShape(value, sections = value.editorial.sections) {
@@ -56,8 +71,13 @@ function publicShape(value, sections = value.editorial.sections) {
 /** Bounded, lossless private working object. Validation never reads files or materializes assets. */
 export function validateSpeciesRecord(value, expectedId) {
   const editorial = isRecord2(value) ? validateReaderEditorial(value.editorial, { speciesId: value.id }) : null;
+  const rubrics = value && Object.getOwnPropertyDescriptor(value, "editorialRubrics");
+  if (rubrics) {
+    check(rubrics.enumerable && Object.hasOwn(rubrics, "value"), 400, "invalid_species_rubrics", "Fachabschnitte müssen als Daten gespeichert sein.");
+    validateSpeciesRubrics(rubrics.value);
+  }
   const result = clone(value);
-  fields(result, ["type", "schemaVersion", "id", "input", "generated", "taxonomyOverride", "assessmentBinding", "assets", "editorial"]);
+  fields(result, ["type", "schemaVersion", "id", "input", "generated", "taxonomyOverride", "assessmentBinding", "assets", "editorial"], ["editorialRubrics"]);
   check(result.type === SPECIES_RECORD_TYPE && [1, 2].includes(result.schemaVersion) && typeof result.id === "string"
     && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(result.id) && result.id.length <= 120 && (!expectedId || result.id === expectedId),
   400, "invalid_species_record", "Artkennung oder Version des gemeinsamen Datensatzes ist ungültig.");
@@ -129,6 +149,64 @@ export function validateSharedSpecies(value, expectedId) {
   return value?.type === SPECIES_RECORD_TYPE ? validateSpeciesRecord(value, expectedId) : validateCatalogSpecies(value, expectedId);
 }
 
+const taxonomyKeys = EDITABLE_TAXONOMY_FIELDS.map(({ key }) => key);
+const taxonomySlice = (value) => Object.fromEntries(taxonomyKeys.filter((key) => Object.hasOwn(value ?? {}, key)).map((key) => [key, value[key]]));
+const sameRecordData = (left, right) => canonicalJson(left) === canonicalJson(right);
+const taxonomyProtected = (condition) => check(condition, 409, "species_record_protected",
+  "Die gebundenen Taxonomiewerte dürfen nur im Arteditor geändert oder aus den gespeicherten automatischen Werten wiederhergestellt werden.");
+
+function automaticTaxonomy(record) {
+  taxonomyProtected(record.generated !== null);
+  const known = record.taxonomyOverride ? record.taxonomyOverride.automaticFields : record.generated;
+  taxonomyProtected(!record.taxonomyOverride || recordValueHasAutomaticFields(known));
+  return normalizeTaxonomyFields(known);
+}
+
+function recordValueHasAutomaticFields(value) {
+  return record(value) && EDITABLE_TAXONOMY_FIELDS.every(({ key, optional }) => (
+    typeof value[key] === "string" && (optional || value[key].trim())
+  ));
+}
+
+export function canRestoreSpeciesTaxonomy(value) {
+  return Boolean(value?.generated && recordValueHasAutomaticFields(value.taxonomyOverride?.automaticFields));
+}
+
+/** The same six ranks can be corrected in either workspace. The scientific identity stays bound. */
+export function applySpeciesTaxonomyEdit(value, { fields: supplied, reason: inputReason, restoreAutomatic = false, updatedAt } = {}) {
+  const result = validateSpeciesRecord(value, value?.id), automatic = automaticTaxonomy(result);
+  if (restoreAutomatic) {
+    taxonomyProtected(canRestoreSpeciesTaxonomy(result));
+    result.generated = mergeNormalizedTaxonomyFields(result.generated, automatic);
+    result.taxonomyOverride = null;
+    return result;
+  }
+  const reason = typeof inputReason === "string" ? inputReason.trim().replace(/\s+/gu, " ") : "";
+  check(record(supplied) && Object.keys(supplied).every((key) => taxonomyKeys.includes(key))
+    && EDITABLE_TAXONOMY_FIELDS.every(({ key, optional }) => typeof supplied[key] === "string" && supplied[key].length <= 160
+      && !/[\x00-\x1f\x7f]/.test(supplied[key]) && (optional || supplied[key].trim()))
+    && reason.length >= 3 && reason.length <= 500 && !/[\x00-\x1f\x7f]/.test(reason)
+    && typeof updatedAt === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(updatedAt)
+    && Number.isFinite(Date.parse(updatedAt)) && new Date(updatedAt).toISOString() === updatedAt,
+  400, "invalid_species_taxonomy", "Bitte gültige Taxonomiefelder und einen nachvollziehbaren Änderungsgrund eingeben.");
+  const normalized = normalizeTaxonomyFields(supplied);
+  result.generated = mergeNormalizedTaxonomyFields(result.generated, normalized);
+  result.taxonomyOverride = { ...result.taxonomyOverride, fields: normalized, automaticFields: automatic, reason, updatedAt };
+  return result;
+}
+
+function removeReviewedTaxonomyEdit(previous, proposed) {
+  if (sameRecordData(previous.taxonomyOverride, proposed.taxonomyOverride)
+      && sameRecordData(taxonomySlice(previous.generated), taxonomySlice(proposed.generated))) return;
+  taxonomyProtected(previous.generated !== null && proposed.generated !== null);
+  taxonomyProtected(!sameRecordData(previous.taxonomyOverride, proposed.taxonomyOverride));
+  const expected = applySpeciesTaxonomyEdit(previous, { ...proposed.taxonomyOverride, restoreAutomatic: proposed.taxonomyOverride === null });
+  taxonomyProtected(sameRecordData(expected.taxonomyOverride, proposed.taxonomyOverride)
+    && sameRecordData(taxonomySlice(expected.generated), taxonomySlice(proposed.generated)));
+  for (const key of taxonomyKeys) { delete previous.generated[key]; delete proposed.generated[key]; }
+  delete previous.taxonomyOverride; delete proposed.taxonomyOverride;
+}
+
 /** Guard is applied inside the actual server transaction, including conflict resolution. */
 export function guardSpeciesRecordTransition({ objectId, before, next }) {
   if (!before) { validateSharedSpecies(next, objectId); return true; }
@@ -138,6 +216,7 @@ export function guardSpeciesRecordTransition({ objectId, before, next }) {
   const previous = validateSpeciesRecord(before, objectId), proposed = validateSpeciesRecord(next, objectId);
   check(previous.schemaVersion === proposed.schemaVersion, 409, "species_record_adoption_required",
     "Eine neue redaktionelle Datenform benötigt eine eigene kontrollierte Übernahme.");
+  removeReviewedTaxonomyEdit(previous, proposed);
   for (const key of manualKeys) {
     check(!Object.hasOwn(previous.input, key) || Object.hasOwn(proposed.input, key), 409, "species_record_protected", "Vorhandene manuelle Felder dürfen nicht entfernt werden.");
     if (canonicalJson(previous.input[key] ?? null) !== canonicalJson(proposed.input[key] ?? null) && Object.hasOwn(proposed.input, key)) {
@@ -146,8 +225,11 @@ export function guardSpeciesRecordTransition({ objectId, before, next }) {
     }
     delete previous.input[key]; delete proposed.input[key];
   }
+  check(Object.keys(previous.editorialRubrics ?? {}).every((id) => Object.hasOwn(proposed.editorialRubrics ?? {}, id)),
+    409, "species_record_protected", "Für einen gespeicherten Fachabschnitt bitte einen Status wählen.");
+  delete previous.editorialRubrics; delete proposed.editorialRubrics;
   check(recordJson(previous) === recordJson(proposed), 409, "species_record_protected",
-    "Dieser Auftrag darf nur manuelle Grunddaten ändern. Originalquellen, Assetbindungen und Schutzinformationen bleiben erhalten.");
+    "Dieser Auftrag darf manuelle Grunddaten, festgelegte Taxonomieränge und Fachabschnitte ändern. Originalquellen, Assetbindungen und Schutzinformationen bleiben erhalten.");
   return true;
 }
 
@@ -202,7 +284,7 @@ export function projectSpeciesRecordToCatalog(value) {
     while (sections.some((section) => section.id === id)) id += "-values";
     sections.unshift({ id, title: "Allgemein", text: general, intentionallyEmpty: false });
   }
-  const result = publicShape(source, sections);
+  const result = publicShape(source, projectLegacySpeciesSections(source, sections));
   for (const [filename, key, metadata, selected] of [
     ["portrait.webp", "portrait", source.assets.portraitMetadata, ["type", "source", "generation_method"]],
     ["map.jpg", "map", null, []],

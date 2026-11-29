@@ -13,8 +13,9 @@ import { fingerprint } from "../page-authoring/contract.mjs";
 import { composePage } from "../page-authoring/compose.mjs";
 import { createCmsReadbackTestProof } from "../page-authoring/cms-readback-test-fixture.mjs";
 import { createCmsContentSteps } from "../page-authoring/cms-content-steps.mjs";
+import { cmsGalleryAssetUrl, cmsGalleryFileName, cmsGalleryItemId } from "../page-authoring/cms-gallery-progress.mjs";
 import { encodePageAuthoringDraft } from "../page-authoring/shared.mjs";
-import { pageWorkspaceScope } from "../page-authoring/repository.mjs";
+import { canContinueInterruptedCmsGallery, pageWorkspaceScope } from "../page-authoring/repository.mjs";
 import { createDeviceBackupProvider, validateDeviceBackupCopy } from "./device-backup.mjs";
 import { validateWebsiteAltJournal, validatePageAuthoringJournal } from "./project-journal-backup.mjs";
 
@@ -461,6 +462,67 @@ function cmsSaveFixture(plan, attempt, pageId = "a".repeat(24)) {
     planHash: plan.payload.planHash, pageId, path: plan.payload.target.path, sectionId: "c".repeat(24), blockIds, mediaBindings: receipt.mediaBindings } };
 }
 
+test("gallery progress survives a hard interruption and binds restored image order to the same disabled page", async (t) => {
+  const f = pageFixture(t), { plan, attempt } = await cmsAttempt(f, document => {
+    document.images.push({ id: "second-use", assetId: "photo-b", alt: "Zweite Aufnahme", caption: "", decorative: false });
+  });
+  const dispatchId = "stable-gallery-dispatch", projectId = "project-a", actorId = attempt.actorId, attemptId = attempt.id;
+  const { attempt: dispatched } = await f.service.dispatchCmsAttempt("adapter", { mutationId: f.mutationId(),
+    attemptId, expectedStateRevision: attempt.stateRevision, dispatchId });
+  const { binding, receipt } = cmsSaveFixture(plan, dispatched);
+  const pageId = binding.pageId, identifiers = ["11111111-1111-4111-8111-000000000001", "11111111-1111-4111-8111-000000000002"];
+  const fileNames = [0, 1].map(index => cmsGalleryFileName(dispatchId, index, "image/png"));
+  assert.match(fileNames[0], /^fn-[a-f0-9]{24}-1\.png$/);
+  assert.equal(fileNames[1], fileNames[0].replace(/-1\.png$/, "-2.png"));
+  assert.notEqual(fileNames[0], cmsGalleryFileName("other-dispatch", 0, "image/png"));
+  for (const [index, image] of binding.mediaBindings.entries()) {
+    image.cmsAssetId = identifiers[index];
+    image.cmsItemId = cmsGalleryItemId(fileNames[index]);
+    Object.assign(receipt.readback.blocks.find(block => block.type === "gallery").items[index],
+      { cmsAssetId: image.cmsAssetId, cmsItemId: image.cmsItemId });
+  }
+  const input = (state, index = 0, extra = {}) => ({ projectId, actorId, attemptId, pageId,
+    expectedStateRevision: state.stateRevision, index, fileName: fileNames[index], ...extra });
+  const confirmation = (index, assetId = identifiers[index]) => ({ fileName: fileNames[index], assetId,
+    sourceUrl: cmsGalleryAssetUrl(assetId, fileNames[index]) });
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(dispatched, 1)), { code: "cms_gallery_progress_changed" });
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(dispatched, 0, { receipt: confirmation(0) })), { code: "cms_gallery_progress_changed" });
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(dispatched, 0, { actorId: "other-actor" })), { code: "cms_attempt_not_found" });
+  const pending = f.repository.recordCmsGalleryProgress(input(dispatched));
+  assert.equal(canContinueInterruptedCmsGallery(pending), true);
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(pending)), { code: "cms_gallery_progress_changed" });
+  assert.throws(() => f.repository.continueCmsDraft(input(pending)), { code: "cms_continuation_unavailable" });
+  assert.deepEqual(f.open().attempt(projectId, attemptId), pending);
+  assert.equal((await roundTrip(f, validatePageAuthoringJournal)).result.counts.openCmsAttempts, 1);
+
+  const { attempt: uncertain } = await f.service.recordCmsOutcome("adapter", { attemptId, receipt: {
+    ...receipt, id: "gallery-process-stopped", status: "uncertain", pageId: null, unpublished: null, readback: null, mediaBindings: [],
+  } });
+  assert.throws(() => f.repository.continueCmsDraft(input(uncertain, 0, { pageId: "b".repeat(24) })), { code: "cms_continuation_unavailable" });
+  const claimed = f.repository.continueCmsDraft(input(uncertain));
+  const firstProof = input(claimed, 0, { receipt: confirmation(0) });
+  const first = f.repository.recordCmsGalleryProgress(firstProof);
+  assert.deepEqual(f.repository.recordCmsGalleryProgress(firstProof), first, "a lost commit reply may replay the exact last confirmation");
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(first, 1, { expectedStateRevision: dispatched.stateRevision })), { code: "cms_repeat_blocked" });
+  const second = f.repository.recordCmsGalleryProgress(input(first, 1));
+  assert.throws(() => f.repository.recordCmsSaveBinding({ ...input(second), binding }), { code: "cms_gallery_progress_changed" });
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(second, 1, { receipt: confirmation(1, identifiers[0]) })), { code: "cms_gallery_progress_changed" });
+  assert.throws(() => f.repository.recordCmsGalleryProgress(input(second, 1, { receipt: { ...confirmation(1), sourceUrl: "https://other.invalid/fixture.png" } })), { code: "cms_gallery_progress_changed" });
+  const complete = f.repository.recordCmsGalleryProgress(input(second, 1, { receipt: confirmation(1) }));
+  const foreignBinding = structuredClone(binding); foreignBinding.mediaBindings[1].cmsAssetId = "33333333-3333-4333-8333-333333333333";
+  assert.throws(() => f.repository.recordCmsSaveBinding({ ...input(complete), binding: foreignBinding }), { code: "cms_gallery_progress_changed" });
+  const bound = f.repository.recordCmsSaveBinding({ ...input(complete), binding });
+  await f.service.recordRecoveredCmsOutcome("adapter", { attemptId, expectedStateRevision: bound.stateRevision, receipt });
+  assert.equal((await roundTrip(f, validatePageAuthoringJournal)).result.counts.currentSavedUnpublished, 1);
+
+  modify(f.filename, db => {
+    const { stateRevision: ignored, ...state } = f.repository.attempt(projectId, attemptId);
+    state.galleryProgress.items[1].receipt = confirmation(1, "44444444-4444-4444-8444-444444444444");
+    db.prepare("UPDATE cms_attempts SET state_json=?, state_revision=? WHERE id=?").run(JSON.stringify(state), fingerprint(state), attemptId);
+  });
+  assert.throws(() => inspect(f.filename, validatePageAuthoringJournal), { code: "cms_gallery_progress_changed" });
+});
+
 test("backup and restore retain the atomic CMS save binding and reject a different saved page", async (t) => {
   const f = pageFixture(t), { plan, attempt } = await cmsAttempt(f);
   const start = { projectId: "project-a", actorId: attempt.actorId, attemptId: attempt.id, expectedStateRevision: attempt.stateRevision };
@@ -521,6 +583,29 @@ async function recoverableCmsSave(t) {
     expectedStateRevision: dispatched.stateRevision, binding });
   return { f, draft, plan, binding, receipt, bound };
 }
+
+test("the restored CMS journal preserves both the claimed continuation and the original uncertain receipt", async t => {
+  const f = pageFixture(t), { draft, plan, attempt } = await cmsAttempt(f);
+  const { attempt: dispatched } = await f.service.dispatchCmsAttempt("adapter", { mutationId: f.mutationId(),
+    attemptId: attempt.id, expectedStateRevision: attempt.stateRevision, dispatchId: "continuation-dispatch" });
+  const { binding, receipt } = cmsSaveFixture(plan, dispatched);
+  const { attempt: uncertain } = await f.service.recordCmsOutcome("adapter", { attemptId: attempt.id, receipt: {
+    ...receipt, id: "before-continuation", status: "uncertain", pageId: null, unpublished: null, readback: null, mediaBindings: [],
+  } });
+  const continuation = { attemptId: attempt.id, expectedStateRevision: uncertain.stateRevision, pageId: binding.pageId };
+  await assert.rejects(f.service.continueCmsDraft("publisher", continuation), { code: "trusted_adapter_required" });
+  const claimed = await f.service.continueCmsDraft("adapter", continuation);
+  assert.equal((await f.service.getDraft("publisher", draft.id)).cms.canContinueDraft, true);
+  const resumed = await f.service.continueCmsDraft("adapter", { ...continuation, expectedStateRevision: claimed.stateRevision });
+  assert.notEqual(resumed.stateRevision, claimed.stateRevision);
+  assert.deepEqual(resumed.draftContinuation, claimed.draftContinuation);
+  assert.equal((await roundTrip(f, validatePageAuthoringJournal)).result.counts.openCmsAttempts, 1);
+  const bound = await f.service.recordCmsSaveBinding("adapter", { attemptId: attempt.id, expectedStateRevision: resumed.stateRevision, binding });
+  await f.service.recordRecoveredCmsOutcome("adapter", { attemptId: attempt.id, expectedStateRevision: bound.stateRevision, receipt });
+  assert.equal((await roundTrip(f, validatePageAuthoringJournal)).result.counts.currentSavedUnpublished, 1);
+  const final = f.repository.attempt("project-a", attempt.id);
+  assert.equal(final.receipt.recovery.previousReceiptHash, final.draftContinuation.previousReceiptHash);
+});
 
 test("a read-only CMS recheck records one confirmed recovery and retains an earlier uncertain receipt", async (t) => {
   for (const withUncertain of [false, true]) {

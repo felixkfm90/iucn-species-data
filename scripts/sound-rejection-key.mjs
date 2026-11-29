@@ -51,3 +51,29 @@ export function commonsSoundRejectionKey(hit = {}) {
   const identity = hit.title || hit.descriptionUrl || hit.fileUrl || hit.mp3Url || "unknown";
   return normalizeSoundRejectionKey(`wikimedia-commons:${identity}`);
 }
+
+export function knownSoundRejectionKey(credits) {
+  const explicit = normalizeSoundRejectionKey(credits?.rejectionKey);
+  if (explicit) return explicit;
+  const source = String(credits?.source ?? "").toLowerCase();
+  const url = String(credits?.url ?? "").trim(), notes = String(credits?.notes ?? "");
+  const xenoMatch = url.match(/xeno-canto\.org\/(\d+)/i) || notes.match(/xeno-canto\.org\/(\d+)/i);
+  if (source.includes("xeno") && xenoMatch) return `xeno-canto:${xenoMatch[1]}`;
+  if (source.includes("wikimedia") && (url || notes.trim())) return normalizeSoundRejectionKey(`wikimedia-commons:${url || notes}`);
+  if (source.includes("inaturalist")) {
+    const observation = notes.match(/Observation=([^|\s]+)/i)?.[1] ?? "";
+    const sound = notes.match(/sound=([^|\s]+)/i)?.[1] ?? "";
+    if (observation || sound) return `inaturalist:${observation}:${sound || url}`;
+  }
+  return "";
+}
+
+export function currentSoundSourceRejected(credits, rejectedSources) {
+  const key = knownSoundRejectionKey(credits);
+  return Boolean(key && Array.isArray(rejectedSources) && rejectedSources.some(entry => normalizeSoundRejectionKey(entry?.key) === key));
+}
+
+export function proposedSoundRejectionKey(credits) {
+  const key = knownSoundRejectionKey(credits);
+  return key.length <= 1000 && /^(xeno-canto|wikimedia-commons|inaturalist):.+/u.test(key) ? key : "";
+}

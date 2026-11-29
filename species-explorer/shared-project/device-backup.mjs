@@ -12,6 +12,7 @@ import { CLIENT_IMAGE_SCHEMA, inspectClientImageStore } from "./client-image-med
 import { CLIENT_NORMAL_SCHEMA, inspectClientNormalStore } from "./client-normal-media-store.mjs";
 import { CLIENT_ENRICHMENT_SCHEMA, inspectClientEnrichmentStore, readQueuedSpeciesEnrichment } from "./client-enrichment-store.mjs";
 import { validateSealedEditorialRequest } from "./client-editorial-queue.mjs";
+import { EDITOR_PROTOCOL_STATE_PREFIX, isEditorProtocol, LEGACY_EDITOR_PROTOCOL } from "./editor-protocol.mjs";
 import { checkedPageJournalMedia, hasManagedPageMedia, legacyPageJournalMedia, pageMediaRequirementHash, validatePageMediaBackup } from "./page-media-backup.mjs";
 
 const HASH = /^[a-f0-9]{64}$/;
@@ -256,6 +257,11 @@ async function inspectSqlite(db, spec, context) {
     }
     for (const row of db.prepare("SELECT key,value FROM state").iterate()) {
       check(!DENIED_KEY.test(row.key.replace(/[_-]/g, "")), "Der Cache enthält unzulässige Anmeldewerte.");
+      if (row.key.startsWith(EDITOR_PROTOCOL_STATE_PREFIX)) {
+        const bindingId = row.key.slice(EDITOR_PROTOCOL_STATE_PREFIX.length), minimum = Number(row.value);
+        check(isEditorProtocol(minimum) && minimum > LEGACY_EDITOR_PROTOCOL && row.value === String(minimum)
+          && db.prepare("SELECT 1 FROM bindings WHERE id=?").get(bindingId), "Die gespeicherte Mindestanforderung besitzt keine gültige persönliche Projektbindung.");
+      }
       // SQLite LIKE in edit() also recognizes ASCII case variants; reject them
       // here rather than restoring an unvalidated guard under another spelling.
       if (row.key.toLowerCase().startsWith("editorial-cancel-")) {

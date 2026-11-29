@@ -329,6 +329,13 @@ test("bridge close joins a begun refresh but stops before creating a remote obje
 }));
 
 test("first page linking never creates an object under a changed project account", () => scoped(async ({ side, a, b, address, f, store }) => {
+  const selected = await side("planned-account", b.user), status = await selected.client.status();
+  const approved = await selected.localStore.exportPage({ pageUrl: pageA });
+  const expectedBinding = { origin: status.baseUrl, projectId: status.projectId, userId: a.user.id, role: a.user.role, userVersion: a.user.version };
+  await assert.rejects(selected.bridge.link({ pageUrl: pageA, expectedPageRevision: approved.pageRevision, confirmed: true, expectedBinding }),
+    failure("website_alt_binding_changed"));
+  assert.equal((await selected.bridge.read(pageA)).linked, false);
+  assert.equal(store.listObjects(b.token).some(object => object.id === websiteAltObjectId(pageA)), false);
   for (const [step, pageUrl] of [["refresh", pageA], ["createObject", pageB]]) {
     const first = await side(step, a.user);
     await edit(first.localStore, pageUrl, "Nur aus der ursprünglichen Anmeldung freigegebener Entwurf");

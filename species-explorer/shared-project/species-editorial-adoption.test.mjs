@@ -5,6 +5,7 @@ import { validateSpeciesRecord } from './species-record.mjs';
 import { speciesPageSourceBody, speciesPageSourceHash } from './species-editorial.mjs';
 import { buildPageEditorialAdoption, verifyPageEditorialAdoption } from './species-editorial-adoption.mjs';
 import { createPageEditorialIntent } from './species-editorial-intent.mjs';
+import { projectStructuredSpeciesSections, readSpeciesRubrics } from './species-rubrics.mjs';
 import { initialDocument, normalizeSpeciesSnapshot } from '../page-authoring/model.mjs';
 import { encodePageAuthoringDraft, pageAuthoringObjectId, pageImagesHash } from '../page-authoring/shared.mjs';
 import { fingerprint } from '../page-authoring/contract.mjs';
@@ -58,6 +59,22 @@ function rebindPage(input, change) {
   return input;
 }
 
+function rubricFixture() {
+  const input = rebindPage(fixture(), document => {
+    document.sections.find(section => section.id === 'distribution').blocks = [{ type: 'paragraph', text: 'Gleiche Verbreitung' }];
+    document.sections.find(section => section.id === 'habitat').blocks = [{ type: 'paragraph', text: 'Lebensraum der Artseite' }];
+  });
+  input.speciesObject.data.editorialRubrics = {
+    food: { state: 'not-relevant', text: 'Vorläufig keine Aussage zur Nahrung' },
+    migration: { state: 'active', text: 'Zugtext im Bestand' },
+    habitat: { state: 'in-preparation', text: 'Lebensraumentwurf im Bestand' },
+    distribution: { state: 'active', text: ' Gleiche Verbreitung ' },
+    appearance: { state: 'active', text: 'Früheres Aussehen im Bestand' },
+    observation: { state: 'missing', text: 'Beobachtung ergänzen' },
+  };
+  return input;
+}
+
 test('Record 1 candidate changes only schemaVersion/editorial and binds the trusted complete projection', () => {
   const input = fixture(), before = structuredClone(input), result = buildPageEditorialAdoption(input);
   assert.deepEqual(input, before); assert.equal(result.data.schemaVersion, 2);
@@ -83,6 +100,45 @@ test('verify recomputes the candidate instead of trusting submitted objects and 
   first.projection.sources[0].label = 'Nur Projektionskopie verändert';
   first.intent.binding.userId = 'only-result';
   assert.deepEqual(request, before); assert.equal(second.data.editorial.introduction[0].text, 'Redaktionelle Einleitung');
+});
+
+test('a queued adoption still proves its exact older field scope without adding an unreviewed overview', () => {
+  const input = rebindPage(fixture(), document => {
+    document.presentation = { hero: null, overview: { imageId: 'usage-first', x: 0.5, y: 0.5, text: 'Kurztext der Regionskachel' } };
+  });
+  const current = buildPageEditorialAdoption(input);
+  assert.equal(current.data.editorial.overviewText, 'Kurztext der Regionskachel');
+  assert.deepEqual(verifyPageEditorialAdoption(claim(input, current)), current);
+  const { overviewText, ...projection } = current.projection;
+  const old = structuredClone(current);
+  old.projection = projection;
+  delete old.data.editorial.overviewText;
+  old.intent.projectionHash = digest(canonical(projection));
+  assert.deepEqual(verifyPageEditorialAdoption(claim(input, old)), old);
+  assert.throws(() => verifyPageEditorialAdoption({ ...claim(input, old), data: current.data }), changed);
+});
+
+test('editorial adoption retains the exact public URL for the published slug and keeps existing bindings', () => {
+  const url = 'https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/public-owl';
+  const input = fixture();
+  input.speciesObject.data.generated.URLSlug = 'public-owl';
+  rebindPage(input, document => {
+    document.species.dataSha256 = speciesPageSourceHash(input.speciesObject.data);
+    document.sources.push({ id: 'public-fn-artseite', label: 'Öffentliche FN-Artseite', url, sha256: fingerprint('public capture') });
+  });
+  const current = buildPageEditorialAdoption(input);
+  assert.equal(current.data.editorial.websiteUrl, url);
+  assert.equal(verifyPageEditorialAdoption(claim(input, current)).data.editorial.websiteUrl, url);
+  const old = buildPageEditorialAdoption({ ...input, adoptWebsiteUrl: false });
+  assert.equal(old.data.editorial.websiteUrl, null);
+  assert.deepEqual(verifyPageEditorialAdoption(claim(input, old)), old);
+  assert.throws(() => verifyPageEditorialAdoption({ ...claim(input, old), data: current.data }), changed);
+  for (const wrongUrl of [url.replace('public-owl', 'other-owl'), url.replace('heimische-tierwelt', 'afrika'), `${url}?preview=true`]) {
+    const changedPage = rebindPage(structuredClone(input), document => { document.sources.at(-1).url = wrongUrl; });
+    assert.equal(buildPageEditorialAdoption(changedPage).data.editorial.websiteUrl, null);
+  }
+  input.speciesObject.data.editorial.websiteUrl = 'https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/previous-binding';
+  assert.equal(buildPageEditorialAdoption(input).data.editorial.websiteUrl, input.speciesObject.data.editorial.websiteUrl);
 });
 
 test('Record 2 can be handed over again with fresh base CAS while an earlier intent stays stale', () => {
@@ -187,4 +243,60 @@ test('projection hash uses the full canonical 8 MiB budget and exact equality ig
   const supplied = createPageEditorialIntent({ sourceBindings: result.intent.sourceBindings,
     projectionHash: result.intent.projectionHash, actor: result.intent.binding });
   assert.deepEqual(verifyPageEditorialAdoption({ ...input, data: result.data, intent: supplied }).intent, result.intent);
+});
+
+test('preview exposes which saved rubric text outvotes the new page text and which statuses remain protected', () => {
+  const input = rubricFixture(), before = structuredClone(input), preview = buildPageEditorialAdoption(input);
+  assert.deepEqual(preview.rubricComparisons, [
+    { id: 'appearance', title: 'Aussehen', state: 'active', currentText: 'Früheres Aussehen im Bestand',
+      pageText: 'Merkmale\n\n• Erster Punkt\n• Zweiter Punkt', requiresChoice: true },
+    { id: 'distribution', title: 'Verbreitung', state: 'active', currentText: ' Gleiche Verbreitung ',
+      pageText: 'Gleiche Verbreitung', requiresChoice: false },
+    { id: 'habitat', title: 'Lebensraum', state: 'in-preparation', currentText: 'Lebensraumentwurf im Bestand',
+      pageText: 'Lebensraum der Artseite', requiresChoice: false },
+    { id: 'migration', title: 'Zugverhalten', state: 'active', currentText: 'Zugtext im Bestand', pageText: '', requiresChoice: true },
+    { id: 'food', title: 'Nahrung', state: 'not-relevant', currentText: 'Vorläufig keine Aussage zur Nahrung', pageText: '', requiresChoice: false },
+    { id: 'observation', title: 'Beobachtungstipp', state: 'missing', currentText: 'Beobachtung ergänzen', pageText: '', requiresChoice: false },
+  ]);
+  assert.deepEqual(input, before);
+  assert.deepEqual(preview.data.editorialRubrics, before.speciesObject.data.editorialRubrics);
+  assert.equal(preview.intent.schemaVersion, 1);
+  assert.equal(Object.hasOwn(preview.intent, 'rubricChoices'), false);
+  assert.equal(readSpeciesRubrics(preview.data).find(section => section.id === 'appearance').text, 'Früheres Aussehen im Bestand');
+  assert.deepEqual(verifyPageEditorialAdoption(claim(input, preview)), preview);
+});
+
+test('explicit rubric choices replace only selected overrides and are recomputed in a bound v2 request', () => {
+  const input = rubricFixture(), existing = input.speciesObject.data.editorialRubrics;
+  const rubricChoices = { migration: 'keep-current', appearance: 'use-page' };
+  const result = buildPageEditorialAdoption({ ...input, rubricChoices });
+  assert.equal(result.intent.schemaVersion, 2);
+  assert.deepEqual(result.intent.rubricChoices, rubricChoices);
+  assert.deepEqual(result.data.editorialRubrics, Object.fromEntries(Object.entries(existing).filter(([id]) => id !== 'appearance')));
+  const readerSections = projectStructuredSpeciesSections(result.data);
+  assert.deepEqual(readerSections.find(section => section.id === 'appearance').blocks,
+    input.pageObject.data.document.sections.find(section => section.id === 'appearance').blocks);
+  assert.ok(readerSections.some(section => section.title === 'Zugverhalten'));
+  assert.ok(!readerSections.some(section => ['Lebensraum', 'Nahrung', 'Beobachtungstipp'].includes(section.title)));
+  assert.deepEqual(verifyPageEditorialAdoption(claim(input, result)), result);
+
+  const reverse = buildPageEditorialAdoption({ ...input, rubricChoices: { appearance: 'keep-current', migration: 'use-page' } });
+  assert.ok(!projectStructuredSpeciesSections(reverse.data).some(section => section.title === 'Zugverhalten'));
+  assert.throws(() => verifyPageEditorialAdoption({ ...claim(input, result), intent: reverse.intent }), changed);
+  const legacy = buildPageEditorialAdoption(input);
+  assert.throws(() => verifyPageEditorialAdoption({ ...claim(input, result), intent: legacy.intent }), changed);
+  const newerBase = structuredClone(input.speciesObject);
+  newerBase.data.editorialRubrics.appearance.text = 'Anderer Text seit der Vorschau';
+  assert.throws(() => verifyPageEditorialAdoption({ ...claim(input, result), speciesObject: newerBase }), changed);
+});
+
+test('choices must cover every active conflict and cannot edit identical or inactive overrides', () => {
+  const input = rubricFixture();
+  for (const rubricChoices of [{}, { appearance: 'use-page' }, { migration: 'use-page', habitat: 'use-page' },
+    { appearance: 'use-page', migration: 'keep-current', distribution: 'use-page' },
+    { appearance: 'use-page', migration: 'keep-current', food: 'use-page' }]) {
+    assert.throws(() => buildPageEditorialAdoption({ ...input, rubricChoices }), denied('editorial_rubric_choices_required'));
+  }
+  assert.throws(() => buildPageEditorialAdoption({ ...input, rubricChoices: { appearance: 'merge', migration: 'keep-current' } }),
+    denied('invalid_editorial_rubric_choices', 400));
 });

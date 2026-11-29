@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { importTaxonomyPrototype } from "./taxonomy-import.mjs";
+import { buildTaxonomyMasterCandidate } from "./taxonomy-master-candidate.mjs";
+import { activateTaxonomyMasterCandidate } from "./taxonomy-master-lifecycle.mjs";
 import { createTaxonomyReferenceService } from "./taxonomy-reference-service.mjs";
 
 const FIXTURE_DIRECTORY = path.resolve(
@@ -44,6 +46,45 @@ test("fehlende Referenzdaten blockieren die manuelle Artanlage nicht", async (co
     service.kingdoms(),
     (error) => error.statusCode === 503 && /Noch keine/.test(error.message),
   );
+});
+
+test("der installierte Master liefert auswählbare Vorschläge und Details ohne separate CoL-Referenz", async (context) => {
+  const { root, taxonomyRoot } = await temporaryTaxonomyRoot(context, "taxonomy-reference-master-only-");
+  const service = createTaxonomyReferenceService({ taxonomyRoot, supplementService: {
+    search: () => assert.fail("CoL-gebundene Ergänzungen dürfen ohne Referenz nicht durchsucht werden"),
+    augmentTaxon: () => assert.fail("Masterdetails kommen aus der installierten Masterfassung"),
+  } });
+  registerCleanup(context, service, root);
+  const species = "Carduelis carduelis";
+  await buildTaxonomyMasterCandidate({ taxonomyRoot,
+    colRelease: { releaseId: "col-fixture", providerVersion: "2026-fixture", recordCount: 1,
+      importedAt: "2026-11-15T12:00:00Z", sourceUrl: "https://fixture.invalid/catalogue" },
+    colRecords: [{ providerRecordId: "col-stieglitz", scientificName: species, rank: "species", kingdom: "Animalia",
+      hierarchy: { kingdom: "Animalia", phylum: "Chordata", class: "Aves", order: "Passeriformes", family: "Fringillidae",
+        genus: "Carduelis", species } }],
+    projectTaxa: [{ projectTaxonKey: "cardueliscarduelis", projectSlug: "cardueliscarduelis", scientificName: species, rank: "species",
+      kingdom: "Animalia", germanName: "Stieglitz", englishName: "European goldfinch" }] });
+  await activateTaxonomyMasterCandidate(taxonomyRoot, { confirmed: true });
+
+  const status = await service.status();
+  assert.equal(status.available, true);
+  assert.equal(status.master.available, true);
+  assert.equal(status.releaseId, undefined, "der Master wird nicht als installierter CoL-Release ausgegeben");
+  const kingdoms = await service.kingdoms();
+  assert.equal(kingdoms.values[0].id, "Animalia");
+  const masterStore = service.masterStore;
+  const result = await service.search({ query: "Stieglitz", kingdomId: "Animalia", rank: "species" });
+  assert.equal(result.masterAvailable, true);
+  const reference = result.results[0].masterTaxonId;
+  assert.match(reference, /^mtx_[a-f0-9]{32}$/);
+  assert.equal(result.results[0].acceptedScientificName, species);
+  assert.equal((await service.taxon(reference)).scientific_name, species);
+  assert.deepEqual((await service.assertAssignable(reference)).assignmentBinding, { reference, providerRecords: [] });
+  assert.equal(service.masterStore, masterStore, "fehlende CoL-Daten schließen den geöffneten Master nicht");
+  await assert.rejects(service.assertAssignable("123"), { statusCode: 503 });
+  await assert.rejects(service.assertAssignable("stx_" + "1".repeat(24)), { statusCode: 503 });
+  await assert.rejects(service.assertAssignable("mtx_" + "1".repeat(32)), { statusCode: 409 });
+  await assert.rejects(service.requireStore(), { statusCode: 503 });
 });
 
 test("CoL-Ergänzung dupliziert keinen Mastertreffer; alte Treffer öffnen dieselbe Namenswahl", async () => {

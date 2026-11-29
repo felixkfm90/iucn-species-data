@@ -10,14 +10,18 @@ const measurementSource = await readFile(new URL("./public/app-measurements.js",
 const mapUrl = "https://www.iucnredlist.org/api/v4/assessments/154496308/distribution_map/jpg";
 class Element {
   children = new Map(); listeners = new Map(); dataset = {}; value = ""; textContent = "";
-  hidden = false; disabled = false; files = []; style = {};
-  classList = { toggle() {}, remove() {} };
+  hidden = false; disabled = false; files = []; style = {}; appended = [];
+  classes = new Set();
+  classList = { toggle: (name, active) => active ? this.classes.add(name) : this.classes.delete(name),
+    remove: name => this.classes.delete(name), contains: name => this.classes.has(name) };
   querySelector(selector) {
     if (["audio", ".asset-review-progress-marker", ".new-species-review-spectrogram"].includes(selector)) return null;
     if (!this.children.has(selector)) this.children.set(selector, new Element());
     return this.children.get(selector);
   }
   querySelectorAll(selector) { return this.groups?.[selector] || []; }
+  append(...children) { this.appended.push(...children); }
+  replaceChildren(...children) { this.appended = [...children]; }
   set innerHTML(value) {
     this.html = value; this.children.clear();
     const url = /class="new-species-map-source-input"[^>]*value="([^"]*)"/.exec(value)?.[1];
@@ -45,8 +49,9 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
   confirm = true, failRestart = false, failReset = false, noReviewAssets = false, persistReview = false, initializeReference = () => {},
   ownedCreation = false, pendingAborts = 0, finalPublished = false, restartStatus,
   availability = { available: true }, failAvailability = false, fetchOverride, beforeLoad,
-  focusDocument = null, confirmOverride, referenceSelection = null, scientificName, workspace = "local", sharedReady = true,
-  sharedStatus = {}, failSharedCreate = false, malformedSharedCreate = false, realFormValues = null, savedSpecies = {} } = {}) {
+  focusDocument = null, confirmOverride, referenceSelection = null, namePreference = null, scientificName, workspace = "local", sharedReady = true,
+  sharedStatus = {}, failSharedCreate = false, malformedSharedCreate = false, sharedAbortSupported = true,
+  realFormValues = null, savedSpecies = {}, openSpeciesPage } = {}) {
   const dialog = new Element(), form = new Element(), open = new Element(), close = new Element();
   if (focusDocument) {
     open.ownerDocument = focusDocument;
@@ -83,17 +88,30 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
   let reviewSubmitted = false, restartReviewed = false;
   let created = false, aborted = false, abortReads = 0;
   const documentRef = focusDocument || {};
-  if (realFormValues && !documentRef.createElement) documentRef.createElement = () => new Element();
+  if (!documentRef.createElement) documentRef.createElement = () => new Element();
   const context = vm.createContext({ document: documentRef, FormData: class {
     constructor(form) { this.form = form; }
     get(name) { const control = this.form.elements[name]; return control && !control.disabled && (control.type !== "checkbox" || control.checked) ? control.value : null; }
   }, clearTimeout, setTimeout });
   new vm.Script(source).runInContext(context);
+  const mediaMounts = [];
+  context.SpeciesExplorerEnrichment = { createSpeciesEnrichmentController(options) {
+    const mount = { ...options, modes: Array.from(options.inlineModes), disposed: false }; mediaMounts.push(mount);
+    if (options.inlineAutomaticMode) options.onAutomaticLookupStarted?.();
+    return { captureInlineInputs() { return mount.inputs ?? mount.inlineInputs; },
+      setNavigationBusy(locked, hidden = false) { mount.locked = locked; mount.hidden = hidden; },
+      async confirmInlineSync() { return await mount.confirmReadback?.() === true; },
+      hasPendingReadback() { return mount.pendingReadback === true; },
+      dispose() { mount.disposed = true; } };
+  } };
   context.SpeciesExplorerPresentation = { escapeHtml: value => String(value ?? "") };
   new vm.Script(measurementSource).runInContext(context);
   if (realFormValues) new vm.Script(formSource).runInContext(context);
   if (realFormValues) new vm.Script(feedbackSource).runInContext(context);
-  const species = { id: "perdixperdix", germanName: "Rebhuhn", iucn: { assessmentId: 154496308 }, assets: { map: { exists: false }, sound: { exists: true } }, ...savedSpecies };
+  const species = { id: "perdixperdix", germanName: "Rebhuhn", iucn: { assessmentId: 154496308 }, assets: { map: { exists: false }, sound: { exists: true } },
+    ...(workspace === "shared-project" && { source: workspace, sourceScope: "a".repeat(64), sourcePermissions: { canEditManual: true },
+      revision: "bound-revision", approval: "draft", approvedRevision: null }), ...savedSpecies };
+  const selections = [];
   const controller = context.SpeciesExplorerNewSpeciesWorkflow.createNewSpeciesWorkflowController({
     state, elements: { newSpeciesDialog: dialog, newSpeciesForm: form, newSpeciesButton: open,
       ...filters },
@@ -105,12 +123,13 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
     composeManualSexedMeasurement: (...parts) => parts.join(" "), formatManualMeasurement: (value, unit) => `${value} ${unit}`.trim(),
     stripManualMeasureInput: value => String(value ?? "").trim(), MANUAL_SIZE_UNITS: ["cm"], MANUAL_WEIGHT_UNITS: ["g"], MANUAL_AGE_UNITS: ["Jahre"],
     parseManualMeasurement: context.SpeciesExplorerMeasurements.parseManualMeasurement,
-    createTaxonomyReferenceController: () => ({ reset() {}, initialize: initializeReference, getSelection: () => referenceSelection }),
+    createTaxonomyReferenceController: () => ({ reset() {}, initialize: initializeReference, getSelection: () => referenceSelection, getNamePreference: () => namePreference }),
     createDialogController: (options) => {
       dialogOptions = options;
       const finishClose = () => {
         if (!options.beforeClose()) return;
         opened = false; dialog.open = false;
+        options.afterClose?.();
         if (dialogReturnFocus?.isConnected && !dialogReturnFocus.disabled) dialogReturnFocus.focus?.();
       };
       close.addEventListener("click", finishClose);
@@ -137,7 +156,17 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
         if (failSharedCreate && !recovery) throw new Error("Eigene verlorene Antwort");
         return { source: "shared-project", sourceScope: "a".repeat(64), serverConfirmed: !malformedSharedCreate,
           created: !recovery, recovered: recovery, approvalPerformed: false, externalPublication: "not-performed",
-          species: { id: "perdixperdix", germanName: "Rebhuhn", scientificName: "Perdix perdix", assetName: "Rebhuhn", revision: "bound-revision", approval: "draft" } };
+          creationCancellationAvailable: sharedAbortSupported,
+          species: { id: "perdixperdix", germanName: "Rebhuhn", scientificName: "Perdix perdix", assetName: "Rebhuhn", revision: "bound-revision",
+            approval: "draft", approvedRevision: null, hasNewerLocalChanges: false } };
+      }
+      if (route.endsWith("/lifecycle/preview")) {
+        return { action: "abort-creation", sourceScope: "a".repeat(64), token: "bound-abort", applicable: true,
+          species: { id: species.id, revision: body.expectedRevision }, effects: ["Die Art ist in Gelöschte Arten wiederherstellbar."] };
+      }
+      if (route.endsWith("/lifecycle/apply")) {
+        aborted = true;
+        return { action: "abort-creation", id: species.id, refreshConfirmed: true, externalPublication: "not-performed" };
       }
       if (route.endsWith("/new/preview")) return { token: "draft", entry: {}, derived: {} };
       if (route.endsWith("/new/discard")) return { discarded: true };
@@ -179,9 +208,11 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
     },
     loadData: async () => {
       loadStatuses.push(state.pipelineStatusSnapshot?.status);
-      await beforeLoad?.(loadStatuses.length);
-      state.species = aborted ? [] : [species];
+      const loadedSpecies = await beforeLoad?.(loadStatuses.length);
+      state.species = loadedSpecies ?? (aborted ? [] : [species]);
     },
+    openSpeciesPage,
+    selectSpecies: id => selections.push(id),
     showQuickConfirm: async (options) => { confirmations.push(options); return confirmOverride ? confirmOverride(options) : confirm; },
     fileToBase64: async () => "local-image-bytes", escapeHtml: (x) => String(x || ""), formatBytes: (x) => `${x} Bytes`,
     releaseMediaWithin() {}, iucnDistributionMapUrl: () => mapUrl,
@@ -193,8 +224,13 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
   const action = (key, value) => ({ closest: (selector) => selector === `[${key}]` ? { dataset: {
     [key.replace(/^data-/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase())]: value,
   } } : null });
-  return { state, calls, confirmations, loadStatuses, filters, form, get, close, headerClose, steps, indicators, map, sound, open,
+  return { state, calls, confirmations, loadStatuses, filters, form, get, close, headerClose, steps, indicators, map, sound, open, mediaMounts, selections,
     dialogOptions: () => dialogOptions, dialogReturnFocus: () => dialogReturnFocus, opened: () => opened,
+    async finishShared() {
+      const next = get(".new-species-next-button");
+      await settle(() => next.textContent === "Weiter" && !next.disabled);
+      for (let i = 0; i < 3; i++) await next.emit("click");
+    },
     async start() {
       await open.emit("click"); await form.emit("submit");
       await get(".new-species-next-button").emit("click");
@@ -217,24 +253,646 @@ function harness({ status = "awaiting-review", finalStatus = "completed", failRe
 test("gemeinsamer Artassistent verwendet vorhandene Felder und ausschließlich den geprüften gemeinsamen Anlegeweg", async () => {
   const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix" });
   await h.open.emit("click"); assert.equal(h.opened(), true);
-  assert.match(h.get(".new-species-introduction").textContent, /gemeinsamen Projekt/);
+  assert.match(h.get(".new-species-introduction").textContent, /Projekt/);
   await h.form.emit("submit");
-  assert.equal(h.get(".new-species-next-button").textContent, "Art im gemeinsamen Projekt anlegen");
+  assert.equal(h.get(".new-species-next-button").textContent, "Art anlegen und weiter");
   assert.equal(h.get(".new-species-next-button").disabled, false);
   assert.equal(h.get(".new-species-json").hidden, true);
   assert.ok(h.steps.slice(1).every(step => step.hidden));
+  assert.ok(h.indicators.every(indicator => !indicator.hidden));
   for (const selector of [".new-species-portrait-prompt-button", ".new-species-portrait-preview-button", ".new-species-portrait-skip-button", ".new-species-reset-sounds-button"])
     await h.get(selector).emit("click");
   await h.get(".new-species-next-button").emit("click");
+  await h.finishShared();
   await settle(() => h.get(".new-species-save-button").hidden === false && !h.close.disabled);
   assert.equal(h.state.selectedId, "perdixperdix");
-  assert.match(h.get(".new-species-message").textContent, /Entwurf im gemeinsamen Projekt angelegt/);
+  assert.match(h.get(".new-species-message").textContent, /Entwurf im Projekt angelegt/);
   assert.equal(h.get(".new-species-fields").inert, true);
+  assert.deepEqual(h.mediaMounts.map(mount => mount.modes), [["portrait-file"], ["map-file", "manual-maps"], ["sound-file", "nc-sounds", "sound-trim"]]);
+  assert.deepEqual(h.mediaMounts.map(mount => mount.inlineAutomaticMode), [undefined, "manual-maps", undefined]);
+  assert.ok(h.mediaMounts.every(mount => mount.species.id === "perdixperdix" && mount.disposed));
   assert.deepEqual(h.calls.map(call => call.route), ["/api/shared-project/species/new/availability", "/api/shared-project/species/new/preview", "/api/shared-project/species/new/create"]);
   assert.equal(h.calls[1].body.sourceScope, "a".repeat(64));
   assert.deepEqual(h.calls[2].body, { token: "shared-draft" });
   await h.close.emit("click"); assert.equal(h.opened(), false);
+  assert.deepEqual(h.selections, ["perdixperdix"]);
   assert.ok(!h.calls.some(call => call.route.includes("discard") || call.route.startsWith("/api/species/") || call.route.startsWith("/api/pipeline/")));
+});
+
+const artNameChoice = { masterTaxonId: "mtx-fixture", germanName: "Rebhuhn" };
+test("erstmals belegte gemeinsame Anlage durchsucht die fehlenden Inhalte einmal und startet beim Wiederöffnen keine zweite Suche", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    savedSpecies: { inGenerated: false, iucn: {}, assets: {} } });
+  await h.open.emit("click"); await h.form.emit("submit");
+  const next = h.get(".new-species-next-button");
+  await next.emit("click");
+  await settle(() => h.mediaMounts.length === 1 && !h.close.disabled);
+  assert.deepEqual(h.mediaMounts[0].modes, ["data-only"]);
+  assert.equal(h.mediaMounts[0].inlineAutomaticMode, "data-only");
+
+  Object.assign(h.state.species[0], { inGenerated: true, iucn: { assessmentId: 154496308 } });
+  await next.emit("click");
+  assert.deepEqual(h.mediaMounts.at(-1).modes, ["portrait-file"]);
+  const back = h.get(".new-species-back-button");
+  assert.equal(back.hidden, false);
+  await back.emit("click");
+  assert.deepEqual(h.mediaMounts.at(-1).modes, ["data-only"]);
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  assert.equal(h.steps[0].hidden, false);
+  assert.equal(h.get(".new-species-fields").inert, false);
+  assert.equal(h.form.elements.german.value, "Rebhuhn");
+  assert.equal(h.get(".new-species-shared-media").appended[0].appended[0].textContent, "IUCN-Fachdaten ansehen");
+  await next.emit("click");
+  await next.emit("click");
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, "manual-maps");
+  await h.indicators[1].emit("click");
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  await h.indicators[2].emit("click");
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  await h.close.emit("click");
+  await h.open.emit("click");
+  assert.equal(h.mediaMounts.at(-1).modes[0], "map-file");
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+
+  await next.emit("click");
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, "nc-sounds");
+  assert.deepEqual(h.mediaMounts.flatMap(mount => mount.inlineAutomaticMode || []), ["data-only", "manual-maps", "nc-sounds"]);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
+});
+
+test("gemeinsame Grunddaten bleiben beim Zurückgehen bearbeitbar und der Abgleich eines Entwurfs ist wiederholbar", async () => {
+  const sourceScope = "a".repeat(64), id = "perdixperdix", root = `/api/shared-project/species/${id}`;
+  const before = { id, sourceScope, source: "shared-project", sourcePermissions: { canEditManual: true },
+    approval: "draft", approvedRevision: null, revision: "bound-revision", editRevision: "before",
+    germanName: "Rebhuhn", englishName: "Grey partridge", scientificName: "Perdix perdix",
+    manual: { size: "30 cm", weight: "430 g", lifeExpectancy: "5 Jahre" },
+    iucn: { assessmentId: 154496308 }, assets: {} };
+  const after = { ...before, englishName: "Gray partridge", revision: "synced-revision", editRevision: "synced-edit" };
+  let snapshot = before, syncAttempts = 0;
+  const h = harness({ workspace: "shared-project", beforeLoad: () => [snapshot],
+    realFormValues: { german: "Rebhuhn", english: before.englishName, scientificName: before.scientificName,
+      size: "30", sizeUnit: "cm", weight: "430", weightUnit: "g", lifeExpectancy: "5", lifeExpectancyUnit: "Jahre" },
+    fetchOverride(route, options) {
+      if (route === `${root}/preview`) {
+        const data = JSON.parse(options.body);
+        assert.equal(data.expectedEditRevision, "before");
+        assert.equal(data.values.englishName, after.englishName);
+        return { source: before.source, species: before, token: "edit-1",
+          changes: [{ field: "Englischer Name", before: before.englishName, after: after.englishName }] };
+      }
+      if (route === `${root}/save`) return { source: before.source, externalPublication: "not-performed", queued: true,
+        species: { ...after, revision: before.revision, editRevision: "pending-edit", localPending: true } };
+      if (route === `${root}/sync`) {
+        assert.deepEqual(JSON.parse(options.body), { sourceScope, expectedEditRevision: "pending-edit" });
+        if (syncAttempts++ === 0) throw new Error("Test: Abgleich unterbrochen");
+        snapshot = after;
+        return { source: before.source, externalPublication: "not-performed", species: after };
+      }
+    } });
+  const next = h.get(".new-species-next-button");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => h.mediaMounts.at(-1)?.modes[0] === "portrait-file" && !h.close.disabled);
+  await h.get(".new-species-back-button").emit("click");
+  assert.equal(h.steps[0].hidden, false);
+  assert.equal(h.get(".new-species-fields").inert, false);
+  assert.equal(h.form.elements.size.value, "30");
+  assert.equal(h.form.elements.english.value, before.englishName);
+  h.form.elements.english.value = after.englishName;
+  await h.form.emit("input", { target: { closest: () => null } });
+  assert.equal(next.disabled, true);
+  await h.indicators[1].emit("click");
+  assert.equal(h.steps[0].hidden, false);
+  await h.form.emit("submit");
+  assert.equal(h.get(".new-species-general-changes").appended.length, 1);
+  assert.equal(next.disabled, false);
+  await next.emit("click");
+  await settle(() => /Abgleich unterbrochen/.test(h.get(".new-species-message").textContent) && !h.close.disabled);
+  assert.equal(h.form.elements.english.value, after.englishName);
+  await next.emit("click");
+  await settle(() => h.mediaMounts.at(-1)?.modes[0] === "portrait-file" && !h.close.disabled);
+  assert.equal(h.state.species[0].englishName, after.englishName);
+  await h.get(".new-species-back-button").emit("click");
+  assert.equal(h.form.elements.english.value, after.englishName);
+  assert.equal(next.textContent, "Weiter");
+  assert.equal(h.calls.filter(({ route }) => route.endsWith("/new/create")).length, 1);
+  assert.equal(h.calls.filter(({ route }) => route === `${root}/save`).length, 1);
+  assert.equal(h.calls.filter(({ route }) => route === `${root}/sync`).length, 2);
+});
+
+test("eine archivierte Art lässt sich direkt aus der Prüfung wiederherstellen", async () => {
+  const sourceScope = "a".repeat(64), id = "canislupus", revision = "archived-revision";
+  const candidate = { id, revision, germanName: "Wolf", scientificName: "Canis lupus" };
+  let restored = false;
+  const h = harness({ workspace: "shared-project", beforeLoad: () => restored ? [{ ...candidate, source: "shared-project", sourceScope,
+    sourcePermissions: { canEditManual: true } }] : [], fetchOverride(route, options) {
+    if (route === "/api/shared-project/species/new/preview") return { source: "shared-project", sourceScope, archivedSpecies: candidate };
+    if (route.endsWith("/lifecycle/preview")) {
+      assert.deepEqual(JSON.parse(options.body), { sourceScope, action: "restore-archive", expectedRevision: revision });
+      return { action: "restore-archive", sourceScope, applicable: true, token: "restore-token", species: candidate, effects: ["Art wiederherstellen"] };
+    }
+    if (route.endsWith("/lifecycle/apply")) {
+      restored = true;
+      return { action: "restore-archive", id, refreshConfirmed: true, externalPublication: "not-performed" };
+    }
+  } });
+  await h.open.emit("click"); await h.form.emit("submit");
+  const restore = h.get(".new-species-restore-archived");
+  assert.equal(restore.hidden, false);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  await restore.emit("click");
+  assert.deepEqual(h.selections, [id]);
+  assert.equal(h.opened(), false);
+  assert.ok(!h.calls.some(({ route }) => route.endsWith("/new/create")));
+});
+
+test("a new shared creator opens the saved media step without recreating the species", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), nextStamp = "c".repeat(64);
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", fetchOverride(route) {
+    if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+      resume: { id: "perdixperdix", name: "Rebhuhn", step: 3, state: "confirmed", revision: "bound-revision", abortRevision: "", stamp } };
+    if (route.endsWith("/journal")) return { id: "perdixperdix", sourceScope, stamp: nextStamp, cleared: true };
+  } });
+  await h.open.emit("click");
+  assert.equal(h.opened(), true);
+  assert.deepEqual(h.mediaMounts.at(-1).modes, ["map-file", "manual-maps"]);
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  assert.equal(h.get(".new-species-abort-button").hidden, true);
+  await h.get(".new-species-next-button").emit("click");
+  await settle(() => h.mediaMounts.at(-1)?.modes.includes("sound-file") && !h.close.disabled);
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  assert.deepEqual(h.calls.at(-1).body, { id: "perdixperdix", sourceScope, stamp, action: "progress", revision: "bound-revision", step: 4 });
+  await h.get(".new-species-next-button").emit("click");
+  await settle(() => !h.get(".new-species-save-button").hidden);
+  assert.deepEqual(h.calls.at(-1).body, { id: "perdixperdix", sourceScope, stamp: nextStamp, action: "finish", revision: "bound-revision" });
+  assert.ok(h.calls.every(call => !call.route.endsWith("/create")));
+});
+
+test("Überspringen in der Vorschau wechselt den gemeinsamen Medienschritt ohne neue Artanlage", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix" });
+  await h.open.emit("click"); await h.form.emit("submit");
+  const next = h.get(".new-species-next-button");
+  await next.emit("click"); await settle(() => h.mediaMounts.at(-1)?.modes[0] === "portrait-file" && !next.disabled);
+  assert.equal(h.mediaMounts.at(-1).onInlineSkip, undefined);
+  await next.emit("click");
+  h.mediaMounts.at(-1).onInlineSkip();
+  assert.equal(h.mediaMounts.at(-1).modes[0], "sound-file");
+  h.mediaMounts.at(-1).onInlineSkip();
+  assert.equal(h.get(".new-species-save-button").hidden, false);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
+});
+
+test("Ein ausgewähltes gemeinsames Artporträt erfordert Übernahme oder ausdrückliches Überspringen", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix" });
+  await h.open.emit("click"); await h.form.emit("submit");
+  const next = h.get(".new-species-next-button");
+  await next.emit("click"); await settle(() => h.mediaMounts.at(-1)?.modes[0] === "portrait-file" && !next.disabled);
+  await next.emit("click");
+  await h.get(".new-species-back-button").emit("click");
+  const portrait = h.mediaMounts.at(-1);
+  portrait.onInlinePortraitPending(true);
+  assert.equal(next.disabled, true);
+  assert.equal(h.indicators[2].classList.contains("reachable"), false);
+  await h.get(".new-species-back-button").emit("click");
+  assert.deepEqual(h.mediaMounts.at(-1).modes, ["data-only"]);
+  assert.equal(h.indicators[2].classList.contains("reachable"), false);
+  await next.emit("click");
+  const reopened = h.mediaMounts.at(-1);
+  assert.equal(next.disabled, true);
+  reopened.onInlinePortraitPending(false);
+  reopened.onInlinePortraitSkip();
+  assert.equal(h.mediaMounts.at(-1).modes[0], "map-file");
+});
+
+test("Besuchte gemeinsame Medienschritte öffnen über die Fortschrittsanzeige denselben Entwurf", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), nextStamp = "c".repeat(64), id = "perdixperdix";
+  const revision = "bound-revision", firstJump = deferred();
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", savedSpecies: { assets: { map: { exists: true } } },
+    async fetchOverride(route, options) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 3, state: "confirmed", revision, abortRevision: "", stamp } };
+      if (route.endsWith("/journal")) {
+        const body = JSON.parse(options.body);
+        if (body.stamp === stamp) await firstJump.promise;
+        return { id, sourceScope, stamp: nextStamp, cleared: true };
+      }
+    } });
+  const [data, portrait, map, sound] = h.indicators;
+  const reachable = () => h.indicators.map(indicator => indicator.classList.contains("reachable"));
+  await h.open.emit("click");
+  const originalMap = h.mediaMounts.at(-1);
+  const inputs = { mode: "map-file", source: "Eigene Kartenquelle", file: { name: "karte.png" } };
+  originalMap.inputs = inputs;
+  assert.deepEqual(reachable(), [true, true, false, false]);
+  await sound.emit("click");
+  originalMap.onBusyChange(true);
+  assert.deepEqual(reachable(), [false, false, false, false]);
+  await portrait.emit("click");
+  assert.equal(h.calls.length, 1);
+  assert.equal(originalMap.disposed, false);
+  originalMap.onBusyChange(false);
+
+  await portrait.emit("click");
+  await settle(() => h.calls.length === 2);
+  assert.deepEqual(h.calls.at(-1).body, { id, sourceScope, stamp, action: "progress", revision, step: 2 });
+  assert.equal(originalMap.disposed, false);
+  assert.equal(originalMap.locked, true);
+  assert.deepEqual(reachable(), [false, false, false, false]);
+  firstJump.resolve();
+  await settle(() => h.mediaMounts.at(-1)?.modes[0] === "portrait-file");
+  assert.equal(originalMap.disposed, true);
+  assert.deepEqual(reachable(), [true, false, true, false]);
+  await map.emit("click");
+  await settle(() => h.mediaMounts.at(-1)?.modes[0] === "map-file");
+  assert.deepEqual(h.calls.at(-1).body, { id, sourceScope, stamp: nextStamp, action: "progress", revision, step: 3 });
+  assert.equal(h.mediaMounts.at(-1).species, originalMap.species);
+  assert.equal(h.mediaMounts.at(-1).inlineInputs, inputs);
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+  assert.match(h.get(".new-species-shared-media").appended[1].textContent, /Eine Datei ist vorhanden/);
+
+  const next = h.get(".new-species-next-button");
+  await next.emit("click"); await settle(() => h.mediaMounts.at(-1)?.modes[0] === "sound-file");
+  await next.emit("click"); await settle(() => !h.get(".new-species-save-button").hidden);
+  assert.deepEqual(reachable(), [false, false, false, false]);
+  await portrait.emit("click"); await map.emit("click");
+  assert.deepEqual(h.calls.map(call => call.body?.action ?? "availability"), ["availability", "progress", "progress", "progress", "finish"]);
+  assert.ok(h.mediaMounts.every(mount => mount.disposed));
+});
+
+test("Eigener bestätigter Abgleich erhält Eingaben auch bei einem wiederholten Fortschrittsjournal", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), id = "perdixperdix";
+  const revision = "bound-revision", journal = [];
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    savedSpecies: { editRevision: "stamp-old" }, fetchOverride(route, options) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 3, state: "confirmed", revision, abortRevision: "", stamp } };
+      if (route.endsWith("/journal")) {
+        journal.push(JSON.parse(options.body));
+        if (journal.length === 2) throw new Error("Fortschrittsjournal vorübergehend nicht erreichbar");
+        return { id, sourceScope, stamp, cleared: true };
+      }
+    } });
+  await h.open.emit("click");
+  const map = h.mediaMounts.at(-1);
+  const file = { name: "karte.png" };
+  map.inputs = { mode: "map-file", source: "Quelle", file, candidateId: "old-preview" };
+  await h.indicators[1].emit("click");
+  await settle(() => h.mediaMounts.at(-1).modes[0] === "portrait-file");
+  const portrait = h.mediaMounts.at(-1);
+  const fresh = { ...portrait.species, revision: "new-revision", editRevision: "stamp-new" };
+  h.state.species = [fresh];
+  portrait.onSynced(fresh, { acceptedRevision: fresh.revision, currentRevision: fresh.revision });
+  await settle(() => journal.length === 2 && !h.close.disabled);
+  await h.indicators[2].emit("click");
+  await settle(() => h.mediaMounts.at(-1).modes[0] === "map-file");
+  const nextMap = h.mediaMounts.at(-1);
+  assert.deepEqual(journal.slice(1).map(entry => [entry.revision, entry.step]),
+    [["new-revision", 2], ["new-revision", 2], ["new-revision", 3]]);
+  assert.equal(nextMap.species, fresh);
+  assert.equal(nextMap.inlineInputs.file, file);
+  assert.equal(nextMap.inlineInputs.source, "Quelle");
+  assert.equal(nextMap.inlineInputs.candidateId, null);
+  h.state.workspaceEpoch += 1;
+  h.state.newSpeciesWorkspaceChanged();
+  assert.equal(nextMap.disposed, true);
+  assert.match(h.get(".new-species-shared-media").textContent, /Projektzugriff hat sich geändert/);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  assert.equal(h.close.disabled, false);
+});
+
+test("Fehlender Bestandsabruf sperrt den Medienschritt und stellt nach demselben bestätigten Zugriff die Eingaben wieder her", async () => {
+  const sourceScope = "a".repeat(64), id = "perdixperdix", stamp = "b".repeat(64);
+  let originalStatus;
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    beforeLoad() { h.state.dataLoadError = ""; h.state.workspaceStatus = originalStatus; },
+    fetchOverride(route) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 3, state: "confirmed", revision: "bound-revision", abortRevision: "", stamp } };
+    } });
+  originalStatus = h.state.workspaceStatus;
+  await h.open.emit("click");
+  const map = h.mediaMounts.at(-1);
+  const inputs = { mode: "map-file", source: "Ungeprüfter Kartenlink", file: { name: "karte.png" } };
+  map.inputs = inputs;
+  h.state.workspaceStatus = { source: "shared-project", available: false, permissions: {} };
+  h.state.dataLoadError = "Die lokale Verbindung ist gerade nicht erreichbar";
+  h.state.selectedId = "";
+  h.state.newSpeciesWorkspaceChanged();
+  assert.equal(map.disposed, false);
+  assert.equal(map.locked, true);
+  assert.equal(map.hidden, true);
+  const retry = h.get(".new-species-shared-media").appended.find(node => node.textContent === "Artbestand erneut laden");
+  await retry.emit("click");
+  assert.equal(map.disposed, true);
+  assert.equal(h.state.selectedId, id);
+  assert.equal(h.mediaMounts.at(-1).inlineInputs, inputs);
+  assert.equal(h.mediaMounts.at(-1).inlineAutomaticMode, undefined);
+});
+
+test("Der Tonschritt erhält die Bestätigung und wartet bei noch nicht bestätigter Artfassung auf die Rückprüfung", async () => {
+  const sourceScope = "a".repeat(64), id = "perdixperdix", stamp = "b".repeat(64);
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    fetchOverride(route) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 4, state: "confirmed", revision: "bound-revision", abortRevision: "", stamp } };
+    } });
+  await h.open.emit("click");
+  const sound = h.mediaMounts.at(-1);
+  assert.equal(typeof sound.showQuickConfirm, "function");
+  sound.inputs = { mode: "sound-file", source: "Manuell erfasste Tonquelle" };
+  sound.pendingReadback = true;
+  sound.onReadbackRequired({ notice: "Die Tonquelle wurde ausgeschlossen. Du kannst die nächste Suche jetzt manuell starten." });
+  assert.equal(sound.locked, true);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  const retry = h.get(".new-species-shared-media").appended.find(node => node.textContent === "Artbestand erneut laden");
+  await retry.emit("click");
+  assert.equal(sound.disposed, false);
+  assert.equal(h.loadStatuses.length, 2);
+  assert.equal(retry.disabled, false);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  sound.pendingReadback = false;
+  await retry.emit("click");
+  assert.equal(sound.disposed, true);
+  assert.equal(h.mediaMounts.at(-1).inlineInputs, sound.inputs);
+  assert.equal(h.get(".new-species-next-button").disabled, false);
+  assert.match(h.get(".new-species-shared-abort-message").textContent, /Suche jetzt manuell starten/);
+});
+
+test("Die Rückprüfung gibt den Tonschritt erst nach gespeichertem Fortschritt frei", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), nextStamp = "c".repeat(64), id = "perdixperdix";
+  const write = deferred(), progress = [];
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    fetchOverride(route, options) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 4, state: "confirmed", revision: "bound-revision", abortRevision: "", stamp } };
+      if (route.endsWith("/journal")) {
+        progress.push(JSON.parse(options.body));
+        if (progress.length === 1) throw new Error("Fortschrittsjournal vorübergehend nicht erreichbar");
+        return write.promise;
+      }
+    } });
+  await h.open.emit("click");
+  const sound = h.mediaMounts.at(-1);
+  const fresh = { ...sound.species, revision: "fresh-revision" };
+  sound.pendingReadback = true;
+  sound.confirmReadback = () => {
+    if (!sound.pendingReadback) return false;
+    h.state.species = [fresh];
+    sound.pendingReadback = false;
+    return sound.onSynced(fresh, { acceptedRevision: fresh.revision, currentRevision: fresh.revision });
+  };
+  sound.onReadbackRequired();
+  const retry = h.get(".new-species-shared-media").appended.find(node => node.textContent === "Artbestand erneut laden");
+  await retry.emit("click");
+  assert.equal(sound.disposed, false);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  const readback = retry.emit("click");
+  await settle(() => progress.length === 2);
+  assert.deepEqual(progress, Array(2).fill({ id, sourceScope, stamp, action: "progress", revision: fresh.revision, step: 4 }));
+  assert.equal(retry.disabled, true);
+  assert.equal(sound.disposed, false);
+  write.resolve({ id, sourceScope, stamp: nextStamp });
+  await readback;
+  assert.equal(sound.disposed, true);
+  assert.equal(h.get(".new-species-next-button").disabled, false);
+});
+
+test("Eine neue Artfassung ohne Speicherquittung bleibt bei erneuter Prüfung für weitere Medienaktionen gesperrt", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), id = "perdixperdix";
+  let newRecord;
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    beforeLoad() { if (newRecord) return [newRecord]; },
+    fetchOverride(route) {
+      if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+        resume: { id, name: "Rebhuhn", step: 4, state: "confirmed", revision: "bound-revision", abortRevision: "", stamp } };
+    } });
+  await h.open.emit("click");
+  const sound = h.mediaMounts.at(-1);
+  newRecord = { ...sound.species, revision: "unconfirmed-revision" };
+  sound.onReadbackRequired({ unconfirmed: true });
+  const retry = h.get(".new-species-shared-media").appended.find(node => node.textContent === "Artbestand erneut laden");
+  await retry.emit("click");
+  assert.equal(h.state.species[0], newRecord);
+  assert.equal(sound.disposed, false);
+  assert.equal(sound.locked, true);
+  assert.equal(h.get(".new-species-next-button").disabled, true);
+  assert.equal(h.calls.length, 1);
+});
+
+test("Die lokale Artanlage wechselt weiter über die Fortschrittsanzeige zu erreichten Schritten", async () => {
+  const h = harness();
+  const [data, portrait, map] = h.indicators;
+  await h.open.emit("click"); await h.form.emit("submit");
+  assert.equal(portrait.classList.contains("reachable"), true);
+  await map.emit("click");
+  assert.equal(h.steps[0].hidden, false);
+  await portrait.emit("click");
+  assert.equal(h.steps[1].hidden, false);
+  await data.emit("click");
+  assert.equal(h.steps[0].hidden, false);
+  assert.deepEqual(h.calls.map(call => call.route), ["/api/species/new/availability", "/api/species/new/sessions", "/api/species/new/preview"]);
+});
+
+test("a changed shared draft offers only dismissal of the desktop reference", async () => {
+  const sourceScope = "a".repeat(64), stamp = "b".repeat(64), id = "perdixperdix";
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", confirmOverride: () => true, fetchOverride(route) {
+    if (route.endsWith("/availability")) return { available: true, source: "shared-project", sourceScope, creationJournalAvailable: true,
+      resume: { id, state: "changed", stamp } };
+    if (route.endsWith("/journal")) return { sourceScope, id, cleared: true };
+  } });
+  await h.open.emit("click");
+  assert.equal(h.opened(), false);
+  assert.equal(h.confirmations.at(-1).confirmLabel, "Hinweis entfernen");
+  assert.deepEqual(h.calls.at(-1).body, { sourceScope, id, stamp, action: "dismiss" });
+  assert.equal(h.calls.length, 2);
+});
+
+const namePreferencePreview = { ...artNameChoice, previousGermanName: "Feldhuhn", token: "name-review", unchanged: false, requiresConfirmation: true };
+const namePreferenceRoute = "/api/taxonomy/name-preference";
+
+test("eine explizite Namenswahl wird nach bestätigter gemeinsamer Anlage für diesen PC vorgemerkt und gespeichert", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", namePreference: artNameChoice,
+    fetchOverride(route) {
+      if (route === `${namePreferenceRoute}/preview`) return namePreferencePreview;
+      if (route === `${namePreferenceRoute}/save`) return { saved: true, germanName: artNameChoice.germanName };
+    } });
+  await h.open.emit("click"); await h.form.emit("submit"); await h.get(".new-species-next-button").emit("click");
+  await settle(() => h.get(".new-species-next-button").textContent === "Weiter" && !h.close.disabled);
+  assert.deepEqual(h.calls.slice(2), [
+    { route: `${namePreferenceRoute}/preview`, body: artNameChoice },
+    { route: "/api/shared-project/species/new/create", body: { token: "shared-draft" } },
+    { route: `${namePreferenceRoute}/save`, body: { ...namePreferencePreview, confirmed: true } },
+  ]);
+  assert.match(h.confirmations[0].message, /Feldhuhn[\s\S]*Rebhuhn[\s\S]*dieses PCs und in Lightroom/);
+  assert.match(h.get(".new-species-shared-name-message").textContent, /übernommen/);
+  assert.equal(h.get(".new-species-shared-name-retry").hidden, true);
+});
+
+test("bei unveränderter oder nicht bestätigter Namenswahl startet kein lokaler Schreibauftrag", async () => {
+  for (const { confirm, unchanged, createExpected } of [
+    { confirm: true, unchanged: true, createExpected: true },
+    { confirm: false, unchanged: false, createExpected: false },
+  ]) {
+    const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", confirm, namePreference: artNameChoice,
+      fetchOverride: route => route === `${namePreferenceRoute}/preview`
+        ? { ...namePreferencePreview, unchanged, requiresConfirmation: !unchanged } : undefined });
+    await h.open.emit("click"); await h.form.emit("submit"); await h.get(".new-species-next-button").emit("click");
+    await settle(() => !h.close.disabled);
+    assert.equal(h.calls.some(call => call.route.endsWith("/create")), createExpected);
+    assert.ok(!h.calls.some(call => call.route === `${namePreferenceRoute}/save`));
+  }
+});
+
+test("Serverstand nach unklarer Anlage lesen und die zuvor geprüfte Namenswahl anschließend gezielt wiederholen", async () => {
+  let writes = 0;
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", failSharedCreate: true, namePreference: artNameChoice,
+    fetchOverride(route) {
+      if (route === `${namePreferenceRoute}/preview`) return namePreferencePreview;
+      if (route === `${namePreferenceRoute}/save`) {
+        if (writes++ === 0) throw new Error("Antwort zur Namenswahl verloren");
+        return { saved: true, unchanged: true };
+      }
+    } });
+  const next = h.get(".new-species-next-button"), retry = h.get(".new-species-shared-name-retry");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => !h.close.disabled && next.textContent === "Serverstand prüfen");
+  await h.close.emit("click"); await h.open.emit("click"); await next.emit("click");
+  await settle(() => next.textContent === "Weiter" && !h.close.disabled);
+  assert.equal(writes, 0, "Lesende Wiederaufnahme löst die Namenswahl noch nicht aus");
+  assert.equal(retry.hidden, false);
+  await retry.emit("click");
+  assert.match(h.get(".new-species-shared-name-message").textContent, /Art ist gespeichert.*Namenswahl auf diesem PC ist offen/);
+  assert.equal(retry.hidden, false);
+  await retry.emit("click");
+  assert.deepEqual(h.calls.filter(call => call.route === `${namePreferenceRoute}/save`).map(call => call.body),
+    Array(2).fill({ ...namePreferencePreview, confirmed: true }));
+  assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/recover")).length, 1);
+  assert.equal(retry.hidden, true);
+});
+
+test("Projektwechsel während der Namensbestätigung speichert weder Art noch lokale Namenswahl", async () => {
+  const gate = deferred();
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", namePreference: artNameChoice, confirmOverride: () => gate.promise,
+    fetchOverride: route => route === `${namePreferenceRoute}/preview` ? namePreferencePreview : undefined });
+  await h.open.emit("click"); await h.form.emit("submit"); await h.get(".new-species-next-button").emit("click");
+  await settle(() => h.confirmations.length === 1);
+  h.state.workspaceEpoch++;
+  gate.resolve(true);
+  await settle(() => !h.close.disabled);
+  assert.ok(!h.calls.some(call => call.route.endsWith("/create") || call.route.endsWith("/save")));
+});
+
+test("nur eine bestätigte eigene gemeinsame Artanlage kann im Assistenten nach Vorschau abgebrochen werden", async () => {
+  let approve = false;
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", confirmOverride: () => approve });
+  const next = h.get(".new-species-next-button"), abort = h.get(".new-species-abort-button");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => !abort.hidden && !abort.disabled);
+  await h.close.emit("click"); await h.open.emit("click");
+  assert.equal(abort.hidden, false);
+  await abort.emit("click");
+  assert.deepEqual(h.calls.at(-1), { route: "/api/shared-project/species/perdixperdix/lifecycle/preview",
+    body: { sourceScope: "a".repeat(64), expectedRevision: "bound-revision", action: "abort-creation" } });
+  assert.equal(h.opened(), true);
+  assert.match(h.confirmations.at(-1).message, /wiederherstellbar/);
+  assert.ok(!h.calls.some(call => call.route.endsWith("/lifecycle/apply")));
+  approve = true;
+  await abort.emit("click");
+  assert.deepEqual(h.calls.at(-1), { route: "/api/shared-project/species/perdixperdix/lifecycle/apply", body: { token: "bound-abort" } });
+  assert.equal(h.opened(), false);
+  assert.equal(h.state.species.length, 0);
+  assert.match(h.state.notice, /Gelöschte Arten/);
+  await h.open.emit("click");
+  assert.equal(abort.hidden, true);
+});
+
+test("gemeinsamer Anlageabbruch verwendet die exakt selbst gespeicherte Medienfassung", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", confirmOverride: () => false });
+  const next = h.get(".new-species-next-button"), abort = h.get(".new-species-abort-button");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => !abort.hidden && !abort.disabled);
+  const [old] = h.state.species;
+  h.state.species = [{ ...old, revision: "own-media" }];
+  await abort.emit("click");
+  assert.ok(!h.calls.some(call => call.route.endsWith("/lifecycle/preview")));
+  h.mediaMounts.at(-1).onSynced(h.state.species[0], { acceptedRevision: "own-media", currentRevision: "own-media" });
+  await abort.emit("click");
+  assert.equal(h.calls.at(-1).body.expectedRevision, "own-media");
+  h.state.species = [{ ...old, revision: "own-updated-media" }];
+  h.mediaMounts.at(-1).onSynced(h.state.species[0], { acceptedRevision: "own-updated-media", currentRevision: "own-updated-media" });
+  await abort.emit("click");
+  assert.equal(h.calls.at(-1).body.expectedRevision, "own-updated-media");
+  h.state.species = [{ ...old, revision: "other-change" }];
+  h.mediaMounts.at(-1).onSynced(h.state.species[0], { acceptedRevision: "own-updated-media", currentRevision: "other-change" });
+  await abort.emit("click");
+  assert.equal(h.calls.filter(call => call.route.endsWith("/lifecycle/preview")).length, 2);
+});
+
+test("unbestätigter gemeinsamer Abbruch wird auch nach Wiederöffnen nicht erneut gesendet", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", fetchOverride(route) {
+    if (route.endsWith("/lifecycle/apply")) throw new Error("Verbindung abgebrochen.");
+  } });
+  const next = h.get(".new-species-next-button"), abort = h.get(".new-species-abort-button");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => !abort.hidden && !abort.disabled);
+  await abort.emit("click");
+  assert.match(h.get(".new-species-shared-abort-message").textContent, /Verbindung abgebrochen.*Serverstand/);
+  assert.equal(abort.hidden, true);
+  await h.close.emit("click"); await h.open.emit("click"); await abort.emit("click");
+  assert.equal(abort.hidden, true);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/lifecycle/apply")).length, 1);
+});
+
+test("Artseitenvorbereitung ist nach der bestätigten gemeinsamen Anlage an genau diese Art gebunden", async () => {
+  const opened = [];
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix", openSpeciesPage(species) {
+    assert.equal(h.opened(), false);
+    opened.push(species);
+  } });
+  const page = h.get(".new-species-page-button");
+  await h.open.emit("click"); await h.form.emit("submit");
+  assert.equal(page.hidden, true);
+  await h.get(".new-species-next-button").emit("click");
+  await h.finishShared();
+  await settle(() => !page.hidden && !page.disabled);
+  h.state.selectedId = "eine-andere-art";
+  await page.emit("click");
+  assert.deepEqual(opened.map(species => species.id), ["perdixperdix"]);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
+  await page.emit("click");
+  assert.equal(opened.length, 1);
+});
+
+test("Schließen im gemeinsamen Kartenschritt setzt dieselbe Anlage fort und blockiert die Navigation bei laufender Medienprüfung", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix" });
+  const next = h.get(".new-species-next-button");
+  await h.open.emit("click"); await h.form.emit("submit"); await next.emit("click");
+  await settle(() => next.textContent === "Weiter" && !next.disabled);
+  await next.emit("click");
+  const map = h.mediaMounts.at(-1);
+  assert.equal(map.modes[0], "map-file");
+  map.onBusyChange(true);
+  await next.emit("click"); await h.close.emit("click");
+  assert.equal(h.opened(), true); assert.equal(h.mediaMounts.at(-1), map);
+  map.onBusyChange(false);
+  await h.close.emit("click"); await h.open.emit("click");
+  assert.equal(h.opened(), true); assert.equal(h.mediaMounts.at(-1).modes[0], "map-file");
+  assert.equal(h.mediaMounts.at(-1).species.id, map.species.id);
+  assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
+  await next.emit("click"); await next.emit("click");
+  assert.equal(h.get(".new-species-save-button").hidden, false);
+});
+
+test("a changed project blocks the Artseitenvorbereitung handoff even with the button visible", async () => {
+  const h = harness({ workspace: "shared-project", scientificName: "Perdix perdix",
+    openSpeciesPage: () => assert.fail("Ein früherer Projektentwurf darf nicht geöffnet werden.") });
+  await h.open.emit("click"); await h.form.emit("submit"); await h.get(".new-species-next-button").emit("click");
+  const page = h.get(".new-species-page-button");
+  await h.finishShared();
+  await settle(() => !page.hidden && !page.disabled);
+  h.state.workspaceStatus.sourceScope = "b".repeat(64);
+  await page.emit("click");
+  assert.equal(h.opened(), true);
 });
 
 test("echter Formularleser erhält Eingaben unter inert und akzeptiert serverseitig normalisierte deutsche Namen", async () => {
@@ -248,6 +906,7 @@ test("echter Formularleser erhält Eingaben unter inert und akzeptiert serversei
   assert.equal(input.german, " Rebhuhn "); assert.equal(input.size, "30 cm"); assert.equal(input.weight, "400 g");
   assert.equal(h.get(".new-species-next-button").disabled, false);
   await h.get(".new-species-next-button").emit("click");
+  await h.finishShared();
   await settle(() => !h.get(".new-species-save-button").hidden && !h.close.disabled);
   assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
 });
@@ -323,6 +982,7 @@ test("unklare gemeinsame Speicherantwort sperrt neue Vorschauen und bietet ausdr
   assert.equal(h.get(".new-species-fields").inert, true); assert.equal(h.get(".new-species-preview-button").hidden, true);
   const prior = h.calls.length; await h.form.emit("submit"); assert.equal(h.calls.length, prior);
   await h.get(".new-species-next-button").emit("click");
+  await h.finishShared();
   await settle(() => h.get(".new-species-save-button").hidden === false && !h.close.disabled);
   const repeated = h.calls.filter(call => /\/(create|recover)$/.test(call.route)); assert.equal(repeated.length, 2);
   assert.deepEqual(repeated.map(call => call.body), [{ token: "shared-draft" }, { token: "shared-draft" }]);
@@ -350,6 +1010,7 @@ test("Schließen einer unbestätigten gemeinsamen Artanlage erhält deren einzig
   assert.equal(h.get(".new-species-next-button").textContent, "Serverstand prüfen");
   assert.equal(h.get(".new-species-fields").inert, true);
   await h.get(".new-species-next-button").emit("click");
+  await h.finishShared();
   await settle(() => !h.get(".new-species-save-button").hidden && !h.close.disabled);
   assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
   assert.equal(h.calls.filter(call => call.route.endsWith("/preview")).length, 1);
@@ -365,7 +1026,7 @@ test("Doppelklick während gemeinsamer Speicherung sendet nur eine Anfrage und k
   await settle(() => h.calls.some(call => call.route.endsWith("/create")));
   await h.get(".new-species-next-button").emit("click"); await h.close.emit("click");
   assert.equal(h.opened(), true); assert.equal(h.calls.filter(call => call.route.endsWith("/create")).length, 1);
-  gate.resolve(); await settle(() => h.get(".new-species-save-button").hidden === false && !h.close.disabled);
+  gate.resolve(); await h.finishShared(); await settle(() => h.get(".new-species-save-button").hidden === false && !h.close.disabled);
 });
 
 test("Personenwechsel während einer gemeinsamen Speicherantwort bestätigt nicht den nun sichtbaren Bestand", async () => {

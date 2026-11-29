@@ -3,6 +3,7 @@ import { check } from './errors.mjs';
 import { validateCatalogSpecies } from './catalog.mjs';
 import { SPECIES_RECORD_TYPE, validateSpeciesRecord, projectSpeciesRecordToCatalog } from './species-record.mjs';
 import { projectSpeciesRecordToExplorer } from './species-view.mjs';
+import { projectStructuredSpeciesSections } from './species-rubrics.mjs';
 import { validateReaderMedia, validateReaderSpecies } from './reader-catalog.mjs';
 
 const META = ['id', 'projectId', 'sha256', 'bytes', 'mimeType', 'attribution'];
@@ -105,9 +106,10 @@ function taxonomy(source, view) {
     .map(([rank, display]) => ({ rank: rank.toLowerCase(), name: view.taxonomy[display] }))
     .concat([{ rank: 'genus', name: source.input.genus }, { rank: 'species', name: view.scientificName }]);
 }
-function structuredContent(editorial) {
+function structuredContent(record) {
+  const { editorial } = record;
   return { kind: 'structured', title: editorial.title, introduction: editorial.introduction,
-    sections: editorial.sections.map(section => ({ id: section.id, kind: section.kind, title: section.title,
+    sections: projectStructuredSpeciesSections(record).map(section => ({ id: section.id, kind: section.kind, title: section.title,
       requested: section.requested, blocks: section.blocks, sources: section.sources, intentionallyEmpty: section.emptyDecision !== null })),
     sources: editorial.sources, galleryRequested: editorial.galleryRequested };
 }
@@ -143,7 +145,8 @@ export function projectSpeciesRecordToReader(value, { projectId, resolveMedia } 
   }
   return validateReaderSpecies({ id: source.id, scientificName: view.scientificName, commonName: view.germanName, taxonomy: taxonomy(source, view),
     general: general(source, view), status: status(source, view), websiteUrl: source.editorial.websiteUrl,
-    content: structuredContent(source.editorial), media: { ...normal.media, gallery: source.editorial.gallery.map(image => ({ id: image.id,
+    ...(source.editorial.overviewText && { overviewText: source.editorial.overviewText }),
+    content: structuredContent(source), media: { ...normal.media, gallery: source.editorial.gallery.map(image => ({ id: image.id,
       asset: galleryMedia(image.asset, normal, { ...context, speciesId: source.id }), alt: image.alt, caption: image.caption,
       decorative: image.decorative, order: image.order })) } }, { projectId });
 }

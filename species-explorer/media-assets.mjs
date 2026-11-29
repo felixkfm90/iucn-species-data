@@ -1,7 +1,11 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { execFile, spawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { dirname, extname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { createManagedTempSession } from "./temp-session.mjs";
 import { promisify } from "node:util";
@@ -10,11 +14,12 @@ import { inspectMp3Buffer } from "../scripts/audio-format.mjs";
 import { iucnBrowserAccessError } from "../scripts/iucn-map-access.mjs";
 import {
   buildPortraitPrompt,
+  MAX_PORTRAIT_INSTRUCTIONS_LENGTH,
   portraitPromptSha256,
   validatePortraitOptions,
 } from "../scripts/portrait-generator.mjs";
 import { resolveFfmpegPath } from "../scripts/spectrogram-renderer.mjs";
-import { assertPublicHttpUrl } from "./request-security.mjs";
+import { assertPublicHttpUrl, isPrivateNetworkAddress } from "./request-security.mjs";
 import { validateImageDecode } from "../scripts/image-validation.mjs";
 
 const APP_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -25,7 +30,7 @@ const MAP_SOURCE_POWERSHELL_RETRY_ATTEMPTS = 3;
 const MAP_SOURCE_POWERSHELL_RETRY_DELAY_MS = 1500;
 const MAX_SOUND_BYTES = 50 * 1024 * 1024;
 const MAX_PORTRAIT_BYTES = 20 * 1024 * 1024;
-export const MAX_PORTRAIT_INSTRUCTIONS_LENGTH = 800;
+export { MAX_PORTRAIT_INSTRUCTIONS_LENGTH };
 const execFileAsync = promisify(execFile);
 
 export function inspectJpeg(buffer) {
@@ -500,7 +505,7 @@ try {
   );
 }
 
-async function readMapResponseBody(response, controller) {
+async function readMapResponseBody(response, controller, signal) {
   if (!response.body?.getReader) throw new Error("Kartenantwort besitzt keinen lesbaren Downloadstream.");
   const reader = response.body.getReader();
   const chunks = [];
@@ -510,9 +515,9 @@ async function readMapResponseBody(response, controller) {
     rejectAbort(Object.assign(new Error("Kartenabruf wurde abgebrochen."), { name: "AbortError" }));
     void reader.cancel().catch(() => {});
   };
-  controller.signal.addEventListener("abort", onAbort, { once: true });
+  signal.addEventListener("abort", onAbort, { once: true });
   try {
-    if (controller.signal.aborted) onAbort();
+    if (signal.aborted) onAbort();
     for (;;) {
       const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
@@ -525,32 +530,60 @@ async function readMapResponseBody(response, controller) {
     }
     return Buffer.concat(chunks, received);
   } finally {
-    controller.signal.removeEventListener("abort", onAbort);
+    signal.removeEventListener("abort", onAbort);
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
 }
 
+function requestPublicMapSource(url, { headers, signal }) {
+  // Validate the addresses supplied to the actual socket, in addition to
+  // validating the initial URL and each redirect before requesting them.
+  const lookup = (hostname, options, callback) => {
+    dnsLookup(hostname, { all: true, verbatim: true }).then(addresses => {
+      if (!addresses.length || addresses.some(({ address }) => isPrivateNetworkAddress(address))) {
+        callback(new Error("Private, lokale, Link-Local- oder Metadatenziele sind nicht erlaubt"));
+      } else if (options.all) callback(null, addresses);
+      else callback(null, addresses[0].address, addresses[0].family);
+    }, callback);
+  };
+  return new Promise((resolveResponse, reject) => {
+    const request = url.protocol === "https:" ? httpsRequest : httpRequest;
+    const pending = request(url, { headers, signal, agent: false, lookup }, response => {
+      resolveResponse({ status: response.statusCode, ok: response.statusCode >= 200 && response.statusCode < 300,
+        headers: new Headers(response.headers), body: Readable.toWeb(response) });
+    });
+    pending.once("error", reject);
+    pending.end();
+  });
+}
+
 export async function fetchMapPreviewSource(source, {
   fetchImpl = fetch, validateUrl = assertPublicHttpUrl, powerShell = fetchMapPreviewSourceWithPowerShell,
-  timeoutMs = MAP_SOURCE_FETCH_TIMEOUT_MS,
+  timeoutMs = MAP_SOURCE_FETCH_TIMEOUT_MS, signal: externalSignal, headers,
 } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAP_SOURCE_FETCH_TIMEOUT_MS) {
     throw new TypeError("Ungültige Zeitgrenze für den Kartenabruf.");
   }
-  let parsed = await validateUrl(source);
   const controller = new AbortController();
+  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let rejectAbort;
+  const aborted = new Promise((_, reject) => { rejectAbort = reject; });
+  const onAbort = () => rejectAbort(Object.assign(new Error("Kartenabruf wurde abgebrochen."), { name: "AbortError" }));
+  signal.addEventListener("abort", onAbort, { once: true });
   let receivedHttpResponse = false;
   let transportFailure = false;
   let response;
   try {
+    signal.throwIfAborted();
+    let parsed = await Promise.race([validateUrl(source), aborted]);
     for (let redirects = 0; redirects <= 5; redirects += 1) {
       try {
-        response = await fetchImpl(parsed, {
+        response = await Promise.race([fetchImpl(parsed, {
           redirect: "manual",
-          signal: controller.signal,
-          headers: {
+          signal,
+          headers: headers ?? {
             Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
             "Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
             "Cache-Control": "max-age=0",
@@ -561,7 +594,7 @@ export async function fetchMapPreviewSource(source, {
             "Sec-Fetch-User": "?1",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
           },
-        });
+        }), aborted]);
       } catch (error) {
         const code = String(error.cause?.code || error.code || "");
         transportFailure = ["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT",
@@ -575,17 +608,17 @@ export async function fetchMapPreviewSource(source, {
       if (!location) throw new Error("Karten-URL lieferte eine Weiterleitung ohne Ziel");
       if (redirects === 5) throw new Error("Karten-URL enthält zu viele Weiterleitungen");
       await response.body?.cancel();
-      parsed = await validateUrl(new URL(location, parsed));
+      parsed = await Promise.race([validateUrl(new URL(location, parsed)), aborted]);
     }
     if (!response.ok) {
-      throw iucnBrowserAccessError(source, response.status)
+      throw iucnBrowserAccessError(source, response.status) || iucnBrowserAccessError(parsed, response.status)
         || new Error(`Karten-URL konnte nicht geladen werden (HTTP ${response.status}).`);
     }
     const contentLength = Number(response.headers.get("content-length") || 0);
     if (contentLength > MAX_MAP_BYTES) {
       throw new Error("JPEG-Datei darf maximal 20 MB groß sein");
     }
-    const buffer = await readMapResponseBody(response, controller);
+    const buffer = await readMapResponseBody(response, controller, signal);
     if (isIucnDistributionMapUrl(source) && !isJpegBuffer(buffer)) {
       throw new Error("IUCN-Karten-URL lieferte keine gültige JPEG-Datei.");
     }
@@ -597,22 +630,36 @@ export async function fetchMapPreviewSource(source, {
     }
     // A different transport may recover an initial network/TLS failure, but
     // must never retry a denied HTTP response or an untrusted redirect chain.
-    if (transportFailure && !receivedHttpResponse) {
+    if (powerShell && transportFailure && !receivedHttpResponse && !signal.aborted) {
       const fallback = await powerShell(source);
       if (fallback) return fallback;
     }
     throw error;
   } finally {
     clearTimeout(timeout);
+    signal.removeEventListener("abort", onAbort);
     await response?.body?.cancel().catch(() => {});
   }
 }
 
-async function normalizeMapUploadToJpeg({
+/** Download only public JPEG sources, without browser headers, credentials or alternate transports. */
+export async function fetchSharedMapLink(source, {
+  signal, repoRoot = REPO_ROOT, fetchImpl = requestPublicMapSource, validateUrl = assertPublicHttpUrl,
+} = {}) {
+  const buffer = await fetchMapPreviewSource(source, { signal, fetchImpl, validateUrl, powerShell: null,
+    headers: { Accept: "image/jpeg, image/*;q=0.8, */*;q=0.1", "Accept-Encoding": "identity" } });
+  signal?.throwIfAborted();
+  await validateImageDecode(buffer, { format: "jpeg", repoRoot });
+  signal?.throwIfAborted();
+  const originalName = mapOriginalNameFromSource(source);
+  return { buffer, originalName: /[\\/:*?"<>|\u0000-\u001f\u007f]/u.test(originalName) || originalName.length > 255 ? "source-url.jpg" : originalName };
+}
+
+export async function normalizeMapUploadToJpeg({
   buffer,
   originalName,
   repoRoot,
-  mapImageRenderer,
+  mapImageRenderer = renderMapJpeg,
 }) {
   const inspected = inspectMapUploadImage(buffer, originalName);
   await validateImageDecode(buffer, { ...inspected, repoRoot });

@@ -3,6 +3,7 @@ import { cmsTextStepElements, createCmsContentSteps } from "../page-authoring/cm
 import { validateCmsReadbackExpectation } from "../page-authoring/cms-readback.mjs";
 import { sha256 } from "../page-authoring/contract.mjs";
 import { FN_MAP_CODE, FN_SPECIES_CODE } from "../page-authoring/templates.mjs";
+import { bindSquarespaceHero, matchesSquarespaceHeroFocus } from "./squarespace-page-hero.mjs";
 
 const collectionId = /^[a-f0-9]{24}$/;
 const blockId = /^block-(?:[a-f0-9]{20}|[a-f0-9]{24}|yui_3_17_2_1_[0-9]{13}_[0-9]{1,12})$/;
@@ -26,6 +27,7 @@ function mapGallery(planned, gallery, mediaBindings) {
   const items = planned.map((image, index) => {
     const observed = gallery.items[index], binding = mediaBindings[index];
     confirm(observed && binding && observed.position === index + 1 && typeof observed.alt === "string"
+      && (observed.missingAlt === undefined || observed.missingAlt === true && observed.alt === "")
       && (observed.caption === null || typeof observed.caption === "string")
       && (observed.attribution === null || typeof observed.attribution === "string"));
     const { cmsAssetId, cmsItemId } = observed;
@@ -40,7 +42,7 @@ function mapGallery(planned, gallery, mediaBindings) {
     assetBytes.set(cmsAssetId, physical);
     bindings.push({ usageId, assetId, sha256, bytes, mimeType, cmsAssetId, cmsItemId });
     return { alt: observed.alt, caption: observed.caption ?? "", attribution: observed.attribution ?? "",
-      decorative: observed.alt === "", cmsItemId, cmsAssetId };
+      decorative: observed.alt === "" && !observed.missingAlt, cmsItemId, cmsAssetId };
   });
   return { items, bindings };
 }
@@ -59,6 +61,9 @@ export function createSquarespacePageReadback(plan, saved) {
     && settings.enabled === false && settings.saveAvailable === false
     && Array.isArray(contentOrder) && contentOrder.length === steps.length && Array.isArray(textBlocks) && Array.isArray(codeBlocks));
   const { items, bindings } = mapGallery(plannedGallery.items, gallery, mediaBindings);
+  const plannedHero = bindSquarespaceHero(plan, bindings);
+  const hero = saved.hero;
+  confirm(plannedHero ? hero?.cmsAssetId === plannedHero.cmsAssetId && matchesSquarespaceHeroFocus(plannedHero, hero) : hero === undefined);
 
   const ids = new Set(), atoms = [];
   let textIndex = 0, codeIndex = 0;
@@ -106,5 +111,6 @@ export function createSquarespacePageReadback(plan, saved) {
   confirm(next === atoms.length && isDeepStrictEqual(visible, expected.blocks));
   return { readback: { schemaVersion: 1, observationId,
     page: { id: pageId, path, title: settings.title, enabled: settings.enabled, saved: true, reopened: saved.reopened },
-    blocks: structuredClone(blocks) }, mediaBindings: bindings };
+    blocks: structuredClone(blocks), ...(hero && { hero: { cmsAssetId: hero.cmsAssetId, x: hero.x, y: hero.y } }),
+    ...(gallery?.overview && { overview: structuredClone(gallery.overview) }) }, mediaBindings: bindings };
 }

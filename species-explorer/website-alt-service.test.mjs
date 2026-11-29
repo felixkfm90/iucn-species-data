@@ -28,8 +28,12 @@ async function settled(service) {
 }
 
 test("Website-Bildtextstatus liest ohne Netzabruf oder Datenänderung", async () => {
-  const { service, calls } = fixture();
+  const { service, calls, saved } = fixture();
+  saved.summary = { draft: 2, approved: 1, verified: 9 };
+  saved.pages[0].images.push({ status: "changed", draftSavedAt: "2026-10-28T12:00:00.000Z" },
+    { status: "removed", approval: { revision: "r1" } }, { status: "changed" });
   assert.equal((await service.snapshot()).revision, "r1");
+  assert.deepEqual(await service.readLocalDraftStatus(), { known: true, drafts: 2, approved: 1, review: 2 });
   assert.deepEqual(calls, []);
   await service.close();
 });
@@ -68,6 +72,7 @@ test("Parallele Startklicks erzeugen nur einen Netzauftrag", async () => {
   const { service, calls } = fixture({ discovery: { listPages: () => new Promise((resolve) => { finish = resolve; }) } });
   await Promise.all([service.discover(), service.discover(), service.scan()]);
   assert.equal((await service.snapshot()).scan.running, true);
+  assert.deepEqual(await service.readLocalDraftStatus(), { busy: true });
   finish({ urls: [url], complete: true }); await settled(service);
   assert.deepEqual(calls.map(([name]) => name), ["discover"]);
   await service.close();

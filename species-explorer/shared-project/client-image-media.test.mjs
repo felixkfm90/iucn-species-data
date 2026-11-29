@@ -237,6 +237,22 @@ test("a tiny raw upload deadline aborts once and preserves the local image and u
   assert.deepEqual((await f.client.media.readImage(image.id)).buffer, IMAGE);
 });
 
+test("closing a gallery preview during transport keeps the session online and creates no offline image", async (t) => {
+  const f = await fixture(t), controller = new AbortController();
+  const metadata = await inspectClientImage(IMAGE, { projectId: PROJECT });
+  f.records.set(metadata.id, { ...metadata, complete: true });
+  f.blobs.set(metadata.sha256, IMAGE);
+  f.state.before = pathname => {
+    if (pathname === `media/${metadata.id}/content`) {
+      controller.abort();
+      throw controller.signal.reason;
+    }
+  };
+  await assert.rejects(f.client.media.readImageForView(clientImageBase(metadata), { signal: controller.signal }), { code: "image_media_cancelled" });
+  assert.equal((await f.client.status()).connection, "online");
+  await assert.rejects(f.client.media.readImage(metadata.id), { code: "image_media_not_local" });
+});
+
 test("a tiny direct download deadline records offline status without admitting partial bytes or retrying", async (t) => {
   const f = await fixture(t, { imageRequestTimeoutMs: 15 }), metadata = await inspectClientImage(IMAGE, { projectId: PROJECT });
   f.records.set(metadata.id, { ...metadata, complete: true }); f.blobs.set(metadata.sha256, IMAGE);

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { createSquarespaceBrowserAdapter, isAllowedSquarespaceBrowserUrl } from "./squarespace-browser.mjs";
-import { SQUARESPACE_ASSET_LIBRARY_URL } from "./squarespace-assets-library.mjs";
+import { createSquarespaceBrowserAdapter, isAllowedSquarespaceBrowserUrl, readSquarespacePilotPath } from "./squarespace-browser.mjs";
+import { SQUARESPACE_ASSET_LIBRARY_URL, uploadSquarespaceLibraryImage } from "./squarespace-assets-library.mjs";
 import { createCmsDispatchBinding } from "../page-authoring/cms-dispatch.mjs";
+import { fingerprint } from "../page-authoring/contract.mjs";
+import { websiteGalleryUploadFileName } from "../page-authoring/website-gallery-reorder.mjs";
 import { FN_MAP_CODE, FN_SPECIES_CODE } from "../page-authoring/templates.mjs";
 
 const PAGE = "https://www.fnwildlifetravel.de/reisen/2019-griechenland/athen";
@@ -36,7 +39,7 @@ const observedTarget = (path) => ({ path, parentPath: path.slice(0, path.lastInd
   observationId: "browser-preflight", checkedAt: new Date().toISOString() });
 const readyFor = plan => ({ ready: true, planHash: plan.planHash, targetPath: plan.target.path, targetObservation: observedTarget(plan.target.path) });
 
-function harness({ status = LOGIN, run = async () => ({ results: [] }), load = null, pageRuns = {},
+function harness({ status = LOGIN, run = async () => ({ results: [] }), load = null, pageRuns = {}, pilotPath, selectPilotInExplorer,
   readiness = async (_contents, plan) => readyFor(plan) } = {}) {
   const windows = [];
   const calls = [];
@@ -75,11 +78,22 @@ function harness({ status = LOGIN, run = async () => ({ results: [] }), load = n
       calls.push("close");
       const event = preventable();
       this.emit("close", event);
-      if (event.prevented) return;
+      if (event.prevented || this.unresponsiveClose) return;
+      if (this.beforeUnload) {
+        const unload = preventable();
+        this.webContents.emit("will-prevent-unload", unload);
+        this.unloadAllowed = unload.prevented;
+        if (!unload.prevented) return;
+      }
       this.destroyed = true;
       this.emit("closed");
     }
-    destroy() { throw new Error("Fenster darf nicht erzwungen zerstört werden"); }
+    destroy() {
+      if (!this.allowDestroy) throw new Error("Fenster darf nicht erzwungen zerstört werden");
+      calls.push("destroy");
+      this.destroyed = true;
+      this.emit("closed");
+    }
   }
   const state = { value: status };
   const driver = {
@@ -89,7 +103,8 @@ function harness({ status = LOGIN, run = async () => ({ results: [] }), load = n
     },
     transfer: async (...args) => { calls.push(["transfer", ...args]); return run(...args); },
   };
-  for (const name of ["checkNewTarget", "createUnpublishedPage", "uploadLibraryImage", "recheckUnpublishedPage"]) {
+  for (const name of ["checkNewTarget", "createUnpublishedPage", "continueUnpublishedPage", "uploadLibraryImage", "recheckUnpublishedPage",
+    "updateExistingText", "recheckExistingText", "probeExistingGallery", "appendExistingGallery"]) {
     if (typeof pageRuns[name] === "function") {
       driver[name] = async (...args) => { calls.push([name, ...args]); return pageRuns[name](...args); };
     }
@@ -99,13 +114,202 @@ function harness({ status = LOGIN, run = async () => ({ results: [] }), load = n
   }
   const parent = { isDestroyed: () => false, isMinimized: () => false,
     show: () => calls.push("parent-show"), focus: () => calls.push("parent-focus") };
-  const adapter = createSquarespaceBrowserAdapter({ BrowserWindow: FakeBrowserWindow, driver, parentWindow: () => parent });
+  const adapter = createSquarespaceBrowserAdapter({ BrowserWindow: FakeBrowserWindow, driver, parentWindow: () => parent, pilotPath, selectPilotInExplorer });
   return { adapter, windows, calls, session, state, driver, parent };
 }
 
 const jobInput = (name) => name === "transfer" ? PLAN : name === "checkNewTarget" ? PAGE_PATH : CMS_PLAN;
 const jobOptions = (name, options = {}) => name === "createUnpublishedPage" ? { beforeWrite: async () => ({ ...CMS_BINDING }), ...options } : options;
 const driverCalls = (h) => h.calls.filter(call => Array.isArray(call) && ["transfer", "checkNewTarget", "createUnpublishedPage"].includes(call[0]));
+
+test("Eine bereits gebundene Artseite wird ohne erneute Freiplatzprüfung an den Fortsetzungstreiber übergeben", async () => {
+  const existingPageId = "a".repeat(24);
+  const h = harness({ status: CONNECTED, pilotPath: PAGE_PATH, pageRuns: {
+    checkNewTarget: async () => assert.fail("Die zugeordnete Adresse muss mit ihrer Seitenkennung geprüft werden."),
+    continueUnpublishedPage: async (_contents, plan, options) => {
+      assert.equal(plan.target.path, PAGE_PATH);
+      assert.equal(options.existingPageId, existingPageId);
+      assert.equal(typeof options.checkTargetAvailable, "function");
+      assert.deepEqual(options.dispatchBinding, CMS_BINDING);
+      assert.equal(await options.beforeContinuation(existingPageId), true);
+      return { continued: true };
+    },
+  } });
+  await h.adapter.connect();
+  const claimed = [];
+  const options = { dispatchBinding: CMS_BINDING, beforeContinuation: async id => { claimed.push(id); return true; } };
+  await assert.rejects(h.adapter.continueUnpublishedPage(CMS_PLAN, { ...options, existingPageId: "wrong" }),
+    { code: "SQUARESPACE_CMS_DISPATCH_REQUIRED" });
+  assert.deepEqual(await h.adapter.continueUnpublishedPage(CMS_PLAN, { ...options, existingPageId }), { continued: true });
+  assert.deepEqual(claimed, [existingPageId]);
+  await h.adapter.close();
+});
+
+test("Der Browser bindet die öffentliche Textübertragung an den eigenen Zielpfad und die exakten nativen Auftragsdaten", async () => {
+  const target = { url: `https://www.fnwildlifetravel.de${PAGE_PATH}`, collectionId: "d".repeat(24), fingerprint: "f".repeat(64) };
+  const operations = [{ blockId: "block-" + "c".repeat(24) }];
+  const body = { schemaVersion: 1, target, operations };
+  const plan = { ...body, planFingerprint: fingerprint(body), applicable: true };
+  const scope = { pageId: target.collectionId, path: PAGE_PATH, planFingerprint: plan.planFingerprint, blockIds: operations.map(op => op.blockId) };
+  let trusted = 0, useWrongScope = true;
+  const h = harness({ status: CONNECTED, pilotPath: PAGE_PATH, pageRuns: {
+    async updateExistingText(_contents, input, hooks) {
+      assert.equal(input, plan);
+      await hooks.beforeWrite(useWrongScope ? { ...scope, blockIds: [] } : scope);
+      await hooks.assertWritable(scope);
+      await hooks.beforeSave(scope);
+      return { saved: true };
+    },
+    async recheckExistingText(_contents, input, hooks) {
+      assert.equal(input, plan);
+      assert.equal(hooks.beforeWrite, undefined);
+      assert.equal(hooks.phase, "before");
+      return { saved: true, reopened: true };
+    },
+  } });
+  await h.adapter.connect();
+  const permit = async () => { trusted++; return true; };
+  const options = { beforeWrite: permit, beforeSave: permit, assertWritable: permit };
+  await assert.rejects(h.adapter.updateExistingText(plan, options), { code: "SQUARESPACE_EXISTING_TEXT_TARGET_CHANGED" });
+  assert.equal(trusted, 0);
+  useWrongScope = false;
+  assert.deepEqual(await h.adapter.updateExistingText(plan, options), { saved: true });
+  assert.equal(trusted, 3);
+  assert.deepEqual(await h.adapter.recheckExistingText(plan, { phase: "before", beforeWrite: permit }), { saved: true, reopened: true });
+  assert.equal(trusted, 3);
+  const redirected = { ...body, target: { ...target, url: target.url.replace("heimische-tierwelt", "island") } };
+  await assert.rejects(h.adapter.updateExistingText({ ...redirected, applicable: true, planFingerprint: fingerprint(redirected) }, options),
+    { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await h.adapter.close();
+});
+
+test("Die Galerieprüfung öffnet nur den aktiven Pilotpfad und übergibt keine Schreibfreigabe", async () => {
+  const target = { url: `https://www.fnwildlifetravel.de${PAGE_PATH}`, collectionId: "d".repeat(24),
+    nativeGallery: { sectionId: "e".repeat(24), items: [{ itemId: "public-image", source: "https://images.squarespace-cdn.com/photo.jpg" }] } };
+  let failed = false;
+  const h = harness({ status: CONNECTED, pilotPath: PAGE_PATH, pageRuns: {
+    async probeExistingGallery(_contents, input, options) {
+      assert.deepEqual(input, target);
+      assert.deepEqual(Object.keys(options).sort(), ["pageTitle", "signal"]);
+      assert.equal(options.pageTitle, "Prüfart");
+      if (failed) throw Object.assign(new Error("Galeriedialog prüfen"), { code: "SQUARESPACE_EXISTING_GALLERY_UNCONFIRMED" });
+      return { sectionId: target.nativeGallery.sectionId };
+    },
+  } });
+  await h.adapter.connect();
+  await assert.rejects(h.adapter.probeExistingGallery({ ...target, url: target.url.replace("heimische-tierwelt", "island") }),
+    { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await assert.rejects(h.adapter.probeExistingGallery({ ...target, url: "https://example.test" + PAGE_PATH }),
+    { code: "SQUARESPACE_EXISTING_GALLERY_CHANGED" });
+  assert.deepEqual(await h.adapter.probeExistingGallery(target, { pageTitle: "Prüfart", beforeWrite: () => assert.fail() }),
+    { sectionId: target.nativeGallery.sectionId });
+  assert.equal(h.calls.filter(call => Array.isArray(call) && call[0] === "probeExistingGallery").length, 1);
+  assert.equal(h.windows[0].isVisible(), false);
+  failed = true;
+  await assert.rejects(h.adapter.probeExistingGallery(target, { pageTitle: "Prüfart" }), { code: "SQUARESPACE_EXISTING_GALLERY_UNCONFIRMED" });
+  assert.equal(h.windows[0].isVisible(), true);
+  await h.adapter.close();
+});
+
+test("Die Galerie-Bildübergabe prüft die native Auftragsspur vor jedem Schreib- und Beleghook", async () => {
+  const sectionId = "a".repeat(24), collectionId = "b".repeat(24);
+  const source = "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/12345678-abcd-4321-8000-112233445566/foto.png";
+  const target = { url: `https://www.fnwildlifetravel.de${PAGE_PATH}`, collectionId,
+    nativeGallery: { sectionId, items: [{ itemId: "public-usage", source }] } };
+  const addition = { id: "photo-new", assetId: "new-asset", sha256: "d".repeat(64), bytes: 3, mimeType: "image/png",
+    alt: "Ein Eisvogel", caption: "", attribution: "" };
+  const raw = { schemaVersion: 1, operationId: "11111111-1111-4111-8111-111111111111", target, showCaptions: false,
+    beforeFingerprint: "a".repeat(64), surroundingsFingerprint: "b".repeat(64),
+    assets: [{ itemId: "public-usage", assetId: "retained-asset", sha256: "c".repeat(64), bytes: 3, mimeType: "image/png" }],
+    additions: [{ ...addition, fileName: websiteGalleryUploadFileName(addition, 1) }] };
+  const plan = { ...raw, planFingerprint: fingerprint(raw) };
+  const scope = { pageId: collectionId, path: PAGE_PATH, sectionId, planFingerprint: plan.planFingerprint };
+  const recorded = [];
+  let wrongScope = true;
+  const app = harness({ status: CONNECTED, pilotPath: PAGE_PATH, pageRuns: {
+    async appendExistingGallery(_contents, input, hooks) {
+      assert.equal(input, plan);
+      await hooks.beforeWrite(wrongScope ? { ...scope, sectionId: "c".repeat(24) } : scope);
+      await hooks.assertWritable(scope);
+      assert.deepEqual(await hooks.readMedia(addition.assetId), Buffer.from([1, 2, 3]));
+      await hooks.rememberUpload(scope, { usageId: addition.id });
+      return { phase: "after" };
+    },
+  } });
+  await app.adapter.connect();
+  const options = { beforeWrite: async () => { recorded.push("start"); return true; },
+    assertWritable: async () => { recorded.push("assert"); return true; },
+    readMedia: async assetId => { assert.equal(assetId, addition.assetId); return Buffer.from([1, 2, 3]); },
+    rememberUpload: async (bound, receipt) => { assert.deepEqual(bound, scope); recorded.push(receipt.usageId); return true; } };
+  await assert.rejects(app.adapter.appendExistingGallery(plan, options), { code: "SQUARESPACE_EXISTING_GALLERY_CHANGED" });
+  assert.deepEqual(recorded, []);
+  wrongScope = false;
+  assert.deepEqual(await app.adapter.appendExistingGallery(plan, options), { phase: "after" });
+  assert.deepEqual(recorded, ["start", "assert", addition.id]);
+  await app.adapter.close();
+});
+
+test("Der manuelle Desktop-Prüfstart bindet genau eine explizite Artseitenadresse", () => {
+  const flag = "--squarespace-pilot-path", path = "/wildlife/heimische-tierwelt/fn-artseitenpruefung";
+  assert.equal(readSquarespacePilotPath([]), null);
+  assert.equal(readSquarespacePilotPath(["--anderer-parameter", `${flag}=${path}`]), path);
+  for (const args of [[flag], [`${flag}=`], [`${flag}=https://example.test${path}`],
+    [`${flag}=${path}`, `${flag}=${path}`], [flag, `${flag}=${path}`]]) {
+    assert.equal(readSquarespacePilotPath(args), null);
+  }
+});
+
+test("Die Pilotauswahl im Explorer bindet ein einzelnes Ziel und startet Squarespace erst auf Anforderung", async () => {
+  const h = harness({ status: CONNECTED, selectPilotInExplorer: true, pageRuns: {
+    checkNewTarget: async (_contents, path) => observedTarget(path),
+    createUnpublishedPage: async () => assert.fail("Eine Pilotauswahl schreibt keine Seite."),
+  } });
+  assert.equal(h.adapter.pageAuthoringAvailable, false);
+  assert.deepEqual(h.adapter.pilotStatus(PAGE_PATH), { active: false, selectable: true });
+  await assert.rejects(h.adapter.checkNewTarget(PAGE_PATH), { code: "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE" });
+  assert.throws(() => h.adapter.selectPilot("https://example.org/wildlife/costarica/fremd"), { code: "SQUARESPACE_INVALID_PAGE" });
+  h.adapter.selectPilot(PAGE_PATH);
+  h.adapter.selectPilot(PAGE_PATH);
+  assert.equal(h.adapter.pageAuthoringAvailable, true);
+  assert.deepEqual(h.adapter.pilotStatus(PAGE_PATH), { active: true, selectable: false });
+  assert.equal(h.windows.length, 0);
+  const other = "/wildlife/costarica/anderer-entwurf";
+  assert.throws(() => h.adapter.selectPilot(other), { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await assert.rejects(h.adapter.checkNewTarget(other), { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await h.adapter.connect();
+  assert.equal((await h.adapter.checkNewTarget(PAGE_PATH)).path, PAGE_PATH);
+  await h.adapter.close();
+});
+
+test("Der Squarespace-Prüfstart sperrt andere Ziele vor Vorbereitung und Journalstart", async () => {
+  const proof = { saved: true };
+  let prepCalls = 0, writeCalls = 0;
+  const h = harness({ status: CONNECTED, pilotPath: PAGE_PATH, readiness: async (_contents, plan) => {
+    prepCalls++;
+    return readyFor(plan);
+  }, pageRuns: { checkNewTarget: async (_contents, path) => observedTarget(path),
+    createUnpublishedPage: async () => proof, recheckUnpublishedPage: async () => {} } });
+  await h.adapter.connect();
+  const other = "/wildlife/heimische-tierwelt/andere-art";
+  const otherPlan = { ...CMS_PLAN, target: { path: other }, structure: { ...CMS_PLAN.structure, path: other } };
+  await assert.rejects(h.adapter.checkNewTarget(other), { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await assert.rejects(h.adapter.createUnpublishedPage(otherPlan, { beforeWrite: async () => { writeCalls++; } }),
+    { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  await assert.rejects(h.adapter.recheckUnpublishedPage(otherPlan, { assertCurrent: async () => true }),
+    { code: "SQUARESPACE_PILOT_TARGET_MISMATCH" });
+  assert.deepEqual(driverCalls(h), []);
+  assert.equal(prepCalls, 0);
+  assert.equal(writeCalls, 0);
+  assert.equal(h.windows.length, 1);
+  assert.equal((await h.adapter.checkNewTarget(PAGE_PATH)).path, PAGE_PATH);
+  assert.equal(await h.adapter.createUnpublishedPage(CMS_PLAN, { beforeWrite: async () => {
+    writeCalls++;
+    return { ...CMS_BINDING };
+  } }), proof);
+  assert.equal(prepCalls, 1);
+  assert.equal(writeCalls, 1);
+  await h.adapter.close();
+});
 
 test("fehlende Artseitentreiber werden vor Fenster- oder Seiteneingriff abgewiesen", async () => {
   const h = harness();
@@ -577,6 +781,140 @@ function planWithLibraryImage() {
   return { plan, image };
 }
 
+test("Die Größenprüfung akzeptiert 36 normale Fotos und stoppt lange Galeriebeschriftungen vor dem CMS-Start", async () => {
+  function planFor(caption) {
+    const { plan, image } = planWithLibraryImage();
+    const images = Array.from({ length: 36 }, (_, order) => ({
+      ...image, id: `photo-${order + 1}`, assetId: `asset-${order + 1}`, order, caption,
+    }));
+    plan.structure.slots.find(block => block.type === "gallery").items = images;
+    plan.readback.expectation.blocks.find(block => block.type === "gallery").items =
+      images.map(({ alt, caption, attribution, decorative }) => ({ alt, caption, attribution, decorative }));
+    return plan;
+  }
+  let prepares = 0, dispatches = 0, runs = 0;
+  const h = harness({ status: CONNECTED, readiness: async (_contents, plan) => { prepares++; return readyFor(plan); }, pageRuns: {
+    createUnpublishedPage: async () => { runs++; return { saved: true }; },
+    uploadLibraryImage: async () => assert.fail("Die Probe verwendet keine Squarespace-Uploads."),
+  } });
+  await h.adapter.connect();
+  const options = { beforeWrite: async () => { dispatches++; return { ...CMS_BINDING }; } };
+  try {
+    await assert.rejects(h.adapter.createUnpublishedPage(planFor("&".repeat(3000)), options), error =>
+      error.code === "SQUARESPACE_PAGE_GALLERY_TOO_LARGE" && /Kürze.*Bildunterschriften/.test(error.message));
+    assert.deepEqual([prepares, dispatches, runs], [0, 0, 0]);
+    assert.deepEqual(await h.adapter.createUnpublishedPage(planFor("Foto am Ufer"), options), { saved: true });
+    assert.deepEqual([prepares, dispatches, runs], [1, 1, 1]);
+  } finally { await h.adapter.close(); }
+});
+
+test("Zwei Artseitenbilder verwenden die eigene Bibliotheksprüfung auch bei ausstehendem allgemeinem Sitzungsstatus", async t => {
+  const { plan, image } = planWithLibraryImage();
+  const second = { ...image, id: "second-use", assetId: "second-asset", order: 1 };
+  plan.structure.slots.find(block => block.type === "gallery").items.push(second);
+  plan.readback.expectation.blocks.find(block => block.type === "gallery").items.push({
+    alt: second.alt, caption: second.caption, attribution: second.attribution, decorative: second.decorative,
+  });
+  const pageId = "d".repeat(24);
+  const order = [];
+  let elapsed = 0;
+  const now = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => now() + elapsed);
+  const h = harness({ pageRuns: {
+    async createUnpublishedPage(contents, _plan, options) {
+      contents.getURL = () => PAGES_ADMIN;
+      for (const approved of [image, second]) {
+        await options.uploadLibraryImage({ pageId, image: approved, fileName: `fn-${"f".repeat(24)}-${approved.order + 1}.png`,
+          bytes: Buffer.from("test"), assertCurrent: async () => true });
+      }
+      return { saved: true };
+    },
+    async uploadLibraryImage(contents, options) {
+      const assetWindow = h.windows.at(-1);
+      assert.equal(contents, assetWindow.webContents);
+      assert.equal(contents.getURL(), SQUARESPACE_ASSET_LIBRARY_URL);
+      contents.emit("did-start-navigation", { isMainFrame: true, isSameDocument: true });
+      contents.emit("did-start-navigation", { isMainFrame: false, isSameDocument: false });
+      assert.equal(await options.assertWritable({ pageId, path: PAGE_PATH, usageId: options.image.id, assetId: options.image.assetId }), true);
+      const beforeProof = preventable();
+      contents.emit("will-prevent-unload", beforeProof);
+      assert.equal(beforeProof.prevented, false);
+      assetWindow.beforeUnload = true;
+      order.push(options.image.id);
+      return { fileName: options.fileName, assetId: `cms-${options.image.assetId}`, sourceUrl: "fixture-image" };
+    },
+  } });
+  h.state.value = contents => {
+    if (contents === h.windows.at(2)?.webContents) {
+      elapsed += 20_000;
+      return { connected: false, status: "connecting" };
+    }
+    return CONNECTED;
+  };
+  await h.adapter.connect();
+  try {
+    assert.deepEqual(await h.adapter.createUnpublishedPage(plan, jobOptions("createUnpublishedPage")), { saved: true });
+    assert.deepEqual(order, [image.id, second.id]);
+    assert.deepEqual(h.windows.slice(1).map(window => window.destroyed), [true, true]);
+    assert.deepEqual(h.windows.slice(1).map(window => window.unloadAllowed), [true, true]);
+    assert.ok(h.windows.slice(1).every(window => !window.webContents.listenerCount("will-prevent-unload")));
+  } finally { await h.adapter.close(); }
+});
+
+for (const scenario of ["unresponsive", "upload-error", "side-navigation"]) {
+  test(`Das Bibliotheksfenster beendet die Aufräumphase unabhängig vom Editor (${scenario})`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { plan, image } = planWithLibraryImage();
+    const pageId = "d".repeat(24), fileName = `fn-${"f".repeat(24)}-1.png`;
+    const receipt = { fileName, assetId: "cms-asset", sourceUrl: "fixture-image" };
+    const originalError = Object.assign(new Error("Das Bibliotheksbild wurde nicht bestätigt."), { code: "FIXTURE_UPLOAD_ERROR" });
+    const attemptedClose = deferred();
+    const h = harness({ status: CONNECTED, pageRuns: {
+      async createUnpublishedPage(contents, _plan, options) {
+        contents.getURL = () => PAGES_ADMIN;
+        return options.uploadLibraryImage({ pageId, image, fileName, bytes: Buffer.from("test"), assertCurrent: async () => true });
+      },
+      async uploadLibraryImage(contents, options) {
+        assert.equal(await options.assertWritable({ pageId, path: PAGE_PATH, usageId: image.id, assetId: image.assetId }), true);
+        const target = h.windows.at(-1);
+        target.beforeUnload = true;
+        target.allowDestroy = true;
+        target.unresponsiveClose = scenario === "unresponsive";
+        target.once("close", () => {
+          if (scenario === "side-navigation") contents.emit("did-start-navigation", { isMainFrame: true });
+          attemptedClose.resolve();
+        });
+        if (scenario === "upload-error") throw originalError;
+        return receipt;
+      },
+    } });
+    await h.adapter.connect();
+    const pending = h.adapter.createUnpublishedPage(plan, jobOptions("createUnpublishedPage"));
+    const settled = scenario === "unresponsive" ? pending : assert.rejects(pending, error => scenario === "upload-error"
+      ? error === originalError : error.assetDiagnostic === "side-document-navigation-started");
+    await attemptedClose.promise;
+    t.mock.timers.tick(2500);
+    await settled;
+    const [editor, assetWindow] = h.windows;
+    assert.equal(editor.destroyed, false);
+    assert.equal(assetWindow.webContents.listenerCount("will-prevent-unload"), 0);
+    if (scenario === "unresponsive") {
+      assert.deepEqual(await pending, receipt);
+      assert.deepEqual(h.calls.filter(call => call === "destroy"), ["destroy"]);
+      assert.equal(assetWindow.destroyed, true);
+    } else {
+      assert.equal(assetWindow.unloadAllowed, false);
+      assert.equal(assetWindow.destroyed, false);
+      assert.ok(!h.calls.includes("destroy"));
+      await assert.rejects(h.adapter.createUnpublishedPage(plan, jobOptions("createUnpublishedPage")),
+        { code: "SQUARESPACE_ASSET_WINDOW_STILL_OPEN" });
+      assetWindow.beforeUnload = false;
+      assetWindow.close();
+    }
+    await h.adapter.close();
+  });
+}
+
 test("Artseitenbilder gehen über die getrennte Inhaltsbibliothek und bleiben an Editor, Journal und Bildverwendung gebunden", async () => {
   const { plan, image } = planWithLibraryImage();
   const pageId = "d".repeat(24), bytes = Buffer.from("test");
@@ -637,9 +975,11 @@ test("Artseitenbilder gehen über die getrennte Inhaltsbibliothek und bleiben an
 
 test("Bildbibliothek stoppt bei falscher Anmeldung, geänderter Seite, entzogenem Auftrag oder Verlassen des Bibliotheksfensters", async () => {
   const { plan, image } = planWithLibraryImage();
+  const bytes = Buffer.from("test");
+  image.sha256 = createHash("sha256").update(bytes).digest("hex");
   const pageId = "d".repeat(24), scope = { pageId, path: PAGE_PATH, usageId: image.id, assetId: image.assetId };
-  for (const scenario of ["login", "editor-changed", "revoked", "redirect", "window-closed"]) {
-    let transferred = false;
+  for (const scenario of ["login", "editor-changed", "revoked", "redirect", "window-closed", "side-frame-replaced", "side-url-changed"]) {
+    let transferred = false, readinessReads = 0;
     const h = harness({ status: CONNECTED, load: url => {
       if (scenario !== "redirect" || url !== SQUARESPACE_ASSET_LIBRARY_URL) return;
       const event = { ...preventable(PAGES_ADMIN), isMainFrame: true };
@@ -649,21 +989,36 @@ test("Bildbibliothek stoppt bei falscher Anmeldung, geänderter Seite, entzogene
       async createUnpublishedPage(contents, _plan, options) {
         contents.getURL = () => PAGES_ADMIN;
         return options.uploadLibraryImage({ pageId, image, fileName: `fn-${"f".repeat(24)}-1.png`,
-          bytes: Buffer.from("test"), assertCurrent: async () => scenario !== "revoked" });
+          bytes, assertCurrent: async () => scenario !== "revoked" });
       },
       async uploadLibraryImage(contents, options) {
         if (scenario === "editor-changed") h.windows[0].webContents.mainFrame = {};
         if (scenario === "window-closed") h.windows[1].close();
+        if (scenario === "side-frame-replaced") contents.mainFrame = {};
+        if (scenario === "side-url-changed") contents.getURL = () => `${SQUARESPACE_ASSET_LIBRARY_URL}#anderer-zustand`;
         assert.equal(contents, h.windows[1].webContents);
+        if (scenario === "login") {
+          contents.mainFrame.executeJavaScript = async script => {
+            assert.match(script, /"operation":"start"/u);
+            readinessReads++;
+            return null; // A login document lacks the bound library UI.
+          };
+          contents.insertText = () => assert.fail("The login document must receive no search input");
+          contents.sendInputEvent = () => assert.fail("The login document must receive no unbound input");
+          return uploadSquarespaceLibraryImage(contents, { ...options, readinessTimeoutMs: 1, timeoutMs: 1 });
+        }
         transferred = await options.assertWritable(scope);
       },
     } });
     await h.adapter.connect();
-    if (scenario === "login") h.state.value = contents => contents === h.windows[0].webContents ? CONNECTED : LOGIN;
     await assert.rejects(h.adapter.createUnpublishedPage(plan, jobOptions("createUnpublishedPage")), {
-      code: scenario === "login" ? "SQUARESPACE_LOGIN_REQUIRED"
-        : scenario === "window-closed" ? "SQUARESPACE_WINDOW_CLOSED" : "SQUARESPACE_ASSET_UPLOAD_UNCONFIRMED",
+      code: scenario === "window-closed" ? "SQUARESPACE_WINDOW_CLOSED" : "SQUARESPACE_ASSET_UPLOAD_UNCONFIRMED",
+      ...(scenario === "login" && { stage: "wait-for-library", assetDiagnostic: "library-readiness-unobserved" }),
+      ...(scenario === "revoked" && { stage: "bind-library-window", assetDiagnostic: "write-authorization-unconfirmed" }),
+      ...(scenario === "side-frame-replaced" && { stage: "bind-library-window", assetDiagnostic: "side-main-frame-replaced" }),
+      ...(scenario === "side-url-changed" && { stage: "bind-library-window", assetDiagnostic: "side-url-changed" }),
     });
+    assert.equal(readinessReads > 0, scenario === "login");
     assert.equal(transferred, false);
     assert.equal(h.windows[1].destroyed, true);
     assert.equal(h.windows[0].destroyed, false);

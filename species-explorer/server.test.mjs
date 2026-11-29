@@ -294,6 +294,7 @@ test("Lokaler Server liefert API, Assets und nur definierte Schreibzugriffe", as
     ["app-editor-portrait.js", "createPortraitEditorController"],
     ["app-editor-general.js", "createGeneralEditorController"],
     ["app-editor-taxonomy.js", "createTaxonomyEditorController"],
+    ["app-editor-rubrics.js", "setupRubricsEditor"],
     ["app-species-editor.js", "createSpeciesEditorController"],
     ["app-detail-view.js", "createDetailViewRenderer"],
     ["app-backup-workflow.js", "createBackupWorkflowController"],
@@ -461,7 +462,8 @@ test("Desktop-Lifecycle startet und stoppt den Explorer-Server verwaltet", async
   context.after(() => stopManagedExplorerServer(managed));
 
   assert.match(managed.baseUrl, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.equal(managed.health.summary.speciesCount, 1);
+  assert.deepEqual(managed.health, { ok: true });
+  assert.equal((await fetch(`${managed.baseUrl}/api/species`)).status, 410);
   const status = await getExplorerPipelineStatus(managed.baseUrl);
   assert.equal(status.status, "idle");
   assert.equal(isPipelineBlockingShutdown(status), false);

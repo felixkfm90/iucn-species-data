@@ -34,11 +34,16 @@ Alternative, falls die Electron-Paketgröße im Prototyp nicht akzeptabel ist.
 1. Desktop-Prozess startet und erzeugt das Fenster mit interner Startseite.
 2. Freier lokaler Port wird ermittelt oder Port 4177 kontrolliert belegt.
 3. Der bestehende Explorer-Server wird im Electron-Hauptprozess als verwalteter Server gestartet.
-4. Die App wartet auf einen erfolgreichen `/api/summary`-Healthcheck.
+4. Die App wartet auf einen erfolgreichen `/api/health`-Abruf. Der Dienststart liest dabei keine alte lokale Artenliste.
 5. Nach erfolgreicher Prüfung ersetzt die Hauptansicht die bis dahin mögliche interne Startseite.
 6. Serverfehler werden als verständliche App-Fehlermeldung mit `Neu starten` angezeigt.
 7. Beim Schließen beendet die App nur den von ihr selbst gestarteten lokalen Server.
 8. Laufende Pipelineprozesse müssen eine bewusste Schließentscheidung auslösen.
+
+Wenn das Hauptfenster hängen bleibt oder die Anzeige ausfällt, bietet Windows ein Neuladen der
+Ansicht an. **Strg+Umschalt+R** öffnet dieselbe Rückfrage. Erst die Bestätigung lädt die Ansicht am
+weiterlaufenden Dienst neu. Ungespeicherte Eingaben können beim Neuladen verloren gehen. Ein
+fehlgeschlagenes Kartenbild kann der Karteneditor direkt als Fehler anzeigen.
 
 ## Sicherheitsgrenzen
 

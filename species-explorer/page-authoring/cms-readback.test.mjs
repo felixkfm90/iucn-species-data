@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCmsReadbackExpectation,validateCmsReadbackExpectation,verifyCmsReadbackProof } from './cms-readback.mjs';
-import { initialDocument,normalizeSpeciesSnapshot,emptySectionHash } from './model.mjs';
+import { initialDocument,normalizeSpeciesSnapshot,emptySectionHash,pageOverviewMarker,editableDocument,normalizeDocument } from './model.mjs';
 import { composePage } from './compose.mjs';
 import { createCmsContentSteps } from './cms-content-steps.mjs';
 import { fingerprint } from './contract.mjs';
 
 const copy=value=>structuredClone(value),invalid=error=>error.code==='cms_readback_invalid',mismatch=error=>error.code==='cms_readback_mismatch'&&error.status===409;
-function fixture(change=()=>{}) {
+function fixture(change=()=>{},templateId='fn-compact-20261031') {
   const species=normalizeSpeciesSnapshot({slug:'test-art',commonName:'Testart',scientificName:'Testus fixture',taxonomy:[],general:[],status:'',revision:'species-a',dataSha256:'a'.repeat(64),runtimeReady:false,
     normalAssets:{portrait:null,map:null,sound:null,credits:null,spectrogram:null}},'project-cms','test-art');
-  const document=initialDocument({templateId:'fn-compact-20261031',species,parentPath:'/wildlife/heimische-tierwelt',title:'Titel mit zwei  Leerzeichen'});
+  const document=initialDocument({templateId,species,parentPath:'/wildlife/heimische-tierwelt',title:'Titel mit zwei  Leerzeichen'});
   document.introduction=[{type:'paragraph',text:'A  & <B>\r\nC'},{type:'heading',level:5,text:'Einleitungsüberschrift'}];
   const editorial=document.sections.find(section=>section.kind==='editorial');
   editorial.blocks=[{type:'paragraph',text:'Text vor Liste'},{type:'bullet-list',items:['Erster  Punkt','Zweiter Punkt']},{type:'heading',level:6,text:'Untergliederung'}];
@@ -38,6 +38,52 @@ test('a full structure hash alone can never certify CMS editor readback',()=>{
   assert.throws(()=>verifyCmsReadbackProof(value),invalid);
 });
 
+test('the title placement and region card are verified against the independently sealed pictures', () => {
+  const value = proof(fixture(document => {
+    document.presentation = {
+      hero: { imageId: document.images[0].id, x: 0.25, y: 0.75 },
+      overview: { imageId: document.images[1].id, x: 0.9, y: 0.3, text: 'Beschreibung & <Art>' },
+    };
+  }));
+  assert.equal(value.structure.presentation.hero.assetId, value.document.images[0].assetId);
+  assert.equal(value.structure.presentation.overview.assetId, value.document.images[1].assetId);
+  value.mediaBindings[1].cmsAssetId = 'cms-second-original';
+  value.observation.blocks.find(block => block.type === 'gallery').items[1].cmsAssetId = 'cms-second-original';
+  value.observation.hero = { cmsAssetId: 'cms-shared-original', x: 0.252, y: 0.749 };
+  value.observation.overview = pageOverviewMarker(value.structure);
+  assert.equal(value.observation.overview.imageIndex, 1);
+  assert.equal(value.observation.overview.region, '/wildlife/heimische-tierwelt');
+  assert.equal(value.observation.overview.title, 'Testart');
+  assert.ok(verifyCmsReadbackProof(value).observationHash);
+
+  for (const change of [
+    dto => { dto.observation.hero.cmsAssetId = 'cms-second-original'; },
+    dto => { dto.observation.hero.x = 0.259; },
+    dto => { dto.observation.overview.path = '/wildlife/costarica/test-art'; },
+    dto => { dto.observation.overview.imageIndex = 0; },
+    dto => { dto.observation.overview.text = 'Ausgetauschter Text'; },
+    dto => { dto.structure.presentation.overview.y = 0.25; },
+  ]) {
+    const changed = copy(value);
+    change(changed);
+    assert.throws(() => verifyCmsReadbackProof(changed), mismatch);
+  }
+  delete value.observation.overview;
+  assert.throws(() => verifyCmsReadbackProof(value), invalid);
+});
+
+test('saved drafts reject missing presentation images and positions outside the image', () => {
+  const { document } = fixture();
+  const input = editableDocument(document);
+  assert.equal(Object.hasOwn(input, 'presentation'), false);
+  input.presentation = { hero: { imageId: 'deleted-photo', x: 0.5, y: 0.5 }, overview: null };
+  const update = () => normalizeDocument(input, { species: document.species, previous: document });
+  assert.throws(update, { code: 'presentation_image_missing' });
+  input.presentation.hero.imageId = document.images[0].id;
+  input.presentation.hero.y = 1.1;
+  assert.throws(update, { code: 'presentation_focus_invalid' });
+});
+
 test('expectation preserves all visible slot order, exact rich AST, sources and gallery credits without private metadata',()=>{
   const f=fixture(),before=copy(f),expected=createCmsReadbackExpectation(f.document,f.structure);
   assert.equal(expected.schemaVersion,1);assert.equal(expected.path,'/wildlife/heimische-tierwelt/test-art');
@@ -50,6 +96,36 @@ test('expectation preserves all visible slot order, exact rich AST, sources and 
   assert.deepEqual(Object.keys(gallery.items[0]).sort(),['alt','caption','decorative','attribution'].sort());
   assert.equal(JSON.stringify(expected).includes('private-'),false);assert.equal(JSON.stringify(expected).includes('sha256'),false);
   assert.deepEqual(f,before);const clone=validateCmsReadbackExpectation(expected);clone.blocks[0].text='Independent clone';assert.equal(expected.blocks[0].text,f.document.title);
+});
+
+test('the new template omits empty rubrics from preview, handoff and readback while requiring acknowledgement where requested', () => {
+  const { document } = fixture(value => {
+    value.emptyConfirmations = {};
+    for (const section of value.sections) section.requested = false;
+    value.sections.find(section => section.id === 'migration').blocks = [{ type: 'paragraph', text: 'Zieht im Frühjahr nach Norden.' }];
+    const breeding = value.sections.find(section => section.id === 'breeding');
+    breeding.requested = true;
+    value.emptyConfirmations.breeding = { sectionHash: emptySectionHash(breeding), actorId: 'reviewer',
+      confirmedAt: '2026-11-21T12:00:00.000Z', reason: 'Absichtlich leer' };
+    value.sections.find(section => section.id === 'features').sources = [{ id: 'pending-source', label: 'Quelle für später' }];
+    value.sections.find(section => section.id === 'observation').requested = true;
+  }, 'fn-extended-20261121');
+  const before = copy(document);
+  const result = composePage({ id: 'draft-cms', revision: fingerprint('fixture-revision'), document }, new Map());
+  assert.deepEqual(result.report.findings.filter(finding => finding.code === 'section_missing').map(finding => finding.id), ['observation']);
+  const expectedIds = ['general', 'appearance', 'migration', 'map'];
+  assert.deepEqual(result.structure.slots.filter(slot => slot.type === 'heading' && slot.level === 4).map(slot => slot.sectionId), expectedIds);
+  assert.deepEqual([...result.html.matchAll(/<section data-section="([^"]+)"/g)].map(match => match[1]), expectedIds);
+  assert.doesNotMatch(result.html, /Quelle für später|Bewusst leer · bestätigt/);
+  assert.equal(result.structure.slots.some(slot => slot.sectionId === 'features'), false);
+
+  const value = proof({ document, structure: result.structure });
+  assert.deepEqual(value.expected.blocks.filter(block => block.type === 'heading' && block.level === 4).map(block => block.text),
+    expectedIds.map(id => document.sections.find(section => section.id === id).title));
+  assert.ok(verifyCmsReadbackProof(value).observationHash);
+  value.observation.blocks.splice(-1, 0, { type: 'heading', level: 4, text: 'Brut' });
+  assert.throws(() => verifyCmsReadbackProof(value), mismatch);
+  assert.deepEqual(document, before);
 });
 
 test('browser paste fragments preserve composed order, rich text and source display without private metadata', () => {

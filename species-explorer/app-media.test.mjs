@@ -10,6 +10,7 @@ const mediaSource = await readFile(
 
 const scheduledFrames = [];
 const context = vm.createContext({
+  URLSearchParams,
   requestAnimationFrame(callback) {
     scheduledFrames.push(callback);
     return scheduledFrames.length;
@@ -18,6 +19,15 @@ const context = vm.createContext({
 });
 new vm.Script(mediaSource, { filename: "app-media.js" }).runInContext(context);
 const media = context.SpeciesExplorerMedia;
+
+test("Gemeinsame Medienansicht bindet das Artporträt an Projekt und konkrete Artfassung", () => {
+  const species = { id: "pantheraleo", source: "shared-project", sourceScope: "scope", revision: "rev", editRevision: "edit",
+    assets: { portrait: { projectFileBound: true }, map: { projectFileBound: false } } };
+  assert.equal(media.projectMediaUrl(species, "portrait"), "/api/shared-project/species/pantheraleo/normal-content/portrait.webp?scope=scope&revision=rev&stamp=edit");
+  assert.equal(media.projectMediaUrl(species, "map"), "");
+  assert.equal(media.projectMediaUrl({ ...species, source: "local" }, "portrait"), "");
+  assert.equal(media.projectMediaUrl({ ...species, revision: "" }, "portrait"), "");
+});
 
 class FakeTarget {
   constructor() {
@@ -127,6 +137,25 @@ test("Portraitkarte unterscheidet vorhandenes und fehlendes Artporträt", () => 
   assert.match(missing, /restore-button edit-only available/);
 });
 
+test("Gemeinsame Medien nutzen die lokale Bearbeitungsleiste mit eigener Projektaktion", () => {
+  const asset = { exists: true, projectContent: true, url: "/asset/test", bytes: 321, backup: { exists: true, bytes: 123 } };
+  const cards = [
+    [renderers.mapPanel(asset, "Verbreitungskarte", "map", true), "map-file", "Verbreitungskarte"],
+    [renderers.speciesImagePanel({ germanName: "Amsel", inInput: true, assets: { portrait: asset } }, true), "portrait-file", "Artporträt"],
+    [renderers.sectionActions("sound", "sound", "Soundpaket löschen", "sound", asset.backup,
+      { mode: "sound-file", label: "Tierstimme bearbeiten" }), "sound-file", "Tierstimme"],
+  ];
+  for (const [html, mode, label] of cards) {
+    assert.match(html, /class="section-heading-actions edit-only"/);
+    assert.match(html, /class="inline-edit-open edit-only"/);
+    assert.ok(html.includes(`data-shared-media-edit="${mode}" aria-label="${label} bearbeiten"`));
+    assert.match(html, />\s*Bearbeiten\s*<\/button>/);
+    assert.match(html, /inline-restore-open[\s\S]+data-shared-media-maintenance="restore"/);
+    assert.match(html, /inline-delete-open[\s\S]+data-shared-media-maintenance="delete"/);
+    assert.doesNotMatch(html, /edit-species-open|data-edit-section/);
+  }
+});
+
 test("Scrollposition wird sofort und im nächsten Darstellungsframe zurückgesetzt", () => {
   let deferred = null;
   const element = { scrollTop: 80, scrollLeft: 40 };
@@ -141,10 +170,11 @@ test("Scrollposition wird sofort und im nächsten Darstellungsframe zurückgeset
   assert.deepEqual(element, { scrollTop: 0, scrollLeft: 0 });
 });
 
-test("Audiocontroller koppelt Zeit, Fortschritt, Lautstärke und Freigabe", () => {
+function audioControllerFixture({ deferMetadata = false } = {}) {
   const audio = new FakeTarget();
   Object.assign(audio, {
-    duration: 120,
+    duration: deferMetadata ? NaN : 120,
+    preload: deferMetadata ? "none" : "metadata",
     currentTime: 0,
     volume: 1,
     paused: true,
@@ -196,6 +226,11 @@ test("Audiocontroller koppelt Zeit, Fortschritt, Lautstärke und Freigabe", () =
     requestFrame: () => 1,
     cancelFrame: () => {},
   });
+  return { audio, playButton, visual, marker, time, volume, cleanup };
+}
+
+test("Audiocontroller koppelt Zeit, Fortschritt, Lautstärke und Freigabe", () => {
+  const { audio, playButton, marker, time, volume, cleanup } = audioControllerFixture();
 
   assert.equal(time.textContent, "0:00 / 2:00");
   assert.equal(playButton.textContent, "▶");
@@ -213,6 +248,49 @@ test("Audiocontroller koppelt Zeit, Fortschritt, Lautstärke und Freigabe", () =
   assert.equal(audio.paused, true);
   assert.deepEqual(audio.removedAttributes, ["src"]);
   assert.equal(audio.loadCalled, true);
+});
+
+test("Erster Klick im gemeinsam geladenen Spektrogramm wendet beim Start die zuletzt gewählte Position an", () => {
+  const { audio, visual, marker, time, cleanup } = audioControllerFixture({ deferMetadata: true });
+  assert.equal(audio.preload, "none");
+  assert.equal(audio.loadCalled, false);
+  visual.emit("click", { clientX: 35 });
+  assert.equal(audio.paused, false, "play starts in the user interaction");
+  visual.emit("click", { clientX: 60 });
+  assert.equal(audio.currentTime, 0, "no position is applied before duration is available");
+  audio.duration = 120;
+  audio.emit("loadedmetadata");
+  assert.equal(audio.currentTime, 60);
+  assert.equal(marker.style.left, "50%");
+  assert.equal(time.textContent, "1:00 / 2:00");
+  audio.currentTime = 63;
+  audio.emit("durationchange");
+  assert.equal(audio.currentTime, 63, "confirmed seek is not repeated");
+  cleanup();
+});
+
+test("Tastatursprung bleibt stumm und verspätete Metadaten nach Abruffehler oder Schließen wirken nicht nach", () => {
+  const { audio, visual, cleanup } = audioControllerFixture({ deferMetadata: true });
+  assert.equal(visual.emit("keydown", { key: "ArrowRight" }).defaultPrevented, true);
+  assert.equal(audio.loadCalled, true);
+  assert.equal(audio.paused, true);
+  visual.emit("keydown", { key: "ArrowRight" });
+  visual.emit("keydown", { key: "ArrowLeft" });
+  audio.duration = 120;
+  audio.emit("durationchange");
+  assert.equal(audio.currentTime, 5);
+  audio.duration = NaN;
+  visual.emit("keydown", { key: "ArrowRight" });
+  audio.emit("error");
+  audio.duration = 120;
+  audio.emit("loadedmetadata");
+  assert.equal(audio.currentTime, 5);
+  audio.duration = NaN;
+  visual.emit("keydown", { key: "ArrowRight" });
+  cleanup();
+  audio.duration = 120;
+  audio.emit("loadedmetadata");
+  assert.equal(audio.currentTime, 5);
 });
 
 test("Bildzoom bindet Öffnen und gibt Trigger sowie Dialogcontroller frei", () => {

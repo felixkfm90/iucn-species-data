@@ -1,10 +1,59 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canonicalWebsiteImageSource, parseWebsiteAltPage, parseWebsiteEditorialPage } from "./website-alt-parser.mjs";
+import { canonicalWebsiteImageSource, observeWebsitePublicTextBlocks, parseWebsiteAltPage, parseWebsiteEditorialPage,
+  websiteTextBlockIdentity } from "./website-alt-parser.mjs";
 
 const url = "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/alcedoatthis";
 const page = (body) => `<main><section data-section-id="article">${body}</section></main>`;
 const block = (body, id = "text") => `<div class="sqs-block sqs-block-html" id="${id}">${body}</div>`;
+
+test("Der native Squarespace-Textblock trennt Begleit-CSS von Fachtext und bindet es im Fingerabdruck", () => {
+  const id = "block-aaaaaaaaaaaaaaaaaaaa";
+  const text = '<h4 style="white-space:pre-wrap;" data-rte-preserve-empty="true">Aussehen</h4>'
+    + '<p class="" style="white-space:pre-wrap;" data-rte-preserve-empty="true">Text<br>Folgezeile</p>';
+  const styles = '<style id="container-styles">#block-aaaaaaaaaaaaaaaaaaaa { --stroke-style: none; }</style>'
+    + '<style id="override-container-styles">/* mobil */</style>'
+    + '<style class="transform-overrides-vars">/* Raster */</style>';
+  const native = (contents, css) => page(`<div id="${id}" class="sqs-block-html" data-sqsp-block="text"
+    data-definition-name="website.components.html" data-block-type="1337"><div class="sqs-block-content">
+    <div class="sqs-text-block-container"><div class="sqs-html-content" data-sqsp-text-block-content>${contents}</div>${css}
+    </div></div></div>`);
+  const [observed] = observeWebsitePublicTextBlocks(native(text, styles));
+  assert.equal(observed.blockId, id);
+  assert.equal(observed.observedMarkupSupported, true);
+  assert.deepEqual(observed.blocks, [{ type: "heading", level: 4, text: "Aussehen" },
+    { type: "paragraph", text: "Text\nFolgezeile" }]);
+  assert.equal(observed.elementFingerprints.length, 2);
+  assert.equal(Object.hasOwn(websiteTextBlockIdentity(observed), "elementFingerprints"), false);
+  const [changed] = observeWebsitePublicTextBlocks(native(text, styles.replace("none", "solid")));
+  assert.deepEqual(changed.blocks, observed.blocks);
+  assert.notEqual(changed.markupFingerprint, observed.markupFingerprint);
+  for (const attempt of [native(text, styles + '<p>Fremder Inhalt</p>'),
+    native(text, styles.replace("container-styles", "unknown-custom-css")),
+    native(text, styles + '<style id="container-styles">/* Kopie */</style>'),
+    native(text.replace("Text<br>", "<span>Text</span><br>"), styles)]) {
+    assert.equal(observeWebsitePublicTextBlocks(attempt)[0].observedMarkupSupported, false);
+  }
+});
+
+test("Gruppierte Textblöcke binden die Formatierung jedes Textelements separat", () => {
+  const id = "block-aaaaaaaaaaaaaaaaaaaa", title = "<h3>Eisvogel</h3>", appearance = "<h4>Aussehen</h4><p>Blaue Federn.</p>";
+  const visible = "<p>Am  Wasser.</p>", styled = visible.replace("<p>", '<p style="white-space: pre-wrap;">');
+  const habitat = "<h4>Lebensraum</h4>";
+  const observe = contents => observeWebsitePublicTextBlocks(page(`<div id="${id}" class="sqs-block-html" data-sqsp-block="text"
+    data-definition-name="website.components.html"><div class="sqs-block-content"><div class="sqs-text-block-container">
+    <div class="sqs-html-content" data-sqsp-text-block-content>${contents}</div></div></div></div>`))[0];
+  for (const [html, index] of [[`${appearance}\n${habitat}`, 3], [`${title}\n${habitat}`, 2]]) {
+    const retained = observe(`${html}\n${styled}`), omitted = observe(`${html}\n${visible}`);
+    assert.equal(retained.observedMarkupSupported, true);
+    assert.deepEqual(retained.blocks, omitted.blocks);
+    assert.equal(retained.elementFingerprints.length, retained.blocks.length);
+    assert.deepEqual(retained.elementFingerprints.slice(0, index), omitted.elementFingerprints.slice(0, index));
+    assert.notEqual(retained.elementFingerprints[index], omitted.elementFingerprints[index]);
+    assert.deepEqual(websiteTextBlockIdentity(retained), { blockId: retained.blockId, blocks: retained.blocks,
+      observedMarkupSupported: true, markupFingerprint: retained.markupFingerprint });
+  }
+});
 
 test("Arttexte behalten Überschriften, Absätze, Listen und leere Modulüberschriften", () => {
   const result = parseWebsiteEditorialPage(page(block("<h2>Allgemein</h2><h2>Aussehen</h2><p>Blau &amp; orange <strong>gefärbt</strong>.</p><ul><li>Erstes Merkmal</li><li>Zweites Merkmal</li></ul><h2>Verbreitungskarte</h2>")), url);
@@ -53,6 +102,74 @@ test("Galeriefolge bleibt an kanonische Quellen gebunden und doppelte Vorschau w
 
 const nativeSource = "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/29b825bb-1b9f-44b3-964c-3caeb8f788a2/";
 const aliasSource = nativeSource.replace("/content/v1/", "/content/v2/namespaces/website/libraries/");
+
+const gallerySectionId = "a".repeat(24);
+function nativeGallery(rows, { sectionId = gallerySectionId, extraGrid = "", extraLightbox = "", captionAttribute = "" } = {}) {
+  const tiles = rows.map(({ itemId, file }) => `<figure class="gallery-grid-item">
+    <a class="gallery-grid-lightbox-link" data-test="gallery-lightbox-link" href="?itemId=${itemId}">
+      <img src="${nativeSource}${file}" data-image="${nativeSource}${file}" srcset="${aliasSource}${file}?format=750w 750w"></a></figure>`).join("");
+  const slides = rows.map(({ itemId, file }) => `<figure class="gallery-lightbox-item" data-slide-url="${itemId}" data-test="gallery-lightbox-item">
+    <img data-src="${aliasSource}${file}?format=1500w"></figure>`).join("");
+  return `<section data-section-id="${sectionId}" data-sqsp-section="gallery"><div class="gallery-grid" data-controller="GalleryGrid" data-section-id="${sectionId}" ${captionAttribute}>
+    <div class="gallery-grid-wrapper">${tiles}${extraGrid}</div></div>
+    <div class="gallery-lightbox-outer-wrapper" aria-hidden="true" data-lightbox="true" data-lightbox-section-id="${sectionId}">
+      <div class="gallery-lightbox" role="dialog">${slides}${extraLightbox}</div></div></section>`;
+}
+
+test("Sichtbare Bildunterschriften werden nur aus dem eindeutig gebundenen Galerie-Raster gelesen", () => {
+  const rows = [{ itemId: "oeffentlich", file: "Wasser.webp" }];
+  const observe = html => parseWebsiteEditorialPage(page(html), url, { requireDistinctGalleryImages: true });
+  for (const show of [true, false]) {
+    const html = nativeGallery(rows, { captionAttribute: `data-show-captions="${show}"` });
+    assert.equal(observe(html).nativeGalleryShowCaptions, show);
+    assert.equal(observe(html.replace('data-controller="GalleryGrid"', 'data-controller="AnderesRaster"')).nativeGalleryShowCaptions, undefined);
+  }
+  for (const captionAttribute of ['', 'data-show-captions=""', 'data-show-captions="TRUE"', 'data-show-captions="true" data-show-captions="false"']) {
+    const observed = observe(nativeGallery(rows, { captionAttribute }));
+    assert.ok(observed.nativeGallery);
+    assert.equal(Object.hasOwn(observed, 'nativeGalleryShowCaptions'), false);
+  }
+});
+
+test("Galerie-Schreibprüfung bindet eine vollständige native Galerie an Sektion, Objektkennungen, Quellen und Reihenfolge", () => {
+  const rows = [{ itemId: "679xnasad5jabrsiqsy8lmlezu7acl", file: "Wasser.webp" }, { itemId: "s2", file: "Vogel.jpg" }];
+  for (const order of [rows, [...rows].reverse()]) {
+    const html = page(nativeGallery(order));
+    const result = parseWebsiteEditorialPage(html, url, { requireDistinctGalleryImages: true });
+    const items = order.map(({ itemId, file }) => ({ itemId, source: `${nativeSource}${file}` }));
+    assert.equal(result.complete, true);
+    assert.deepEqual(result.nativeGallery, { sectionId: gallerySectionId, items });
+    assert.deepEqual(result.gallerySources, items.map(({ source }) => source));
+    assert.equal(Object.hasOwn(parseWebsiteEditorialPage(html, url), "nativeGallery"), false);
+  }
+});
+
+test("Lesbare Galeriebilder ohne eindeutig belegte native Galerie sind kein Schreibziel", () => {
+  const rows = [{ itemId: "a", file: "Wasser.webp" }, { itemId: "b", file: "Vogel.jpg" }];
+  const original = nativeGallery(rows);
+  const cases = [
+    `<section data-section-id="${gallerySectionId}" data-sqsp-section="gallery"><img src="${nativeSource}Wasser.webp"></section>`,
+    original + nativeGallery([{ itemId: "c", file: "Meer.jpg" }], { sectionId: "b".repeat(24) }),
+    original + `<section data-section-id="${"b".repeat(24)}" data-sqsp-section="gallery"></section>`,
+    original + `<section data-section-id="${gallerySectionId}"></section>`,
+    original + fnGallery(figure(1, `<img src="${nativeSource}Küste.jpg" alt="Küste">`)),
+    nativeGallery(rows, { extraGrid: '<figure class="gallery-grid-item"></figure>' }),
+    nativeGallery(rows, { extraLightbox: '<figure class="gallery-lightbox-item"></figure>' }),
+    original.replace('srcset="', `srcset="${nativeSource}Fremdes.jpg?format=100w 100w, `),
+    original.replace("?format=750w", "?format=unbekannt"),
+    original.replace('<figure class="gallery-grid-item">', '<figure hidden class="gallery-grid-item">'),
+  ];
+  for (const html of cases) {
+    const result = parseWebsiteEditorialPage(page(html), url, { requireDistinctGalleryImages: true });
+    assert.equal(result.complete, true);
+    assert.equal(result.nativeGallery, null);
+    assert.ok(result.gallerySources.length > 0);
+  }
+  const mismatchedMirror = parseWebsiteEditorialPage(page(original.replace('data-slide-url="a"', 'data-slide-url="anderes"')), url,
+    { requireDistinctGalleryImages: true });
+  assert.equal(mismatchedMirror.complete, false);
+  assert.equal(mismatchedMirror.nativeGallery, null);
+});
 
 function figure(position, body) {
   return `<figure data-fn-position="${position}">${body}</figure>`;
@@ -138,6 +255,7 @@ test("Codebeispiele, Kopfbereich und auskommentierte Galeriefragmente liefern ke
   const result = parseWebsiteEditorialPage(pageHtml, url);
   assert.equal(result.complete, true);
   assert.deepEqual(result.gallerySources, []);
+  assert.deepEqual(parseWebsiteAltPage(pageHtml, url).images.map(image => image.context), ["header"]);
 });
 
 test("Nicht zugeordneter Fachtext wird sichtbar gemeldet und nicht still verworfen", () => {

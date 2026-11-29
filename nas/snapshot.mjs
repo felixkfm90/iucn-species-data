@@ -7,6 +7,11 @@ import { pathToFileURL } from "node:url";
 import { inspectImageMediaContents, PROJECT_SCHEMA_COLUMNS } from "../species-explorer/shared-project/image-media.mjs";
 import { NORMAL_MEDIA_SCHEMA_COLUMNS } from "../species-explorer/shared-project/normal-media.mjs";
 import { inspectNormalMediaContents } from "../species-explorer/shared-project/normal-media-inspection.mjs";
+import { validateWebsiteTextReservationRecord, WEBSITE_TEXT_RESERVATION_PREFIX } from "../species-explorer/shared-project/website-text-reservations.mjs";
+import { assertLightroomHandoffState, readLightroomArchiveRequirements } from "../species-explorer/shared-project/lightroom-handoff.mjs";
+import { speciesPageSourceHash } from "../species-explorer/shared-project/species-editorial.mjs";
+import { pageAuthoringTargetPath } from "../species-explorer/page-authoring/model.mjs";
+import { pageAuthoringServerEvidence, PAGE_AUTHORING_TYPE } from "../species-explorer/page-authoring/shared.mjs";
 
 const requiredTables = ["meta", "users", "devices", "sessions", "login_attempts", "objects", "versions", "conflicts", "changes", "audit"];
 const normalTables = [...Object.keys(PROJECT_SCHEMA_COLUMNS), ...Object.keys(NORMAL_MEDIA_SCHEMA_COLUMNS)];
@@ -25,6 +30,8 @@ const tableColumns = {
 };
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const BACKUP_TARGET_MARKER = ".arten-explorer-backup-target";
+const SNAPSHOT_PREFIX = "snapshot-";
+const ROTATION_LOCK = ".arten-explorer-backup-rotation";
 
 async function localPath(filename, { existing = false } = {}) {
   if (typeof filename !== "string" || !path.isAbsolute(filename) || /^(?:\\\\|\/\/|file:)/i.test(filename) || filename.includes("\0")) {
@@ -83,7 +90,66 @@ async function writeCompletedManifest(directory, manifestText) {
   await fs.writeFile(preparedManifest, manifestText, { flag: "wx", mode: 0o600, flush: true });
   await fs.rename(preparedManifest, path.join(directory, "snapshot.json"));
 }
-function inspect(db) {
+
+function inspectWebsiteTextReservations(db, projectId) {
+  const prefix = WEBSITE_TEXT_RESERVATION_PREFIX, pattern = `${prefix}*`;
+  if (!db.prepare("SELECT 1 FROM meta WHERE key GLOB ? LIMIT 1").get(pattern)) return;
+  const invalid = () => { throw new Error("Die gespeicherten Website-Textreservierungen oder ihre Projektbezüge sind widersprüchlich."); };
+  const require = condition => { if (!condition) invalid(); };
+  const parse = value => {
+    try { return JSON.parse(value); }
+    catch { invalid(); }
+  };
+  const storedLocks = new Map(), expectedLocks = new Map(), approvalBindings = new Map();
+  const approvalKeys = ["actorId", "collectionId", "path", "pageObjectId", "pageRevision", "approvalHash", "speciesId", "speciesRevision"];
+  const version = db.prepare("SELECT data,ordinal FROM versions WHERE kind=? AND id=? AND revision=?");
+  const approvals = db.prepare("SELECT body FROM page_authoring_receipts WHERE object_id=? ORDER BY rowid");
+  const user = db.prepare("SELECT version,role FROM users WHERE id=?");
+  for (const { key, value } of db.prepare("SELECT key,value FROM meta WHERE key GLOB ?").iterate(pattern)) {
+    if (!key.startsWith(`${prefix}operation:`)) {
+      require((key.startsWith(`${prefix}collection:`) || key.startsWith(`${prefix}path:`)) && UUID.test(value));
+      storedLocks.set(key, value);
+      continue;
+    }
+    require(typeof value === "string" && value.length <= 4096);
+    const item = parse(value);
+    try { validateWebsiteTextReservationRecord(item); }
+    catch { invalid(); }
+    require(key === `${prefix}operation:${item.operationId}` && item.projectId === projectId);
+    const prior = approvalBindings.get(item.approvalId), used = item.state !== "cancelled";
+    if (prior) require(approvalKeys.every(field => prior.item[field] === item[field]) && (!used || !prior.used));
+    if (!prior || used) approvalBindings.set(item.approvalId, { item, used });
+    const actor = user.get(item.actorId);
+    require(actor && actor.version >= item.actorVersion && (actor.version > item.actorVersion || actor.role === item.actorRole));
+    const pageVersion = version.get("page", item.pageObjectId, item.pageRevision);
+    const speciesVersion = version.get("species", item.speciesId, item.speciesRevision);
+    require(pageVersion && speciesVersion);
+    const page = parse(pageVersion.data), species = parse(speciesVersion.data);
+    try {
+      const evidence = pageAuthoringServerEvidence({ objectId: item.pageObjectId, objectRevision: item.pageRevision,
+        objectOrdinal: pageVersion.ordinal, data: page, receipts: approvals.all(item.pageObjectId).map(({ body }) => parse(body)) });
+      const { document } = page;
+      const websiteSource = document.sources.find(source => source.id === "public-fn-artseite")?.url || species.editorial?.websiteUrl;
+      require(page.type === PAGE_AUTHORING_TYPE && page.approval?.approvalHash === item.approvalHash && evidence.trusted
+        && evidence.approvals.some(receipt => receipt.approvalHash === item.approvalHash)
+        && species.type === "fn-species-record" && species.id === item.speciesId && document.slug === item.speciesId
+        && document.species.slug === item.speciesId
+        && document.species.dataSha256 === speciesPageSourceHash(species)
+        && pageAuthoringTargetPath(document) === item.path && item.path.endsWith(`/${species.generated?.URLSlug || item.speciesId}`)
+        && (!websiteSource || websiteSource === `https://www.fnwildlifetravel.de${item.path}`));
+    } catch { invalid(); }
+    if (item.state === "reserved" || item.state === "writing") {
+      for (const lockKey of [`${prefix}collection:${item.collectionId}`, `${prefix}path:${item.path}`]) {
+        require(!expectedLocks.has(lockKey));
+        expectedLocks.set(lockKey, item.operationId);
+      }
+    }
+  }
+  require(storedLocks.size === expectedLocks.size);
+  for (const [key, operationId] of expectedLocks) require(storedLocks.get(key) === operationId);
+}
+
+export function inspectSharedProjectDatabase(db, { includeLightroom = false } = {}) {
   const integrity = db.prepare("PRAGMA integrity_check").all();
   const databaseSchema = db.prepare("PRAGMA user_version").get().user_version, expectedTables = supportedSchemas.get(databaseSchema);
   if (integrity.length !== 1 || Object.values(integrity[0])[0] !== "ok" || !expectedTables) {
@@ -101,8 +167,11 @@ function inspect(db) {
   if (!UUID.test(projectId || "")) throw new Error("Ein eingerichtetes gemeinsames Projekt ist erforderlich.");
   if (databaseSchema >= 5) inspectImageMediaContents(db, projectId);
   if (databaseSchema >= 6) inspectNormalMediaContents(db, projectId);
+  inspectWebsiteTextReservations(db, projectId);
+  const lightroom = includeLightroom ? readLightroomArchiveRequirements(db, projectId) : undefined;
+  if (!includeLightroom) assertLightroomHandoffState(db, projectId);
   const counts = Object.fromEntries(expectedTables.map((name) => [name, db.prepare(`SELECT count(*) AS n FROM ${name}`).get().n]));
-  return { databaseSchema, projectId, counts };
+  return { databaseSchema, projectId, counts, ...(includeLightroom && { lightroom }) };
 }
 
 function assertSnapshotProject(projectId, expectedProjectId) {
@@ -112,8 +181,9 @@ function assertSnapshotProject(projectId, expectedProjectId) {
 }
 
 /** Uses SQLite's online backup API, so committed WAL contents are included. */
-export async function createSharedProjectSnapshot({ filename, destination, expectedProjectId, localStorageConfirmed = false } = {}) {
+export async function createSharedProjectSnapshot({ filename, destination, expectedProjectId, snapshotId = randomUUID(), localStorageConfirmed = false } = {}) {
   if (localStorageConfirmed !== true) throw new Error("Lokale Speicherung muss bestätigt sein.");
+  if (typeof snapshotId !== "string" || !UUID.test(snapshotId)) throw new Error("Die Sicherungskennung ist ungültig.");
   const source = await localPath(filename, { existing: true });
   const directory = await localPath(destination);
   await fs.mkdir(directory, { mode: 0o700 }); // Exclusive: an older snapshot is never replaced.
@@ -125,11 +195,11 @@ export async function createSharedProjectSnapshot({ filename, destination, expec
     db.close(); db = null;
     const probe = new DatabaseSync(partial);
     let state;
-    try { probe.exec("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;"); state = inspect(probe); } finally { probe.close(); }
+    try { probe.exec("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;"); state = inspectSharedProjectDatabase(probe); } finally { probe.close(); }
     assertSnapshotProject(state.projectId, expectedProjectId);
     await fs.chmod(partial, 0o600);
     await fs.rename(partial, target);
-    const manifest = { schemaVersion: 1, productId: "FN.ArtenExplorer.SharedProject", snapshotId: randomUUID(),
+    const manifest = { schemaVersion: 1, productId: "FN.ArtenExplorer.SharedProject", snapshotId,
       createdAt: new Date().toISOString(), databaseSchema: state.databaseSchema, projectId: state.projectId, counts: state.counts,
       file: "project.sqlite", bytes: (await fs.stat(target)).size, sha256: await digest(target), method: "sqlite-online-backup" };
     // The exclusive directory belongs to this invocation. Publish the complete marker at once.
@@ -157,27 +227,34 @@ async function readSnapshot(snapshotDirectory) {
   return { manifest, manifestFile, manifestText, source, identity };
 }
 
-function inspectSnapshotContents(filename, manifest) {
+function inspectSnapshotContents(filename, manifest, { includeLightroom = false } = {}) {
   const db = new DatabaseSync(filename, { readOnly: true });
   try {
-    const state = inspect(db);
+    const state = inspectSharedProjectDatabase(db, { includeLightroom });
     if (state.databaseSchema !== manifest.databaseSchema || state.projectId !== manifest.projectId
         || JSON.stringify(state.counts) !== JSON.stringify(manifest.counts)) throw new Error("Der Projektinhalt passt nicht zum Sicherungsnachweis.");
     return state;
   } finally { db.close(); }
 }
 
-async function verifiedSnapshot(snapshotDirectory) {
+async function verifiedSnapshot(snapshotDirectory, options) {
   const snapshot = await readSnapshot(snapshotDirectory);
   const { manifest, manifestFile, manifestText, source, identity } = snapshot;
   const message = "Die Sicherung enthält SQLite-Begleitdateien und ist nicht als abgeschlossener Stand bestätigt.";
   await assertNoSidecars(source, message);
-  const state = inspectSnapshotContents(source, manifest);
+  const state = inspectSnapshotContents(source, manifest, options);
   if (!await matchesSnapshotFile(source, identity, manifest) || await fs.readFile(manifestFile, "utf8") !== manifestText) {
     throw new Error("Die Sicherung hat sich während der Prüfung verändert.");
   }
   await assertNoSidecars(source, message);
   return { ...snapshot, state };
+}
+
+/** Archive requirements are tied to the verified, byte-exact SQLite snapshot. */
+export async function inspectSharedProjectSnapshotArchive({ snapshotDirectory, localStorageConfirmed = false } = {}) {
+  if (localStorageConfirmed !== true) throw new Error("Lokale Speicherung muss bestätigt sein.");
+  const { state, manifest } = await verifiedSnapshot(snapshotDirectory, { includeLightroom: true });
+  return { projectId: state.projectId, snapshotId: manifest.snapshotId, createdAt: manifest.createdAt, sha256: manifest.sha256, ...state.lightroom };
 }
 
 /** Checks the finished snapshot in place before handing it to independent backup storage. */
@@ -215,9 +292,24 @@ async function copySnapshotDatabase({ manifest, source }, destination) {
 }
 
 /** Restores only to an absent filename. No live project or original is replaced. */
-export async function validateAndRestoreSharedProjectSnapshot({ snapshotDirectory, destination, localStorageConfirmed = false } = {}) {
+export async function validateAndRestoreSharedProjectSnapshot({ snapshotDirectory, destination, expectedProjectId, expectedSha256,
+  localStorageConfirmed = false } = {}) {
   if (localStorageConfirmed !== true) throw new Error("Lokale Speicherung muss bestätigt sein.");
-  return copySnapshotDatabase(await readSnapshot(snapshotDirectory), destination);
+  if ((expectedProjectId !== undefined || expectedSha256 !== undefined)
+      && (typeof expectedProjectId !== "string" || !UUID.test(expectedProjectId)
+        || typeof expectedSha256 !== "string" || !/^[a-f0-9]{64}$/.test(expectedSha256))) {
+    throw new Error("Die Wiederherstellung benötigt eine gültige Projektkennung und Prüfsumme.");
+  }
+  const sourceDirectory = await localPath(snapshotDirectory), target = await localPath(destination);
+  if (sameOrInside(sourceDirectory, target)) throw new Error("Die Wiederherstellung muss außerhalb der Sicherung liegen.");
+  const snapshot = await readSnapshot(sourceDirectory);
+  if (expectedProjectId !== undefined) {
+    assertSnapshotProject(snapshot.manifest.projectId, expectedProjectId);
+    if (snapshot.manifest.sha256 !== expectedSha256) {
+      throw Object.assign(new Error("Die Sicherung entspricht nicht der erwarteten Prüfsumme."), { code: "BACKUP_SOURCE_CHECKSUM_MISMATCH" });
+    }
+  }
+  return copySnapshotDatabase(snapshot, target);
 }
 
 /** Publishes the exact verified pair to a new destination chosen by the backup operator. */
@@ -250,10 +342,20 @@ async function backupTarget(directory, expectedTargetId, identity) {
   return current;
 }
 
+export async function bindSharedProjectBackupTarget(targetRoot, expectedTargetId) {
+  if (typeof expectedTargetId !== "string" || !UUID.test(expectedTargetId)) throw new Error("Die Kennung des Sicherungsziels ist ungültig.");
+  const root = await localPath(targetRoot);
+  const identity = await backupTarget(root, expectedTargetId);
+  return { root, check: () => backupTarget(root, expectedTargetId, identity) };
+}
+
+export { localPath as resolveLocalProjectPath };
+
 async function discardCompletedStagingCopy(directory, expected) {
   try {
-    const { manifest, manifestFile, source } = await readSnapshot(directory);
+    const { manifest, manifestFile, source, identity } = await readSnapshot(directory);
     if (manifest.snapshotId !== expected.snapshotId || manifest.sha256 !== expected.sha256
+        || identity.nlink !== 1n || (await fs.lstat(manifestFile)).nlink !== 1
         || (await fs.readdir(directory)).sort().join(",") !== "project.sqlite,snapshot.json") return false;
     await fs.unlink(manifestFile);
     await fs.unlink(source);
@@ -262,8 +364,74 @@ async function discardCompletedStagingCopy(directory, expected) {
   } catch { return false; }
 }
 
+async function readRotationSnapshot(target, runId, projectId) {
+  const directory = path.join(target, runId);
+  const entries = await fs.readdir(await localPath(directory), { withFileTypes: true });
+  if (entries.length !== 2 || entries.some(entry => !entry.isFile() || !["project.sqlite", "snapshot.json"].includes(entry.name))) return null;
+  const { manifest, identity, manifestFile, manifestText } = await verifiedSnapshot(directory);
+  if (manifest.projectId !== projectId || runId !== SNAPSHOT_PREFIX + manifest.snapshotId || identity.nlink !== 1n
+      || (await fs.lstat(manifestFile)).nlink !== 1 || manifest.method !== "sqlite-online-backup") return null;
+  const createdAt = Date.parse(manifest.createdAt);
+  if (!Number.isFinite(createdAt) || new Date(createdAt).toISOString() !== manifest.createdAt) return null;
+  return { runId, createdAt, manifestText, manifest };
+}
+
+async function rotateScheduledBackups({ target, expectedTargetId, identity, projectId, keep, runId }) {
+  const verified = [], unmanaged = [];
+  for (const entry of await fs.readdir(target, { withFileTypes: true })) {
+    if (!entry.name.startsWith(SNAPSHOT_PREFIX) || !UUID.test(entry.name.slice(SNAPSHOT_PREFIX.length))) continue;
+    const snapshot = entry.isDirectory() ? await readRotationSnapshot(target, entry.name, projectId).catch(() => null) : null;
+    if (snapshot) verified.push(snapshot);
+    else unmanaged.push(entry.name);
+  }
+  verified.sort((left, right) => right.createdAt - left.createdAt
+    || Number(right.runId === runId) - Number(left.runId === runId)
+    || right.runId.localeCompare(left.runId));
+  const retained = verified.slice(0, keep), removed = [];
+  if (!retained.some(snapshot => snapshot.runId === runId)) {
+    throw new Error("Die aktuelle Sicherung konnte nicht als einer der neuesten Stände bestätigt werden.");
+  }
+  for (const snapshot of verified.slice(keep)) {
+    await backupTarget(target, expectedTargetId, identity);
+    for (const survivor of retained) {
+      const current = await readRotationSnapshot(target, survivor.runId, projectId);
+      if (current?.manifestText !== survivor.manifestText) throw new Error("Ein aufzubewahrender Sicherungsstand hat sich verändert.");
+    }
+    const current = await readRotationSnapshot(target, snapshot.runId, projectId);
+    if (current?.manifestText !== snapshot.manifestText) throw new Error("Der zu entfernende Sicherungsstand hat sich verändert.");
+    await backupTarget(target, expectedTargetId, identity);
+    // Move only the checked directory. An interruption leaves the pair isolated from future rotations.
+    const directory = path.join(target, snapshot.runId), retired = await localPath(path.join(target, `retired-${randomUUID()}`));
+    await fs.rename(directory, retired);
+    if (!await discardCompletedStagingCopy(retired, current.manifest)) {
+      throw new Error("Der abgelöste Sicherungsstand konnte nicht vollständig entfernt werden.");
+    }
+    removed.push(snapshot.runId);
+  }
+  await backupTarget(target, expectedTargetId, identity);
+  return { retained: retained.map(snapshot => snapshot.runId), removed, unmanaged: unmanaged.sort() };
+}
+
+async function withRotationLock(target, expectedTargetId, identity, rotate) {
+  const lock = await localPath(path.join(target, ROTATION_LOCK));
+  await backupTarget(target, expectedTargetId, identity);
+  await fs.mkdir(lock, { mode: 0o700 });
+  const locked = await fs.lstat(lock, { bigint: true });
+  try {
+    await backupTarget(target, expectedTargetId, identity);
+    return await rotate();
+  } finally {
+    await backupTarget(target, expectedTargetId, identity);
+    const current = await fs.lstat(lock, { bigint: true });
+    if (!current.isDirectory() || current.dev !== locked.dev || current.ino !== locked.ino) {
+      throw new Error("Die Aufbewahrungssperre wurde ausgetauscht.");
+    }
+    await fs.rmdir(lock);
+  }
+}
+
 /** Runs independently of the Explorer. The operator provisions the destination marker once. */
-export async function runScheduledProjectBackup({ filename, stagingRoot, targetRoot, expectedTargetId, expectedProjectId,
+export async function runScheduledProjectBackup({ filename, stagingRoot, targetRoot, expectedTargetId, expectedProjectId, keep,
   localStorageConfirmed = false } = {}) {
   if (localStorageConfirmed !== true || typeof expectedTargetId !== "string" || !UUID.test(expectedTargetId)) {
     throw new Error("Sicherungsziel und lokale Speicherung müssen bestätigt sein.");
@@ -271,14 +439,18 @@ export async function runScheduledProjectBackup({ filename, stagingRoot, targetR
   if (expectedProjectId !== undefined && (typeof expectedProjectId !== "string" || !UUID.test(expectedProjectId))) {
     throw new Error("Die erwartete Projektkennung ist ungültig.");
   }
+  if (keep !== undefined && (expectedProjectId === undefined || !Number.isInteger(keep) || keep < 2 || keep > 99)) {
+    throw new Error("Die Aufbewahrung benötigt eine erwartete Projektkennung und 2 bis 99 Sicherungsstände.");
+  }
   const source = await localPath(filename, { existing: true });
   const staging = await localPath(stagingRoot), target = await localPath(targetRoot), live = path.dirname(source);
   if (sameOrInside(live, target) || sameOrInside(target, live) || sameOrInside(staging, target) || sameOrInside(target, staging)) {
     throw new Error("Datenbank, Zwischenablage und Sicherungsziel benötigen getrennte Zielpfade.");
   }
   const identity = await backupTarget(target, expectedTargetId);
-  const runId = `snapshot-${randomUUID()}`, snapshotDirectory = path.join(staging, runId), destination = path.join(target, runId);
-  const manifest = await createSharedProjectSnapshot({ filename: source, destination: snapshotDirectory, expectedProjectId, localStorageConfirmed });
+  const snapshotId = randomUUID(), runId = SNAPSHOT_PREFIX + snapshotId;
+  const snapshotDirectory = path.join(staging, runId), destination = path.join(target, runId);
+  const manifest = await createSharedProjectSnapshot({ filename: source, destination: snapshotDirectory, expectedProjectId, snapshotId, localStorageConfirmed });
   await backupTarget(target, expectedTargetId, identity);
   await exportSharedProjectSnapshot({ snapshotDirectory, destination, expectedProjectId: manifest.projectId, localStorageConfirmed });
   const verified = await verifySharedProjectSnapshot({ snapshotDirectory: destination, localStorageConfirmed });
@@ -287,7 +459,10 @@ export async function runScheduledProjectBackup({ filename, stagingRoot, targetR
     throw new Error("Die Prüfung am Ziel gehört zu einer anderen Sicherung.");
   }
   const stagingRemoved = await discardCompletedStagingCopy(snapshotDirectory, manifest);
-  return { runId, ...verified, stagingRemoved };
+  const retention = keep === undefined ? undefined : await withRotationLock(target, expectedTargetId, identity, () => rotateScheduledBackups({
+    target, expectedTargetId, identity, projectId: verified.projectId, keep, runId,
+  }));
+  return { runId, ...verified, stagingRemoved, ...(retention && { retention }) };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
@@ -295,14 +470,21 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     let result;
     if (command === "run-backup") {
-      const [expectedTargetId, flag, expectedProjectId, confirmationFlag] = extra;
+      const [expectedTargetId, flag, expectedProjectId, option, count, confirmationFlag] = extra;
       const legacy = extra.length === 2 && flag === "--confirm-local-storage";
-      const bound = extra.length === 4 && flag === "--expect-project" && confirmationFlag === "--confirm-local-storage";
-      if (!legacy && !bound) throw new Error("Ungültiger Auftrag.");
+      const bound = extra.length === 4 && flag === "--expect-project" && option === "--confirm-local-storage";
+      const rotate = extra.length === 6 && flag === "--expect-project" && option === "--keep"
+        && /^(?:[2-9]|[1-9][0-9])$/.test(count) && confirmationFlag === "--confirm-local-storage";
+      if (!legacy && !bound && !rotate) throw new Error("Ungültiger Auftrag.");
       result = await runScheduledProjectBackup({ filename: source, stagingRoot: destination, targetRoot: confirmation,
-        expectedTargetId, expectedProjectId, localStorageConfirmed: true });
+        expectedTargetId, expectedProjectId, ...(rotate && { keep: Number(count) }), localStorageConfirmed: true });
     } else if (command === "verify" && destination === "--confirm-local-storage" && confirmation === undefined) {
       result = await verifySharedProjectSnapshot({ snapshotDirectory: source, localStorageConfirmed: true });
+    } else if (command === "restore-copy" && confirmation === "--expect-project") {
+      const [expectedProjectId, hashFlag, expectedSha256, confirmFlag] = extra;
+      if (extra.length !== 4 || hashFlag !== "--expect-sha256" || confirmFlag !== "--confirm-local-storage") throw new Error("Ungültiger Auftrag.");
+      result = await validateAndRestoreSharedProjectSnapshot({ snapshotDirectory: source, destination, expectedProjectId,
+        expectedSha256, localStorageConfirmed: true });
     } else {
       if (extra.length || confirmation !== "--confirm-local-storage") throw new Error("Ungültiger Auftrag.");
       const options = { snapshotDirectory: source, destination, localStorageConfirmed: true };
@@ -314,7 +496,10 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
     process.stdout.write(`${JSON.stringify(result)}\n`);
   } catch (error) {
     if (error.code === "BACKUP_SOURCE_PROJECT_MISMATCH") {
-      process.stderr.write("Sicherung nicht abgeschlossen. Die Projektdatenbank gehört nicht zum erwarteten Projekt.\n");
+      const action = command === "restore-copy" ? "Wiederherstellung" : "Sicherung";
+      process.stderr.write(`${action} nicht abgeschlossen. Die Projektdatenbank gehört nicht zum erwarteten Projekt.\n`);
+    } else if (error.code === "BACKUP_SOURCE_CHECKSUM_MISMATCH") {
+      process.stderr.write("Wiederherstellung nicht abgeschlossen. Die Sicherung entspricht nicht der erwarteten Prüfsumme.\n");
     } else process.stderr.write(command === "verify"
       ? "Sicherung nicht bestätigt. Vollständigen Nachweis, SQLite-Datei und Leserechte prüfen.\n"
       : "Sicherung, Export oder Wiederherstellung nicht abgeschlossen. Neue lokale Zieladresse, Rechte und Sicherungsnachweis prüfen.\n");

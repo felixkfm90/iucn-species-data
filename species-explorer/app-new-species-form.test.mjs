@@ -91,6 +91,17 @@ test("Vollständige Eingaben erzeugen keine lokalen Feldfehler", () => {
   assert.equal(Object.keys(fixture.model.localFieldErrors()).length, 0);
 });
 
+test("Neue Art übernimmt beide Alterseinheiten und markiert nur das fehlende Geschlecht", () => {
+  const values = { lifeExpectancySexed: "on", lifeExpectancyMale: "1", lifeExpectancyMaleUnit: "Jahre",
+    lifeExpectancyFemale: "18-24", lifeExpectancyFemaleUnit: "Monate" };
+  const fixture = createModel(values);
+  assert.equal(fixture.model.speciesValues().lifeExpectancy, "sexed:1|Jahre|18-24|Monate");
+  assert.equal(fixture.calls.sexed[0][4].age, true);
+  const errors = createModel({ ...values, lifeExpectancyFemale: "" }).model.localFieldErrors();
+  assert.equal(errors.lifeExpectancyMale, undefined);
+  assert.equal(errors.lifeExpectancyFemale[0], "Lebenserwartung Weibchen darf nicht leer sein");
+});
+
 test("Leere Namen und gemeinsame Messwerte werden feldgenau erklärt", () => {
   const errors = createModel().model.localFieldErrors();
   assert.equal(errors.english[0], "Englischer Name darf nicht leer sein");

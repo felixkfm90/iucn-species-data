@@ -19,6 +19,7 @@ import {
 } from "./http-routing.mjs";
 
 const READ_RESOURCES = new Map([
+  ["/api/health", "health"],
   ["/api/summary", "summary"],
   ["/api/species", "species"],
   ["/api/validation", "validation"],
@@ -46,6 +47,7 @@ const POST_ROUTES = new Map([
   ["/api/pipeline/preview", { name: "pipeline", action: "preview" }],
   ["/api/pipeline/start", { name: "pipeline", action: "start" }],
   ["/api/settings/backup", { name: "backup-settings", action: "save" }],
+  ["/api/settings/workspace", { name: "workspace-settings", action: "save" }],
   ["/api/backup/preview", { name: "backup", action: "preview" }],
   ["/api/backup/start", { name: "backup", action: "start" }],
   ["/api/taxonomy/update/preview", { name: "taxonomy-maintenance", action: "preview" }],
@@ -107,6 +109,15 @@ const ASSET_PREVIEW_MESSAGES = {
   sound: "Soundvorschau nicht gefunden",
   portrait: "Artporträt-Vorschau nicht gefunden",
 };
+
+const retiredReads = new Set(["summary", "species", "validation", "revision", "reload", "new-species-availability"]);
+const retiredActions = new Set(["new-species", "edit-species", "edit-taxonomy", "delete-species", "edit-backups",
+  "asset", "asset-preview-file", "workspace-settings", "pipeline-asset-review"]);
+
+function retiredWorkspace() {
+  return Object.assign(new Error("Der frühere lokale Artbestand ist abgelöst. Bitte den Artbestand in der Projektverbindung öffnen."),
+    { statusCode: 410, code: "local_workspace_retired" });
+}
 
 export function matchExplorerRoute(method, pathname) {
   const normalizedMethod = String(method || "GET").toUpperCase();
@@ -219,6 +230,7 @@ export function createExplorerRequestHandler({
   sessionProtection = true,
   repoRoot,
   publicDir,
+  retireLocalWorkspace = false,
   bodyLimits = {},
   operations,
 }) {
@@ -253,6 +265,9 @@ export function createExplorerRequestHandler({
       if (request.method === "POST") {
         assertWriteRequest(request, { expectedOrigin, sessionToken, sessionProtection });
       }
+      if (retireLocalWorkspace && (retiredActions.has(route.name) || route.name === "read" && retiredReads.has(route.resource))) {
+        throw retiredWorkspace();
+      }
 
       if (route.name === "page-authoring" && route.action === "image-content") {
         assertBrowserReadContext(request, expectedOrigin);
@@ -268,17 +283,21 @@ export function createExplorerRequestHandler({
         return;
       }
 
-      if (route.name === "shared-project" && ["species-enrichment-file", "species-normal-content"].includes(route.action)) {
+      if (route.name === "shared-project" && ["species-enrichment-file", "species-normal-content", "species-gallery-content"].includes(route.action)) {
         assertBrowserReadContext(request, expectedOrigin);
+        const gallery = route.action === "species-gallery-content";
         let payload;
         if (route.action === "species-enrichment-file") payload = { sourceScope: readPageImageScope(url.searchParams) };
         else {
           const sourceScope = url.searchParams.get("scope"), expectedRevision = url.searchParams.get("revision"), expectedEditRevision = url.searchParams.get("stamp");
-          if (url.searchParams.size !== 3 || ![sourceScope, expectedEditRevision].every(value => /^[a-f0-9]{64}$/.test(value || ""))
+          const usageId = gallery ? url.searchParams.get("usage") : undefined;
+          const cacheOnly = !gallery && url.searchParams.get("cache") === "local";
+          if (url.searchParams.size !== (gallery || cacheOnly ? 4 : 3) || ![sourceScope, expectedEditRevision].every(value => /^[a-f0-9]{64}$/.test(value || ""))
+            || gallery && !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}$/.test(usageId || "")
             || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(expectedRevision || "")) {
             throw Object.assign(new Error("Die Artdatei benötigt ihre genaue Projekt- und Artfassung."), { statusCode: 400, code: "invalid_media_scope" });
           }
-          payload = { sourceScope, expectedRevision, expectedEditRevision };
+          payload = { sourceScope, expectedRevision, expectedEditRevision, ...(gallery ? { usageId } : {}), ...(cacheOnly ? { cacheOnly: true } : {}) };
         }
         const cancellation = new AbortController(), cancelled = () => { if (!response.writableEnded) cancellation.abort(); };
         response.once("close", cancelled);
@@ -286,7 +305,8 @@ export function createExplorerRequestHandler({
         try { ({ metadata, buffer } = await operations.sharedProject({ ...route, payload, signal: cancellation.signal })); }
         finally { response.removeListener("close", cancelled); }
         if (cancellation.signal.aborted) return;
-        if (!Buffer.isBuffer(buffer) || !["image/jpeg", "image/webp", "audio/mpeg"].includes(metadata?.mimeType)) {
+        const mimes = gallery ? ["image/jpeg", "image/webp", "image/png"] : ["image/jpeg", "image/webp", "audio/mpeg"];
+        if (!Buffer.isBuffer(buffer) || !mimes.includes(metadata?.mimeType)) {
           throw Object.assign(new Error("Die Artdatei ist nicht vollständig verfügbar."), { statusCode: 409 });
         }
         const headers = { "Content-Type": metadata.mimeType, "Cache-Control": "no-store", "Accept-Ranges": "bytes",
@@ -306,6 +326,9 @@ export function createExplorerRequestHandler({
         assertBrowserReadContext(request, expectedOrigin);
         const payload = request.method === "POST" ? await readJsonBody(request, {
           maxBytes: route.name === "page-authoring" && route.action === "import-image" ? Math.ceil(20 * 1024 * 1024 / 3) * 4 + 64 * 1024
+            : route.name === "shared-project" && route.action === "species-enrichment-prepare-manual" ? resolvedBodyLimits.portrait
+            : route.name === "shared-project" && route.action === "species-enrichment-prepare-manual-sound" ? resolvedBodyLimits.sound
+            : route.name === "shared-project" && route.action === "species-preview" ? 4 * 1024 * 1024 + MAX_JSON_BODY_BYTES
             : route.name === "page-authoring" && route.action === "save" ? 2 * 1024 * 1024 + MAX_JSON_BODY_BYTES
             : route.name === "page-authoring" && route.action === "approve" ? 64 * 1024
             : route.name === "local-ai" ? 32 * 1024
@@ -320,8 +343,14 @@ export function createExplorerRequestHandler({
             : route.name === "page-authoring" ? operations.pageAuthoring
               : route.name === "language-check" ? operations.languageCheck : operations.updateCompletion;
         const operationPayload = route.name === "local-ai" && route.pageAuthoring ? readPageAiPayload(route, payload, url.searchParams) : payload;
+        if (retireLocalWorkspace && route.name === "shared-project" && (["import-prepare", "import-start", "import-media", "import-compare-stage",
+          "import-compare-preview", "import-compare"].includes(route.action) || route.action === "species-enrichment-prepare-local" && (!payload || !Object.hasOwn(payload, "archiveGroup")))) {
+          throw retiredWorkspace();
+        }
         if (typeof operation !== "function") throw Object.assign(new Error("Diese lokale Funktion ist noch nicht verfügbar."), { statusCode: 503 });
-        const cancellation = route.name === "language-check" || route.action === "species-enrichment-prepare" ? new AbortController() : null;
+        const cancellable = route.name === "language-check" || route.action?.startsWith("species-enrichment-prepare")
+          || route.action === "species-media-maintenance-preview";
+        const cancellation = cancellable ? new AbortController() : null;
         const cancelled = () => { if (!response.writableEnded) cancellation?.abort(); };
         if (cancellation) response.once("close", cancelled);
         try {
@@ -376,6 +405,8 @@ export function createExplorerRequestHandler({
 
       if (route.name === "pipeline") {
         const payload = await readJsonBody(request);
+        if (retireLocalWorkspace && route.action === "preview"
+          && (payload?.mode !== "transfer" || !/^[a-f0-9]{64}$/.test(payload?.sharedReleaseScope || ""))) throw retiredWorkspace();
         sendJson(response, 200, await operations.pipeline({ action: route.action, payload }));
         return;
       }
@@ -389,6 +420,12 @@ export function createExplorerRequestHandler({
       if (route.name === "backup-settings") {
         const payload = await readJsonBody(request);
         sendJson(response, 200, await operations.backupSettings({ payload }));
+        return;
+      }
+
+      if (route.name === "workspace-settings") {
+        const payload = await readJsonBody(request);
+        sendJson(response, 200, await operations.workspaceSettings({ payload }));
         return;
       }
 

@@ -19,7 +19,11 @@ export const CLIENT_ENRICHMENT_SCHEMA = `
   );
 `;
 
-const MODES = ["all", "missing", "manual-maps", "nc-sounds"];
+const MODES = ["all", "missing", "data-only", "manual-maps", "nc-sounds", "manual-media", "local-exact",
+  "local-archive-map", "local-archive-portrait", "local-archive-sound"];
+const manualEditorSlots = { "map-file": "map.jpg", "portrait-file": "portrait.webp", "sound-file": "sound.mp3", "sound-trim": "sound.mp3" };
+const offlineSlots = ["map.jpg", "portrait.webp", "sound.mp3"];
+const offlineKey = (id, speciesId, slot) => `offline-enrichment:${id}:${speciesId}:${slot}`;
 const ROLES = ["admin", "publisher", "contributor"];
 const HASH = /^[a-f0-9]{64}$/;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -53,7 +57,7 @@ function validatePayload(payload, owner) {
     && typeof sourceBindings.objectRevision === "string" && UUID.test(sourceBindings.objectRevision)
     && typeof sourceBindings.dataHash === "string" && HASH.test(sourceBindings.dataHash));
   const { result, credits } = inspectSpeciesEnrichmentResult(payload.result);
-  invalid(!hasSecretKey(result.generated) && !hasSecretKey(credits));
+  invalid(!hasSecretKey(result.generated) && !hasSecretKey(credits) && !hasSecretKey(result.localAdoption));
   return { ...payload, result };
 }
 
@@ -99,6 +103,15 @@ function readCandidate(db, owner, id, { readBytes = true, onlySlot } = {}) {
   return { id, payload, media };
 }
 
+function offlineReference(db, owner, speciesId, slot, candidateId) {
+  invalid(offlineSlots.includes(slot));
+  const stored = readCandidate(db, owner, candidateId, { readBytes: false });
+  const manual = stored?.payload?.result.manualAsset;
+  invalid(stored?.payload?.sourceBindings.speciesId === speciesId && stored.payload.mode === "manual-media"
+    && manual?.slot === slot && !manual.acquisition && (!manual.edit || slot === "sound.mp3"));
+  return stored;
+}
+
 /** The wire request has no cache locator. Backup and sync resolve it against the same sealed candidate. */
 export function readQueuedSpeciesEnrichment(db, owner, row, { readBytes = false } = {}) {
   const sealed = JSON.parse(row.request_json);
@@ -134,8 +147,15 @@ export function createClientEnrichmentStore({ db, tx, currentOwner, currentSourc
     if (payload.dataRetained) projection.issues.push({ ...ENRICHMENT_DATA_RETAINED });
     return projection;
   }
+  function staleManualReference(bound, speciesId, slot, current) {
+    const row = db.prepare("SELECT value FROM state WHERE key=?").get(offlineKey(bound.id, speciesId, slot));
+    if (!row) return null;
+    const { id: candidateId, payload } = offlineReference(db, bound, speciesId, slot, row.value);
+    if (json(payload.actor) !== json(actorBinding(bound)) || payload.sourceBindings.objectRevision === current.revision) return null;
+    return { candidateId, slot };
+  }
   return Object.freeze({
-    save(id, prepared, expectedActor, profileRemainingBytes = allowed.profileBytes) {
+    save(id, prepared, expectedActor, profileRemainingBytes = allowed.profileBytes, { cachedManualFile = false } = {}) {
       check(prepared?.proposedOnly === true && prepared?.complete === true && prepared.persistentCandidate === false,
         409, "species_enrichment_incomplete", "Nur ein vollständiger geprüfter Artvorschlag kann gespeichert werden.");
       invalid(Number.isSafeInteger(profileRemainingBytes) && profileRemainingBytes >= 0 && profileRemainingBytes <= allowed.profileBytes);
@@ -164,10 +184,15 @@ export function createClientEnrichmentStore({ db, tx, currentOwner, currentSourc
           }
           quota(budget().cacheBytes <= allowed.cacheBytes);
         }
+        if (cachedManualFile) {
+          const slot = payload.result.manualAsset?.slot;
+          offlineReference(db, active, payload.sourceBindings.speciesId, slot, candidateId);
+          db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)").run(offlineKey(id, payload.sourceBindings.speciesId, slot), candidateId);
+        }
         return { candidateId, mode: payload.mode, ...projection, targetDataHash: digest(objectJson(projection.data)), persistentCandidate: true };
       });
     },
-    read(id, candidateId, { includeMedia = true, latestSpecies, expectedSpecies, onlySlot } = {}) {
+    read(id, candidateId, { includeMedia = true, includeSourceResult = false, latestSpecies, latestModes, expectedSpecies, onlySlot } = {}) {
       return tx(() => {
         const bound = owner(id);
         budget();
@@ -176,10 +201,14 @@ export function createClientEnrichmentStore({ db, tx, currentOwner, currentSourc
           if (!hasSchema) return null;
           const source = currentSource(id, latestSpecies), actor = actorBinding(bound);
           if (source.localPending || source.localConflict) return null;
+          const scopes = latestModes ? json(latestModes) : null;
+          const slots = latestModes ? json(latestModes.flatMap(mode => Object.hasOwn(manualEditorSlots, mode) ? [manualEditorSlots[mode]] : [])) : null;
           candidateId = db.prepare(`SELECT candidate_id FROM enrichment_candidates WHERE binding_id=?
             AND json_extract(payload_json,'$.sourceBindings.speciesId')=? AND json_extract(payload_json,'$.sourceBindings.objectRevision')=?
-            AND json_extract(payload_json,'$.actor.role')=? AND json_extract(payload_json,'$.actor.userVersion') IS ? ORDER BY rowid DESC LIMIT 1`)
-            .get(id, latestSpecies, source.revision, actor.role, actor.userVersion)?.candidate_id;
+            AND json_extract(payload_json,'$.actor.role')=? AND json_extract(payload_json,'$.actor.userVersion') IS ?
+            AND (? IS NULL OR json_extract(payload_json,'$.mode') IN (SELECT value FROM json_each(?))
+              OR json_extract(payload_json,'$.result.manualAsset.slot') IN (SELECT value FROM json_each(?))) ORDER BY rowid DESC LIMIT 1`)
+            .get(id, latestSpecies, source.revision, actor.role, actor.userVersion, scopes, scopes, slots)?.candidate_id;
           if (!candidateId) return null;
         }
         const stored = hasSchema ? readCandidate(db, bound, candidateId, { readBytes: false }) : null;
@@ -187,7 +216,31 @@ export function createClientEnrichmentStore({ db, tx, currentOwner, currentSourc
         check(!expectedSpecies || stored.payload.sourceBindings.speciesId === expectedSpecies, 404, "species_enrichment_candidate_missing", "Der Artvorschlag gehört zu einer anderen Art.");
         const projection = project(bound, stored.payload);
         return { candidateId, mode: stored.payload.mode, ...projection, targetDataHash: digest(objectJson(projection.data)), persistentCandidate: true,
+          ...(stored.payload.result.manualAsset ? { manualAssetSlot: stored.payload.result.manualAsset.slot } : {}),
+          ...(stored.payload.result.manualAsset?.portraitDetails ? { manualPortraitMetadata: true } : {}),
+          ...(stored.payload.result.manualAsset?.acquisition === "url" ? { manualMapLink: true } : {}),
+          ...(stored.payload.result.manualAsset?.acquisition === "pipeline" ? { protectedMapReview: true } : {}),
+          ...(stored.payload.result.manualAsset?.edit ? { manualSoundTrim: true } : {}),
+          ...(stored.payload.result.localAdoption ? { localSourceHash: stored.payload.result.localAdoption.sourceHash } : {}),
+          ...(stored.payload.result.localAdoption?.replaceMediaGroup ? { replaceMediaGroup: stored.payload.result.localAdoption.replaceMediaGroup } : {}),
+          ...(includeSourceResult ? { sourceResult: stored.payload.result } : {}),
           ...(includeMedia ? { media: readCandidate(db, bound, candidateId, { onlySlot }).media } : {}) };
+      });
+    },
+    staleManualFiles(id, speciesId) {
+      return tx(() => {
+        const bound = owner(id), current = currentSource(id, speciesId);
+        return offlineSlots.map(slot => staleManualReference(bound, speciesId, slot, current)).filter(Boolean);
+      });
+    },
+    readStaleManualFile(id, speciesId, candidateId, slot) {
+      if (!offlineSlots.includes(slot)) return null;
+      return tx(() => {
+        const bound = owner(id), current = currentSource(id, speciesId);
+        const reference = staleManualReference(bound, speciesId, slot, current);
+        if (reference?.candidateId !== candidateId) return null;
+        const { media } = readCandidate(db, bound, candidateId, { onlySlot: slot });
+        return media.find(file => file.slot === slot);
       });
     },
     stage(id, candidateId, expectedTargetDataHash, expectedSource) {
@@ -205,6 +258,8 @@ export function createClientEnrichmentStore({ db, tx, currentOwner, currentSourc
         const { change } = validateSpeciesEnrichmentChange({ changeId: randomUUID(), kind: "species", id: sourceBindings.speciesId,
           baseRevision: sourceBindings.objectRevision, enrichment: { schemaVersion: 1, actor, sourceBindings, result, targetDataHash } });
         const queued = enqueue(bound, { candidateId, change }, data);
+        if (result.manualAsset) db.prepare("DELETE FROM state WHERE key=? AND value=?")
+          .run(offlineKey(id, sourceBindings.speciesId, result.manualAsset.slot), candidateId);
         quota(budget().cacheBytes <= allowed.cacheBytes);
         return queued;
       });
@@ -232,6 +287,14 @@ export async function inspectClientEnrichmentStore(db, { progress, signal }) {
       else if (file.slot !== "credits.json") await validateImageDecode(file.buffer, { format: file.slot === "map.jpg" ? "jpeg" : "webp" });
       bytes += file.buffer.length;
     }
+  }
+  for (const ref of db.prepare("SELECT key,value FROM state WHERE lower(key) LIKE 'offline-enrichment:%'").iterate()) {
+    progress();
+    const match = /^offline-enrichment:([a-f0-9]{64}):([a-z0-9]+(?:-[a-z0-9]+)*):(map\.jpg|portrait\.webp|sound\.mp3)$/u.exec(ref.key);
+    invalid(match && match[2].length <= 120);
+    const owner = db.prepare("SELECT id,base_url AS baseUrl,project_id AS projectId,user_id AS userId FROM bindings WHERE id=?").get(match[1]);
+    invalid(owner);
+    offlineReference(db, owner, match[2], match[3], ref.value);
   }
   invalid(count === db.prepare("SELECT count(*) AS n FROM enrichment_candidates").get().n
     && files === db.prepare("SELECT count(*) AS n FROM enrichment_files").get().n && bytes === summary.enrichmentBytes);

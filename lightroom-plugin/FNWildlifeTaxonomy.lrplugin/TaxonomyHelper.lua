@@ -39,8 +39,45 @@ local function legacySearchRoot(tempRoot)
   )
 end
 
+local function readInstallationBinding(filename)
+  local file = io.open(filename, "rb")
+  if not file then return nil end
+  local body = file:read(4097)
+  file:close()
+  if not body or #body > 4096 then error("Die Installationsbindung des Plug-ins ist ungültig.") end
+  local ok, value = pcall(Json.decode, body)
+  if not ok or type(value) ~= "table" or value.schemaVersion ~= 1 or value.productId ~= "FN.ArtenExplorer" then
+    error("Die Installationsbindung des Plug-ins ist ungültig.")
+  end
+  return value
+end
+
+local function boundWorkspace()
+  local binding = readInstallationBinding(LrPathUtils.child(_PLUGIN.path, ".fn-explorer-workspace.json"))
+  if not binding then return nil end
+  local workspace = binding.workspaceRoot
+  if type(workspace) ~= "string" or not workspace:match("^%a:[/\\][^%c:]+$")
+    or workspace:gsub("\\", "/"):find("/../", 1, true) then
+    error("Der Installationsordner des Plug-ins ist ungültig.")
+  end
+  local installed = readInstallationBinding(LrPathUtils.child(workspace, "installer-runtime.json"))
+  if not installed or not sameStoragePath(installed.workspaceRoot, workspace) then
+    error("Die zugehörige Arten-Explorer-Installation wurde nicht gefunden.")
+  end
+  return workspace
+end
+
+function TaxonomyHelper.workspaceRoot()
+  return boundWorkspace() or LrPathUtils.parent(LrPathUtils.parent(_PLUGIN.path))
+end
+
+function TaxonomyHelper.pluginRoot()
+  local workspace = boundWorkspace()
+  return workspace and LrPathUtils.child(workspace, "lightroom-plugin/FNWildlifeTaxonomy.lrplugin") or _PLUGIN.path
+end
+
 local function storageConfiguration()
-  local repositoryRoot = LrPathUtils.parent(LrPathUtils.parent(_PLUGIN.path))
+  local repositoryRoot = TaxonomyHelper.workspaceRoot()
   local file = io.open(LrPathUtils.child(repositoryRoot, "storage-path.json"), "rb")
   if not file then return nil, repositoryRoot end
   local body = file:read("*a")
@@ -157,19 +194,15 @@ local function resolveCommandProcessor(tempRoot)
 end
 
 local function defaultHelperPath()
-  local pluginParent = LrPathUtils.parent(_PLUGIN.path)
-  local repositoryRoot = LrPathUtils.parent(pluginParent)
   return LrPathUtils.child(
-    repositoryRoot,
+    TaxonomyHelper.workspaceRoot(),
     "species-explorer/lightroom-search-helper.mjs"
   )
 end
 
 local function defaultCorrectionHelperPath()
-  local pluginParent = LrPathUtils.parent(_PLUGIN.path)
-  local repositoryRoot = LrPathUtils.parent(pluginParent)
   return LrPathUtils.child(
-    repositoryRoot,
+    TaxonomyHelper.workspaceRoot(),
     "species-explorer/lightroom-correction-helper.mjs"
   )
 end
@@ -189,7 +222,7 @@ local function resolveNodePath(configuredPath)
   local tempRoot = cleanText(LrPathUtils.getStandardFilePath("temp"))
   local localAppData = tempRoot ~= "" and LrPathUtils.parent(tempRoot) or ""
   local systemDrive = string.match(tempRoot, "^([A-Za-z]:)") or "C:"
-  local repositoryRoot = LrPathUtils.parent(LrPathUtils.parent(_PLUGIN.path))
+  local repositoryRoot = TaxonomyHelper.workspaceRoot()
   local candidates = {
     LrPathUtils.child(repositoryRoot, "runtime/node/node.exe"),
     systemDrive .. "\\Program Files\\nodejs\\node.exe",
@@ -463,7 +496,7 @@ function TaxonomyHelper.openCorrection(masterTaxonId)
 end
 
 function TaxonomyHelper.namePreference(payload)
-  local repositoryRoot = LrPathUtils.parent(LrPathUtils.parent(_PLUGIN.path))
+  local repositoryRoot = TaxonomyHelper.workspaceRoot()
   return executeHelperRequest(payload, {
     helperPath = LrPathUtils.child(repositoryRoot, "species-explorer/lightroom-name-preference-helper.mjs"),
     helperLabel = "Namenswahl",

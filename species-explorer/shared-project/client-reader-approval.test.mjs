@@ -135,7 +135,7 @@ test("the existing local route dispatches only the explicit media preparation ac
 });
 
 test("the actual Explorer HTTP route binds the normal-file action to its local session and trusted repository", async t => {
-  const f = await createPageAuthoringExplorerFixture(t, { normalSlots: ["portrait.webp", "map.jpg"] });
+  const f = await createPageAuthoringExplorerFixture(t, { normalSlots: ["portrait.webp", "map.jpg"], seedNormalMedia: false });
   const readJson = async (response, expected) => { const value = await response.json(); assert.equal(response.status, expected, JSON.stringify(value)); return value; };
   await readJson(await f.post("/api/shared-project/connect", { baseUrl: f.address.url, username: f.a.user.username, password: f.project.password }), 200);
   const id = f.record.id, prefix = `/api/shared-project/species/${id}/approval`;
@@ -148,5 +148,59 @@ test("the actual Explorer HTTP route binds the normal-file action to its local s
   const result = await readJson(await f.post(`${prefix}/provide-media`, { token: preview.token }), 200);
   assert.equal(result.provided, true); assert.equal(result.completed.length, 2); assert.equal(result.externalPublication, "not-performed");
   assert.equal(f.store.getObject(f.a.token, "species", id).approval, "draft");
+  const transferPath = `/api/shared-project/species/${id}/website-transfer`;
+  await fs.writeFile(path.join(f.repoRoot, "lastSavedAssessmentId.json"), "{}\n", { flag: "wx" });
+  const transferInput = { sourceScope: input.sourceScope, expectedRevision: object.revision };
+  const unapproved = await readJson(await f.post(transferPath, transferInput), 409);
+  assert.equal(unapproved.code, "public_preview_approval_required");
+  const finalPreview = await readJson(await f.post(`${prefix}/preview`, input), 200);
+  const approval = await readJson(await f.post(`${prefix}/approve`, { token: finalPreview.token }), 200);
+  assert.equal(approval.approvedRevision, object.revision);
+  await readJson(await f.post(transferPath, transferInput, { Origin: "https://foreign.example" }), 403);
+  const transfer = await readJson(await f.post(transferPath, transferInput), 200);
+  assert.equal(transfer.speciesId, id);
+  assert.equal(transfer.revision, object.revision);
+  assert.equal(transfer.soundIncluded, false);
+  assert.equal(path.dirname(transfer.folder), path.join(f.repoRoot, "Daten", "website-transfer"));
+  const manifest = JSON.parse(await fs.readFile(path.join(transfer.folder, "transfer.json"), "utf8"));
+  assert.deepEqual(manifest.files, transfer.files);
+  for (const file of manifest.files) {
+    const bytes = await fs.readFile(path.join(transfer.folder, file.path));
+    assert.equal(bytes.length, file.bytes);
+    assert.equal(digest(bytes), file.sha256);
+    assert.doesNotMatch(bytes.toString("utf8"), /private original/u);
+  }
+  for (const slot of ["portrait.webp", "map.jpg"]) {
+    assert.deepEqual(await fs.readFile(path.join(transfer.folder, "species-assets", "Amsel", slot)),
+      await fs.readFile(path.join(f.repoRoot, "species-assets", "Amsel", slot)));
+  }
   assert.deepEqual(await Promise.all(f.originalFiles.map(filename => fs.readFile(path.join(f.repoRoot, filename)))), f.originalBytes);
+  assert.equal(transfer.repository.operation, "update");
+  assert.ok(transfer.repository.files.includes("fehlende_elemente_report.json"));
+  const apply = `${transferPath}/apply`, applyInput = { token: transfer.repository.token };
+  await readJson(await f.post(apply, applyInput, { Origin: "https://foreign.example" }), 403);
+  const revisionFile = path.join(f.repoRoot, "species_list.json");
+  const previous = await fs.readFile(revisionFile);
+  await fs.appendFile(revisionFile, "\n");
+  assert.equal((await readJson(await f.post(apply, applyInput), 409)).code, "website_repository_changed");
+  assert.equal((await fs.readFile(revisionFile)).length, previous.length + 1);
+  await fs.writeFile(revisionFile, previous);
+  const applied = await readJson(await f.post(apply, applyInput), 200);
+  assert.equal(applied.sha256, transfer.repository.sha256);
+  assert.equal(applied.speciesId, id);
+  const report = JSON.parse(await fs.readFile(path.join(f.repoRoot, "fehlende_elemente_report.json"), "utf8"));
+  assert.deepEqual(report.missing.soundMp3, []);
+  const repeated = await readJson(await f.post(transferPath, transferInput), 200);
+  assert.deepEqual(repeated.repository, { operation: "unchanged", files: [] });
+  assert.equal((await readJson(await f.post(apply, applyInput), 409)).code, "public_transfer_plan_required");
+
+  const issue = { sourceScope: input.sourceScope, requestId: "271d7874-3d54-424e-a786-707d31f18153", expectedRevision: object.revision,
+    contactEmail: "reader@example.invalid", message: "Die synthetische Kartenquelle korrigieren." };
+  const issuePath = `/api/shared-project/species/${id}/issues`;
+  const receipt = await readJson(await f.post(issuePath, issue), 200);
+  assert.equal(receipt.speciesId, id);
+  assert.equal(receipt.reportedRevision, object.revision);
+  assert.equal(Object.hasOwn(receipt, "contactEmail"), false);
+  const listResult = await readJson(await fetch(`${f.base}/api/shared-project/issues`), 200);
+  assert.equal(listResult.reports[0].contactEmail, issue.contactEmail);
 });

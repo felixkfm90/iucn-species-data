@@ -90,6 +90,70 @@ test("concurrent species changes preserve a rich conflict and require a fresh ed
   assert.deepEqual(kept.object.data, foreign); assert.equal(kept.conflict.resolution, "current");
 }));
 
+test("concurrent editorial rubric choices require a fresh review even when their page content matches", () => scoped(async source => {
+  const { store, a, b, speciesObject, pageObject } = source;
+  const originalText = "Direkt gepflegtes Aussehen";
+  const basis = store.submitChange(a.token, { changeId: "fixture-editorial-rubric-basis", kind: "species", id: speciesObject.id,
+    baseRevision: speciesObject.revision, data: { ...speciesObject.data,
+      editorialRubrics: { appearance: { state: "active", text: originalText } } } }).object;
+  const firstSource = { ...source, speciesObject: basis, rubricChoices: { appearance: "use-page" } };
+  const secondSource = { ...source, speciesObject: basis, rubricChoices: { appearance: "keep-current" },
+    actor: { ...source.actor, id: b.user.id, role: b.user.role } };
+  const usesPage = buildPageEditorialAdoption(firstSource), keepsRubric = buildPageEditorialAdoption(secondSource);
+  assert.equal(usesPage.intent.schemaVersion, 2);
+  assert.equal(keepsRubric.intent.schemaVersion, 2);
+  assert.deepEqual(usesPage.data.editorial, keepsRubric.data.editorial);
+  assert.equal(usesPage.data.editorialRubrics?.appearance, undefined);
+  assert.equal(keepsRubric.data.editorialRubrics.appearance.text, originalText);
+
+  const applied = store.submitChange(a.token, request(firstSource, usesPage, "fixture-use-page-rubric"));
+  assert.equal(applied.status, "applied");
+  const second = store.submitChange(b.token, request(secondSource, keepsRubric, "fixture-keep-current-rubric"));
+  assert.equal(second.status, "conflict");
+  const conflict = store.getConflict(b.token, second.conflictId), expectedRevision = applied.object.revision;
+  assert.deepEqual(conflict.base, basis.data);
+  assert.deepEqual(conflict.current, usesPage.data);
+  assert.deepEqual(conflict.proposed, keepsRubric.data);
+  assert.throws(() => store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "proposed" }), denied("editorial_adoption_review_required"));
+  assert.throws(() => store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "merged", data: conflict.proposed }), denied("editorial_adoption_review_required"));
+  assert.equal(store.getConflict(b.token, conflict.id).resolvedAt, null);
+
+  const kept = store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "current" });
+  assert.equal(kept.conflict.resolution, "current");
+  assert.deepEqual(kept.object, applied.object);
+  assert.deepEqual(store.getObject(a.token, "page", pageObject.id), pageObject);
+}));
+
+test("a legacy editorial conflict cannot replace a newer direct rubric edit after matching page content was adopted", () => scoped(async source => {
+  const { store, a, b, speciesObject } = source;
+  const older = { state: "active", text: "Alter direkt gepflegter Text" };
+  const newer = { state: "active", text: "Neuer direkt gepflegter Text" };
+  const basis = store.submitChange(a.token, { changeId: "fixture-legacy-rubric-basis", kind: "species", id: speciesObject.id,
+    baseRevision: speciesObject.revision, data: { ...speciesObject.data, editorialRubrics: { appearance: older } } }).object;
+  const firstSource = { ...source, speciesObject: basis };
+  const secondSource = { ...firstSource, actor: { ...source.actor, id: b.user.id, role: b.user.role } };
+  const first = buildPageEditorialAdoption(firstSource), second = buildPageEditorialAdoption(secondSource);
+  assert.equal(first.intent.schemaVersion, 1);
+  assert.equal(second.intent.schemaVersion, 1);
+  const applied = store.submitChange(a.token, request(firstSource, first, "fixture-first-legacy-editorial"));
+  assert.equal(applied.status, "applied");
+  const edited = store.submitChange(a.token, { changeId: "fixture-new-legacy-rubric", kind: "species", id: speciesObject.id,
+    baseRevision: applied.object.revision, data: { ...applied.object.data, editorialRubrics: { appearance: newer } } }).object;
+  const pending = store.submitChange(b.token, request(secondSource, second, "fixture-second-legacy-editorial"));
+  assert.equal(pending.status, "conflict");
+  const conflict = store.getConflict(b.token, pending.conflictId), expectedRevision = edited.revision;
+  assert.deepEqual(conflict.current.editorial, conflict.proposed.editorial);
+  assert.deepEqual(conflict.proposed.editorialRubrics.appearance, older);
+  assert.throws(() => store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "proposed" }), denied("editorial_adoption_review_required"));
+  assert.throws(() => store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "merged", data: conflict.proposed }), denied("editorial_adoption_review_required"));
+  assert.equal(store.getConflict(b.token, conflict.id).resolvedAt, null);
+
+  const kept = store.resolveConflict(b.token, conflict.id, { expectedRevision, strategy: "current" });
+  assert.equal(kept.conflict.resolution, "current");
+  assert.deepEqual(kept.object.data.editorialRubrics.appearance, newer);
+  assert.equal(kept.object.revision, expectedRevision);
+}));
+
 test("managed gallery uses asset identity while keeping separate image-usage identity", () => {
   const asset = { id: "image-11111111-1111-4111-8111-111111111111", projectId: "fixture-project", bytes: 321,
     sha256: "b".repeat(64), mimeType: "image/png", attribution: "Eigene Aufnahme" };

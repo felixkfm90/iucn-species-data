@@ -1,11 +1,45 @@
 .species-workspace { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px; margin: 0 0 14px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); }
-.species-workspace label { font-weight: 700; }
-.species-workspace select { width: auto; max-width: 100%; min-height: 36px; }
 #species-workspace-status { flex: 1 1 280px; min-width: 0; overflow-wrap: anywhere; }
-.species-workspace button { padding: 7px 10px; }
+.species-offline-choice { display: flex; align-items: center; gap: 8px; margin-block: 8px; }
+.species-offline-choice input { flex: none; width: 18px; min-height: 18px; height: 18px; padding: 0; }
+.species-offline-dialog .edit-message:empty,
+.species-approval-message:empty,
+.species-issue-message:empty,
+.species-issue-list-message:empty { margin: 0; padding: 0; }
 .shared-species-notice { margin: 12px 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; }
+.species-editorial-subtitle { margin: 10px 0 0; font-weight: 650; }
 .shared-species-sections { margin-top: 18px; }
 .shared-species-sections p { white-space: pre-wrap; }
+body.edit-mode [data-rubrics-ready] .shared-species-rubric-reader { display: none; }
+.rubric-card { padding: 12px; border-bottom: 1px solid var(--line); }
+.rubric-card-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.rubric-card h4 { margin: 0; }
+.rubric-card-header .rubric-edit-text { margin-inline-start: auto; }
+.rubric-status { width: auto; min-height: 26px; padding: 3px 7px; }
+.rubric-status[data-rubric-state="active"],
+.rubric-status option[value="active"] { background: #e2f2e9; color: #175b3d; }
+.rubric-status[data-rubric-state="in-preparation"],
+.rubric-status option[value="in-preparation"] { background: #fff0cc; color: #705203; }
+.rubric-status[data-rubric-state="not-relevant"],
+.rubric-status option[value="not-relevant"] { background: #e9eeec; color: #4f5d57; }
+.rubric-status[data-rubric-state="missing"],
+.rubric-status option[value="missing"] { background: #fae5e4; color: #8c2825; }
+@supports (appearance: base-select) and selector(::picker(select)) {
+  .rubric-status,
+  .rubric-status::picker(select) { appearance: base-select; }
+  .rubric-status { field-sizing: content; gap: 0.4em; }
+  .rubric-status::picker(select) { min-inline-size: max-content; border: 1px solid var(--line-strong); border-radius: 4px; }
+  .rubric-status option { padding: 5px 9px; }
+  .rubric-status option:is(:hover, :focus-visible) { outline: 2px solid currentColor; outline-offset: -2px; }
+}
+.rubric-card textarea { display: block; width: 100%; margin-top: 10px; resize: vertical; }
+.rubric-card textarea[hidden] { display: none; }
+.rubric-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.shared-gallery-actions { justify-content: flex-start; }
+.rubric-actions[hidden] { display: none; }
+.rubric-actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--surface); }
+.rubric-preview { padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); margin-bottom: 8px; }
+.rubric-preview p, .rubric-text { overflow-wrap: anywhere; }
 .shared-species-gallery { display: flex; flex-wrap: wrap; gap: 12px; }
 .shared-species-gallery figure { flex: 1 1 240px; margin: 0; padding: 10px; border: 1px solid var(--line); }
 .shared-species-gallery img { width: 100%; max-height: 280px; object-fit: contain; }

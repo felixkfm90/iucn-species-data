@@ -28,10 +28,17 @@
     function setupPipelineControl() {
       const dialog = elements.pipelineDialog;
       const form = elements.pipelineForm;
+      const sharedActions = dialog.querySelector("#shared-database-actions");
+      const hasSharedActions = typeof sharedActions?.querySelectorAll === "function";
+      const websiteReviewButton = sharedActions?.querySelector?.("[data-shared-website-publication]");
+      const websiteTransferPreview = dialog.querySelector("#shared-website-transfer-preview");
+      const websiteTransferLabel = websiteTransferPreview?.textContent;
       const cancelButtons = [...dialog.querySelectorAll(".pipeline-cancel")];
       let previewToken = "";
       let previewMode = "";
       let previewKind = "";
+      let websiteReviewRequest = null;
+      let sharedReleaseScope = "";
       const statusRetryDelays = [1000, 2000, 4000, 8000];
       let statusReadPromise = null, statusReadGeneration = 0, queuedStatusRead = false, statusReadFailures = 0;
 
@@ -44,6 +51,36 @@
 
       const dialogController = createDialogController({ dialog, closeButtons: cancelButtons });
       const showDialog = () => dialogController.open();
+      const sharedWorkspace = () => state.workspace === "shared-project";
+      const canReviewShared = () => sharedWorkspace() && state.editMode && state.workspaceStatus?.connection === "online"
+        && state.workspaceStatus?.permissions?.canEdit === true;
+      const canReviewPublication = () => canReviewShared() && state.workspaceStatus?.permissions?.canApprove === true;
+
+      function renderChooserScope(section) {
+        const shared = sharedWorkspace();
+        if (!hasSharedActions) return;
+        sharedActions.hidden = !shared;
+        sharedActions.open = shared && section !== "backup";
+        dialog.querySelector("#pipeline-taxonomy-label").textContent = shared ? "Taxonomiedatenbank auf diesem PC" : "Taxonomiedatenbank";
+        dialog.querySelector("#pipeline-other-actions-label").textContent = shared ? "Weitere Aktionen auf diesem PC" : "Weitere Aktionen";
+        for (const button of sharedActions.querySelectorAll("[data-shared-pipeline-mode], [data-shared-workspace-action='sync']")) button.disabled = !canReviewShared();
+        if (websiteReviewButton) websiteReviewButton.hidden = !canReviewPublication();
+      }
+      if (hasSharedActions) {
+        for (const button of sharedActions.querySelectorAll("[data-shared-pipeline-mode]")) {
+          button.addEventListener("click", () => {
+            if (!canReviewShared() || !dialog.open || !dialogController.close("programmatic")) return;
+            state.openSharedSpeciesBatch?.(button.dataset.sharedPipelineMode, elements.pipelineMenuButton);
+          });
+        }
+        for (const button of sharedActions.querySelectorAll("[data-shared-workspace-action]")) {
+          button.addEventListener("click", () => {
+            if (!sharedWorkspace() || !dialog.open || !dialogController.close("programmatic")) return;
+            const action = button.dataset.sharedWorkspaceAction;
+            dialog.ownerDocument.querySelector(`#species-workspace-${action}`)?.click();
+          });
+        }
+      }
 
       const setPipelineButtonsDisabled = (disabled) => {
         for (const button of elements.pipelineButtons) button.disabled = disabled;
@@ -107,7 +144,7 @@
         dialog.dataset.previewKind = previewKind;
         dialog.dataset.statusKind = "pipeline";
         elements.pipelineDialogTitle.textContent = presentation.title;
-        elements.pipelineDialogDescription.textContent = pipelineModeLabel(status.mode);
+        elements.pipelineDialogDescription.textContent = `${sharedWorkspace() ? "Früherer Arbeitslauf · " : ""}${pipelineModeLabel(status.mode)}`;
         elements.pipelineModeChoice.hidden = true;
         elements.pipelinePreview.hidden = true;
         elements.pipelineStartButton.hidden = true;
@@ -150,15 +187,16 @@
       };
 
       const openChooser = ({ section = "" } = {}) => {
-        if (openReadErrorStatus()) return;
-        if (state.pipelineStatusSnapshot?.status === "running"
-          || state.pipelineStatusSnapshot?.status === "awaiting-review") {
-          showStatusDialog(state.pipelineStatusSnapshot || {});
-          return;
-        }
-        if (state.backupStatusSnapshot?.status === "running") {
-          backupController.showStatusDialog(state.backupStatusSnapshot || {});
-          return;
+        if (!sharedWorkspace() || section === "backup") {
+          if (openReadErrorStatus()) return;
+          if (["running", "awaiting-review"].includes(state.pipelineStatusSnapshot?.status)) {
+            showStatusDialog(state.pipelineStatusSnapshot || {});
+            return;
+          }
+          if (state.backupStatusSnapshot?.status === "running") {
+            backupController.showStatusDialog(state.backupStatusSnapshot || {});
+            return;
+          }
         }
         if (section === "transfer") {
           if (state.workspace !== "shared-project" && state.databaseNeedsUpdate) {
@@ -167,13 +205,18 @@
           return;
         }
         previewToken = "";
+        sharedReleaseScope = "";
+        if (websiteTransferPreview) websiteTransferPreview.hidden = true;
         previewMode = "";
         previewKind = "";
         backupController.reset();
         dialog.dataset.previewKind = "";
         dialog.dataset.statusKind = "";
         elements.pipelineDialogTitle.textContent = "Datenbank-Aktionen";
-        elements.pipelineDialogDescription.textContent = "Wähle aus, was aktualisiert, gesichert oder bereinigt werden soll.";
+        elements.pipelineDialogDescription.textContent = sharedWorkspace()
+          ? "Gemeinsame Arten auswählen und ihre Änderungsvorschläge gemeinsam prüfen."
+          : "Wähle aus, was aktualisiert, gesichert oder bereinigt werden soll.";
+        renderChooserScope(section);
         elements.pipelineModeChoice.hidden = false;
         const moreActions = dialog.querySelector("#pipeline-more-actions");
         if (moreActions) moreActions.open = section === "backup" || section === "settings";
@@ -197,8 +240,62 @@
         elements.pipelineWarning.textContent = preview.warning;
       };
 
+      websiteReviewButton?.addEventListener("click", async () => {
+        if (!dialog.open || elements.pipelineModeChoice.hidden || !canReviewPublication()) return;
+        const review = { sourceScope: state.workspaceStatus.sourceScope };
+        websiteReviewRequest = review;
+        const current = () => websiteReviewRequest === review && dialog.open && canReviewPublication()
+          && previewKind === "shared-website-review" && state.workspaceStatus.sourceScope === review.sourceScope;
+        previewToken = "";
+        sharedReleaseScope = "";
+        if (websiteTransferPreview) websiteTransferPreview.hidden = true;
+        previewKind = "shared-website-review";
+        dialog.dataset.previewKind = previewKind;
+        elements.pipelineModeChoice.hidden = true;
+        elements.pipelineStartButton.hidden = true;
+        elements.pipelineStartButton.disabled = true;
+        elements.pipelineDialogTitle.textContent = "Website-Übernahme prüfen";
+        elements.pipelineDialogDescription.textContent = "Offene Änderungen im FN-Datenbestand dieses PCs.";
+        setMessage("Änderungen werden gelesen …", "info");
+        try {
+          const result = await fetchJson("/api/pending-changes");
+          if (!current()) return;
+          if (result?.error) throw new Error(result.error);
+          if (typeof result?.hasPendingChanges !== "boolean" || !Array.isArray(result.pendingFiles)) {
+            throw new Error("Der offene FN-Datenstand konnte nicht bestätigt werden.");
+          }
+          const publicationPending = result.websitePublicationPending === true;
+          applyPipelinePreview({ ...result, mode: "transfer", targetCount: result.manualChangeCount });
+          elements.pipelineWarning.textContent = publicationPending
+            ? "Die Prüfung gleicht den früheren Übertragungsversuch mit dem veröffentlichten Stand ab."
+            : "Die Vorschau kann weitere lokale Änderungen enthalten. Eine öffentliche Übertragung erfordert die getrennte Prüfung und Freigabe dieses FN-Datenstands.";
+          elements.pipelinePreview.hidden = false;
+          if (websiteTransferPreview) {
+            websiteTransferPreview.hidden = !publicationPending && !result.hasPendingChanges;
+            websiteTransferPreview.textContent = publicationPending ? "Unterbrochene Übertragung prüfen" : websiteTransferLabel;
+          }
+          setMessage(publicationPending ? "Eine frühere Website-Übertragung wartet auf Bestätigung."
+            : result.hasPendingChanges ? "Offene FN-Daten gefunden." : "Keine offenen FN-Daten gefunden.", "info");
+        } catch (error) {
+          if (current()) setMessage(error.message, "error");
+        }
+      });
+
+      websiteTransferPreview?.addEventListener("click", () => {
+        if (dialog.open && previewKind === "shared-website-review" && canReviewPublication()
+            && websiteReviewRequest?.sourceScope === state.workspaceStatus.sourceScope) {
+          return openPreview("transfer", { transfer: true, sharedReleaseScope: websiteReviewRequest.sourceScope });
+        }
+      });
+
       async function startCurrentPipelinePreview() {
         if (!previewToken) return;
+        if (sharedReleaseScope && (!canReviewPublication() || state.workspaceStatus.sourceScope !== sharedReleaseScope)) {
+          previewToken = "";
+          elements.pipelineStartButton.disabled = true;
+          setMessage("Die Projektanmeldung hat sich geändert. Bitte die Übertragung erneut prüfen.", "error");
+          return;
+        }
         state.audioCleanup?.();
         state.audioCleanup = null;
         if (previewMode === "nc-sounds") await releaseAllAudioElements();
@@ -269,8 +366,16 @@
       }
 
       async function openPreview(mode, options = {}) {
+        const scope = options.sharedReleaseScope;
+        if (scope && (mode !== "transfer" || !canReviewPublication() || state.workspaceStatus.sourceScope !== scope || options.silent || options.autoStart)) return;
+        if (sharedWorkspace() && options.localTools !== true && !scope) return;
         if (options.silent) return startSilentPipelinePreview(mode, options);
+        const review = websiteReviewRequest;
+        const current = () => !scope || (websiteReviewRequest === review && dialog.open && previewKind === "pipeline"
+          && sharedReleaseScope === scope && canReviewPublication() && state.workspaceStatus.sourceScope === scope);
         previewToken = "";
+        sharedReleaseScope = scope || "";
+        if (websiteTransferPreview) websiteTransferPreview.hidden = true;
         previewMode = mode;
         previewKind = "pipeline";
         dialog.dataset.previewKind = "pipeline";
@@ -298,21 +403,29 @@
               : mode === "nc-sounds"
                 ? "Vorhandene NC-Sounds werden auf freie Alternativen geprüft; fehlende Sounds werden erneut gesucht."
                 : "Vor dem Start werden Zielarten und Umfang geprüft.";
+        if (scope) elements.pipelineDialogDescription.textContent = "Alle gelisteten, vollständig vorbereiteten FN-Dateien werden gemeinsam veröffentlicht. Die Projektübersicht wird dabei neu erzeugt. Der Stand wird vor dem Übertragen erneut geprüft.";
         showDialog();
 
         try {
           const result = await fetchJson("/api/pipeline/preview", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ mode, targetSlugs: options.targetSlugs || [] }),
+            body: JSON.stringify({ mode, targetSlugs: options.targetSlugs || [], ...(scope && { sharedReleaseScope: scope }) }),
           });
+          if (!current()) return;
+          if (scope && result.websitePublicationRecovered === true) {
+            elements.pipelineDialogTitle.textContent = "Website-Übertragung abgeschlossen";
+            elements.pipelineDialogDescription.textContent = "Die frühere Übertragung wurde am Git-Ziel bestätigt.";
+            setMessage("Der lokale FN-Datenstand ist abgeglichen.", "success");
+            return;
+          }
           previewToken = result.token;
           applyPipelinePreview(result);
           elements.pipelinePreview.hidden = false;
           elements.pipelineStartButton.hidden = false;
           elements.pipelineStartButton.disabled = !result.hasWork || !result.tokensAvailable;
           elements.pipelineStartButton.textContent =
-            options.transfer
+            scope ? "Geprüften Website-Stand veröffentlichen" : options.transfer
               ? "Änderungen übertragen"
               : mode === "cleanup"
               ? "Dauerhaft löschen"
@@ -323,7 +436,9 @@
             !result.tokensAvailable
               ? "Die benötigten API-Tokens fehlen in der Server-Umgebung."
               : result.hasWork
-                ? "Vorschau ist bereit."
+                ? scope && result.websitePublicationRetry === true
+                  ? "Der Git-Stand ist unverändert. Prüfe diese Vorschau und bestätige die Veröffentlichung erneut."
+                  : "Vorschau ist bereit."
                 : "Für diesen Lauf wurden keine Aktionen gefunden.",
             !result.tokensAvailable
               ? "error"
@@ -333,7 +448,7 @@
             await startCurrentPipelinePreview();
           }
         } catch (error) {
-          setMessage([error.message, ...(error.details || [])].join(" · "), "error");
+          if (current()) setMessage([error.message, ...(error.details || [])].join(" · "), "error");
         }
       }
 
@@ -470,7 +585,7 @@
                 title: "Artdaten und Medien", message: "Kein Lauf aktiv.", messageType: "info",
               };
               elements.pipelineDialogTitle.textContent = presentation.title;
-              elements.pipelineDialogDescription.textContent = pipelineModeLabel(status.mode || "");
+              elements.pipelineDialogDescription.textContent = `${sharedWorkspace() ? "Früherer Arbeitslauf · " : ""}${pipelineModeLabel(status.mode || "")}`;
               setMessage(presentation.message, presentation.messageType);
               elements.pipelineStatusDetail.textContent = active
                 ? `${pipelineModeLabel(status.mode)} · gestartet ${formatDate(status.startedAt).replace(/^Report /, "")}`
@@ -526,10 +641,11 @@
       }
 
       for (const button of elements.pipelineButtons) {
-        button.addEventListener("click", () => openPreview(button.dataset.pipelineMode));
+        button.addEventListener("click", () => openPreview(button.dataset.pipelineMode, { localTools: true }));
       }
       state.openPipelineActions = (options) => { if (state.editMode) return openChooser(options); };
       elements.pipelineMenuButton.addEventListener("click", () => {
+        if (sharedWorkspace()) { openChooser(); return; }
         if (openReadErrorStatus()) return;
         const pipelineActive = state.pipelineStatusSnapshot?.status === "running"
           || state.pipelineStatusSnapshot?.status === "awaiting-review";
@@ -549,10 +665,6 @@
           return;
         }
         if (taxonomyActive) {
-          openChooser();
-          return;
-        }
-        if (state.workspace === "shared-project") {
           openChooser();
           return;
         }

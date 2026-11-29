@@ -8,13 +8,15 @@ export async function main(args = process.argv.slice(2)) {
   const command = args.shift(), flags = new Map();
   for (let i = 0; i < args.length; i++) {
     if (["--confirm-local-storage", "--confirm-bootstrap"].includes(args[i])) flags.set(args[i], true);
-    else if (["--db", "--port", "--config"].includes(args[i]) && args[i + 1] && !args[i + 1].startsWith("--")) flags.set(args[i], args[++i]);
+    else if (["--db", "--port", "--config", "--lightroom-catalog-root", "--windows-update-release-root"].includes(args[i]) && args[i + 1] && !args[i + 1].startsWith("--")) flags.set(args[i], args[++i]);
     else throw new Error("Unbekanntes oder unvollständiges Argument.");
   }
   if (!["bootstrap", "serve"].includes(command) || !flags.has("--db") || !flags.has("--confirm-local-storage")) {
     throw new Error("Aufruf: cli.mjs bootstrap|serve --db <lokale SQLite-Datei> --confirm-local-storage [--confirm-bootstrap|--port <Port>].");
   }
-  const store = createSharedProjectStore({ filename: flags.get("--db"), localStorageConfirmed: true });
+  if (command !== "serve" && flags.has("--lightroom-catalog-root")) throw new Error("Der Lightroom-Übergabeordner gehört zum Dienststart.");
+  if (command !== "serve" && flags.has("--windows-update-release-root")) throw new Error("Der Windows-Updateordner gehört zum Dienststart.");
+  const store = createSharedProjectStore({ filename: flags.get("--db"), localStorageConfirmed: true, lightroomCatalogRoot: flags.get("--lightroom-catalog-root") });
   if (command === "bootstrap") {
     try {
       if (!flags.has("--confirm-bootstrap") || process.stdin.isTTY) throw new Error("Bootstrap benötigt --confirm-bootstrap und explizite JSON-Eingabe über stdin; keine Standardzugänge.");
@@ -37,11 +39,13 @@ export async function main(args = process.argv.slice(2)) {
       if (!path.isAbsolute(filename) || fs.lstatSync(filename).isSymbolicLink() || fs.statSync(filename).size > 10000) throw new Error("Unzulässige Dienstkonfiguration.");
       config = JSON.parse(fs.readFileSync(filename, "utf8"));
       if (!config || typeof config !== "object" || Array.isArray(config)
-        || Object.keys(config).some((key) => !["host", "port", "allowNetwork", "allowedHosts", "allowedOrigins"].includes(key))) {
+        || Object.keys(config).some((key) => !["host", "port", "allowNetwork", "allowedHosts", "allowedOrigins", "minimumEditorProtocol"].includes(key))) {
         throw new Error("Unzulässige Dienstkonfiguration.");
       }
     }
-    adapter = createSharedProjectHttp({ ...config, store, port: flags.has("--port") ? Number(flags.get("--port")) : config.port ?? 4317 });
+    adapter = createSharedProjectHttp({ ...config, store,
+      windowsUpdateReleaseRoot: flags.get("--windows-update-release-root") ?? process.env.FN_PROJECT_WINDOWS_UPDATE_ROOT,
+      port: flags.has("--port") ? Number(flags.get("--port")) : config.port ?? 4317 });
     process.stdout.write(`${JSON.stringify({ listening: await adapter.listen(), externalPublication: false })}\n`);
   }
   catch (error) { store.close(); throw error; }

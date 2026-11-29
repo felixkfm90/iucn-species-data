@@ -284,15 +284,73 @@ test("Gemeinsamer Kopfstatus behauptet bei Offlinebetrieb, fehlendem Zugang oder
   const controller = createController({ state, elements, filterSpecies: () => [] });
   for (const [status, text] of [[null, /Projektverbindung/], [{ available: false }, /Projektverbindung/],
     [{ connection: "offline" }, /offline/], [{ connection: "online", pending: 2 }, /Abgleich offen/],
+    [{ connection: "online", readOnlySession: true }, /Sitzung nur lesend/],
     [{ connection: "online", conflicts: 1 }, /Konflikt/]]) {
     state.workspaceStatus = status; controller.renderDatabaseStatus();
     assert.match(elements.pipelineStatus.textContent, text); assert.doesNotMatch(elements.databaseStatus.className, /current/);
   }
+  state.workspaceStatus = { connection: "online", readOnlySession: true, readerAccount: true };
+  controller.renderDatabaseStatus();
+  assert.match(elements.pipelineStatus.textContent, /Intern freigegebene Arten/);
+  assert.doesNotMatch(elements.databaseStatus.title, /Erneut anmelden/);
+  state.workspaceStatus = { connection: "offline", editorUpdateRequired: true, pending: 2 };
+  controller.renderDatabaseStatus();
+  assert.equal(elements.pipelineStatus.textContent, "Arten-Explorer aktualisieren");
+  assert.match(elements.databaseStatus.title, /gespeicherte Entwürfe erhalten/);
+  assert.doesNotMatch(elements.databaseStatus.title, /anmelden/i);
+  assert.match(elements.databaseStatus.className, /review/);
   state.workspaceStatus = { connection: "online", pending: 0, conflicts: 0 };
-  controller.renderDatabaseStatus(); assert.match(elements.pipelineStatus.textContent, /Bestand geladen/);
+  controller.renderDatabaseStatus(); assert.equal(elements.pipelineStatus.textContent, "Artbestand geladen");
   state.dataLoadError = "Datei unlesbar"; controller.renderDatabaseStatus();
   assert.match(elements.databaseStatus.className, /failed/); assert.equal(elements.validationIssueNotice.hidden, false);
   assert.doesNotMatch(elements.pipelineStatus.textContent, /geladen|aktuell/);
+});
+
+test("Gemeinsame offene Änderungen erhalten die Prüfaktion auch nach einem fehlgeschlagenen lokalen Auftrag", () => {
+  const online = { connection: "online", pending: 2, permissions: { canEdit: true } };
+  const state = { workspace: "shared-project", editMode: true, workspaceStatus: online,
+    pipelineStatusSnapshot: { status: "failed" }, backupStatusSnapshot: { status: "failed" } };
+  const elements = createElements(), button = elements.databaseTransferButton, label = new FakeElement("span");
+  button.nodes.set("[data-database-action-label]", label);
+  const controller = createController({ state, elements, filterSpecies: () => [] });
+  controller.renderDatabaseStatus();
+  assert.equal(button.hidden, false);
+  assert.equal(label.textContent, "Abgleich offen");
+  assert.equal(button.attributes["aria-controls"], "inspection-dialog");
+  assert.equal(button.classList.contains("review"), true);
+  assert.match(button.title, /2 lokale Änderung/);
+  state.workspaceStatus = { ...online, conflicts: 1 };
+  controller.renderDatabaseStatus();
+  assert.match(label.textContent, /Konflikt/);
+  state.workspaceStatus = { ...online, connection: "offline" };
+  controller.renderDatabaseStatus();
+  assert.equal(button.hidden, true);
+  assert.match(elements.pipelineStatus.textContent, /offline/);
+  state.workspace = "local";
+  state.pipelineStatusSnapshot = state.backupStatusSnapshot = null;
+  controller.renderDatabaseStatus("outdated");
+  assert.equal(button.hidden, false);
+  assert.equal(label.textContent, "Änderungen offen");
+  assert.equal(button.attributes["aria-controls"], "pipeline-dialog");
+  assert.equal(button.classList.contains("review"), false);
+});
+
+test("Nur eine lesend erneuerte Schreibsitzung bietet die Anmeldung direkt im Kopf an", () => {
+  const status = { connection: "online", readOnlySession: true, readerAccount: false };
+  const state = { workspace: "shared-project", editMode: false, workspaceStatus: status };
+  const elements = createElements(), button = elements.databaseTransferButton, label = new FakeElement("span");
+  button.nodes.set("[data-database-action-label]", label);
+  const controller = createController({ state, elements, filterSpecies: () => [] });
+  controller.renderDatabaseStatus();
+  assert.equal(button.hidden, false);
+  assert.equal(label.textContent, "Erneut anmelden");
+  assert.equal(button.attributes["aria-controls"], "shared-project-dialog");
+  assert.match(button.attributes["aria-label"], /Sitzung nur lesend/);
+  for (const change of [{ readerAccount: true }, { connection: "offline" }, { editorUpdateRequired: true }, { readOnlySession: false }]) {
+    state.workspaceStatus = { ...status, ...change };
+    controller.renderDatabaseStatus();
+    assert.equal(button.hidden, true);
+  }
 });
 
 test("Gemeinsame Versionskonflikte bleiben sichtbar, ohne einen beschädigten Dateibestand zu behaupten", () => {
@@ -624,7 +682,7 @@ test("W markiert ausschließlich bestätigt fehlende FN-Artseiten und erhält vo
   const [flag] = h.flags("newbird");
   assert.ok(flag, "Eine bestätigte fehlende öffentliche Artseite bekommt W");
   assert.equal(flag.className, "flag website");
-  assert.equal(flag.title, "Art noch nicht auf der FN-Website veröffentlicht");
+  assert.equal(flag.title, "Öffentliche FN-Artseite noch nicht bestätigt");
   assert.equal(flag.attributes.role, "img");
   assert.equal(flag.attributes["aria-label"], flag.title);
   const allFlags = h.elements.speciesList.children[1].querySelector(".species-item-flags").children;

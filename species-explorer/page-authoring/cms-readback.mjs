@@ -1,7 +1,9 @@
 import { isProxy } from 'node:util/types';
 import { PageAuthoringError,identifier,text,escapeHtml } from './contract.mjs';
-import { normalizeBlocks,normalizeDocument,normalizeSpeciesSnapshot,normalizeAssetMetadata,editableDocument,emptySectionHash,hasContent,NORMAL_ASSET_FILES } from './model.mjs';
+import { normalizeBlocks,normalizeDocument,normalizeSpeciesSnapshot,normalizeAssetMetadata,editableDocument,emptySectionHash,hasContent,NORMAL_ASSET_FILES,
+  bindPagePresentation,pageOverviewMarker,pageAuthoringTargetPath,HERO_FOCUS_TOLERANCE } from './model.mjs';
 import { getPageTemplate } from './templates.mjs';
+import { includePageSection } from './compose.mjs';
 import { canonicalJson,digest } from '../shared-project/security.mjs';
 
 const MiB=1024*1024,MAX_IMAGES=200,MAX_BLOCKS=1000;
@@ -56,7 +58,7 @@ function ast(raw) {const normalized=lines(raw),checked=model(()=>normalizeBlocks
 function document(raw) {
   const value=pure(raw,2*MiB,200000);
   return model(()=>{
-    exact(value,DOC_KEYS);invalid(value.schemaVersion===1&&value.species?.slug===value.slug);
+    exact(value,Object.hasOwn(value,'presentation')?[...DOC_KEYS,'presentation']:DOC_KEYS);invalid(value.schemaVersion===1&&value.species?.slug===value.slug);
     const projectId=Object.values(value.species.normalAssets).find(Boolean)?.projectId||value.images[0]?.asset?.projectId||'unbound-project';
     const species=normalizeSpeciesSnapshot(value.species,projectId,value.slug),normalized=normalizeDocument(editableDocument(value),{species,previous:value});
     normalized.images=value.images.map((image,index)=>{exact(image,['id','assetId','alt','caption','decorative','asset']);const asset=normalizeAssetMetadata(image.asset,projectId);
@@ -83,6 +85,7 @@ function reconstruct(value) {
   const code=(text,module)=>push({type:'code',code:text,executeInPreview:false,module},{type:'code',code:lf(text)});
   heading(3,value.title);if(hasContent(value.introduction))rich(value.introduction);
   for(const section of value.sections) {
+    if(!includePageSection(template,section))continue;
     heading(4,section.title,section.id);
     if(section.kind==='general-module')code(template.speciesCode,'existing-fn-species');
     if(hasContent(section.blocks))rich(section.blocks,section.id);
@@ -93,10 +96,11 @@ function reconstruct(value) {
     alt:image.alt,caption:image.caption,decorative:image.decorative,order,attribution:image.asset.attribution}))},
   {type:'gallery',items:value.images.map(image=>({alt:lf(image.alt),caption:lf(image.caption),decorative:image.decorative,attribution:lf(image.asset.attribution)}))});
   for(const item of value.sources)source(item);
-  const path=`${value.parentPath}/${value.slug}`,base=`https://felixkfm90.github.io/iucn-species-data/species-assets/${encodeURIComponent(value.species.assetName)}`;
+  const path=pageAuthoringTargetPath(value),base=`https://felixkfm90.github.io/iucn-species-data/species-assets/${encodeURIComponent(value.species.assetName)}`;
   return {structure:{schemaVersion:1,templateId:template.id,templateHash:template.templateHash,title:value.title,path,siteShell:template.siteShell,runtimeScripts:template.runtimeScripts,
     normalAssets:Object.fromEntries(Object.entries(NORMAL_ASSET_FILES).map(([role,file])=>[role,`${base}/${file}`])),normalAssetBindings:value.species.normalAssets,
-    slots,intendedCmsState:'unpublished',publish:false},expected:{schemaVersion:1,path,title:lf(value.title),blocks}};
+    slots,intendedCmsState:'unpublished',publish:false,...(value.presentation&&{presentation:bindPagePresentation(value)})},
+    expected:{schemaVersion:1,path,title:lf(value.title),blocks}};
 }
 function visibleBlocks(raw,observation=false) {
   invalid(Array.isArray(raw)&&raw.length<=MAX_BLOCKS);
@@ -120,7 +124,8 @@ export function validateCmsReadbackExpectation(raw) {
   return {schemaVersion:1,path:path(value.path),title:string(value.title,300,false),blocks:visibleBlocks(value.blocks)};
 }
 export function createCmsReadbackExpectation(rawDocument,rawStructure) {
-  const value=document(rawDocument),structure=pure(rawStructure,8*MiB);exact(structure,STRUCTURE_KEYS);
+  const value=document(rawDocument),structure=pure(rawStructure,8*MiB);
+  exact(structure,value.presentation?[...STRUCTURE_KEYS,'presentation']:STRUCTURE_KEYS);
   const expected=reconstruct(value);match(equal(lines(structure),lines(expected.structure)));return validateCmsReadbackExpectation(expected.expected);
 }
 
@@ -129,7 +134,10 @@ export function verifyCmsReadbackProof(raw) {
   invalid(raw&&typeof raw==='object'&&!isProxy(raw)&&Object.getPrototypeOf(raw)===Object.prototype);
   const descriptors=Object.getOwnPropertyDescriptors(raw);invalid(Reflect.ownKeys(descriptors).length===5&&['document','structure','expected','observation','mediaBindings'].every(key=>descriptors[key]?.enumerable&&Object.hasOwn(descriptors[key],'value')));
   const value=document(raw.document),actual=createCmsReadbackExpectation(value,raw.structure),expected=validateCmsReadbackExpectation(raw.expected);match(equal(expected,actual));
-  const input=pure(raw.observation,4*MiB);exact(input,['schemaVersion','observationId','page','blocks']);exact(input.page,['id','path','title','enabled','saved','reopened']);
+  const hero = value.presentation?.hero, overview = value.presentation?.overview;
+  const input=pure(raw.observation,4*MiB);
+  exact(input,['schemaVersion','observationId','page','blocks',...(hero?['hero']:[]),...(overview?['overview']:[])]);
+  exact(input.page,['id','path','title','enabled','saved','reopened']);
   invalid(input.schemaVersion===1&&['enabled','saved','reopened'].every(key=>typeof input.page[key]==='boolean'));
   const observation={schemaVersion:1,observationId:id(input.observationId),page:{id:id(input.page.id),path:observedPath(input.page.path),title:string(input.page.title,300,false),
     enabled:input.page.enabled,saved:input.page.saved,reopened:input.page.reopened},blocks:visibleBlocks(input.blocks,true)};
@@ -144,5 +152,19 @@ export function verifyCmsReadbackProof(raw) {
       &&item.bytes===image.asset.bytes&&item.mimeType===image.asset.mimeType&&position.cmsItemId===item.cmsItemId&&position.cmsAssetId===item.cmsAssetId&&!items.has(item.cmsItemId));
     items.add(item.cmsItemId);const physical=json([item.sha256,item.bytes,item.mimeType]),prior=assets.get(item.cmsAssetId);match(prior===undefined||prior===physical);assets.set(item.cmsAssetId,physical);
   });
+  if(hero) {
+    const seen = input.hero;
+    exact(seen,['cmsAssetId','x','y']);
+    const inBounds = position => Number.isFinite(position) && position >= 0 && position <= 1;
+    invalid(inBounds(seen.x) && inBounds(seen.y));
+    const tolerance = HERO_FOCUS_TOLERANCE + Number.EPSILON;
+    match(seen.cmsAssetId === bindings.find(binding => binding.usageId === hero.imageId)?.cmsAssetId
+      && Math.abs(seen.x-hero.x) <= tolerance && Math.abs(seen.y-hero.y) <= tolerance);
+    observation.hero = seen;
+  }
+  if(overview) {
+    match(equal(input.overview,pageOverviewMarker(raw.structure)));
+    observation.overview = input.overview;
+  }
   return {observationHash:digest(json(observation)),mediaBindingsHash:digest(json(bindings))};
 }

@@ -58,19 +58,31 @@ test("private image usages retain their own captions and only approved exact byt
   const asset = Object.fromEntries(["id", "projectId", "sha256", "bytes", "mimeType", "attribution"].map(key => [key, ready[key]]));
   const document = structuredClone(source.pageObject.data.document);
   document.images = ["first", "second"].map((usage, index) => ({ id: usage, assetId: id, asset: { ...asset }, alt: `Motiv ${index}`, caption: `Beschriftung ${index}`, decorative: false }));
+  const overview = "Erster Absatz der Regionskachel.\n\nZweiter Absatz der Regionskachel.";
+  document.presentation = { hero: null, overview: { imageId: "first", x: 0.5, y: 0.5, text: overview.replaceAll("\n", "\r\n") } };
   const data = encodePageAuthoringDraft({ id: source.pageObject.data.pageId, revision: fingerprint("reader-image-page"), document });
   source.pageObject = store.submitChange(a.token, { kind: "page", id: source.pageObject.id, changeId: "reader-image-source", baseRevision: source.pageObject.revision, data }).object;
   const current = adopt(source);
   const reader = await store.login({ username: a.user.username, password: source.f.password, scope: "read" });
   assert.equal(store.readerCatalog(reader.token).species.length, 0);
   assert.throws(() => store.readImageMedia(reader.token, id), denied("image_media_not_found"));
+  assert.equal(store.previewReaderApproval(a.token, current.id, { expectedRevision: current.revision }).readerSpecies.overviewText, overview);
   approveReader(source, current);
   const result = store.readerCatalog(reader.token).species[0];
+  assert.equal(result.overviewText, overview);
+  assert.equal((await api(source, "/api/v2/catalog/page", { token: reader.token })).value.species[0].overviewText, overview);
   assert.deepEqual(result.media.gallery.map(image => image.id), ["first", "second"]);
   assert.deepEqual(result.media.gallery.map(image => image.caption), ["Beschriftung 0", "Beschriftung 1"]);
   assert.equal(result.media.gallery[0].asset.kind, "project-image");
   assert.equal(result.media.gallery[0].asset.id, result.media.gallery[1].asset.id);
   assert.deepEqual(store.readImageMedia(reader.token, id).bytes, bytes);
+  document.presentation.overview.text = "Spätere, noch nicht freigegebene Änderung.";
+  const laterData = encodePageAuthoringDraft({ id: source.pageObject.data.pageId, revision: fingerprint("reader-image-page-later"), document });
+  source.pageObject = store.submitChange(a.token, { kind: "page", id: source.pageObject.id, changeId: "reader-image-source-later",
+    baseRevision: source.pageObject.revision, data: laterData }).object;
+  source.speciesObject = current;
+  adopt(source, "reader-editorial-adoption-later");
+  assert.equal(store.readerCatalog(reader.token).species[0].overviewText, overview);
 }));
 
 test("known requested normal files need real availability before reader2 release, without inventing public URLs", () => scoped(async source => {

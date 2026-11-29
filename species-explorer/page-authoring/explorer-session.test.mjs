@@ -77,7 +77,7 @@ function fixture(t,{injectedRepository=false,ownAuthorities=true,authoritiesOver
 const failure=code=>error=>error.code===code;
 
 test('cached snapshot and templates expose no editor drafts to logged-out or read-only sessions and perform no network refresh',async t=>{
-  const f=fixture(t);let status=await f.session.snapshot();assert.equal(status.available,true);assert.equal(status.templates.length,2);
+  const f=fixture(t);let status=await f.session.snapshot();assert.equal(status.available,true);assert.equal(status.templates.length,3);
   const created=await f.create();assert.ok(created.draft);
   const before=f.calls.length;status=await f.session.snapshot();assert.equal(status.drafts.length,1);
   assert.ok(!f.calls.slice(before).some(call=>['refresh','capabilities','readImage','downloadImage'].includes(call)));
@@ -96,7 +96,7 @@ test('real default authorities and target-free workspace compose without a place
     filename:path.join(local.directory,'default-session.sqlite'),localStorageConfirmed:true,repoRoot:local.directory,
     factories:{createWorkspace(options){calls++;assert.equal(options.targetAuthority,null);assert.equal(typeof options.speciesAuthority.snapshot,'function');
       assert.equal(typeof options.mediaFacade.read,'function');return createExplorerPageWorkspace(options);}}});
-  try{const status=await session.snapshot();assert.equal(status.available,false);assert.equal(status.templates.length,2);assert.equal(calls,1);}
+  try{const status=await session.snapshot();assert.equal(status.available,false);assert.equal(status.templates.length,3);assert.equal(calls,1);}
   finally{await session.close();}
 });
 
@@ -244,7 +244,11 @@ test('session close waits for an accepted AI image read and rejects later intern
 });
 
 test('reader and bound CMS routes accept explicit POST only and retain the exact route draft identity',()=>{
-  for(const action of ['reader-preview','reader-adopt','begin-cms-attempt','create-unpublished-page','recheck-squarespace-save']) {
+  for(const action of ['reader-preview','reader-adopt','art-texts-preview','art-texts-apply','begin-cms-attempt','create-unpublished-page','recheck-squarespace-save',
+    'website-update-preview','website-gallery-probe','website-gallery-reorder-apply','website-gallery-reorder-recheck',
+    'website-gallery-append-apply','website-gallery-append-recheck',
+    'website-text-update-approve','website-text-update-apply','website-text-update-recheck',
+    'website-text-rollback-preview','website-text-rollback-approve']) {
     const pathname=`/api/page-authoring/drafts/page-a/${action}`;
     assert.deepEqual(matchPageAuthoringRoute('POST',pathname),{name:'page-authoring',action,id:'page-a'});
     for(const method of ['GET','HEAD','DELETE'])assert.equal(matchPageAuthoringRoute(method,pathname),null);
@@ -252,6 +256,99 @@ test('reader and bound CMS routes accept explicit POST only and retain the exact
     assert.equal(matchPageAuthoringRoute('POST',`/api/page-authoring/images/image-${randomUUID()}/${action}`),null);
   }
   assert.deepEqual(matchPageAuthoringRoute('HEAD','/api/page-authoring/drafts/page-a'),{name:'page-authoring',action:'get',id:'page-a'});
+});
+
+test('the existing website update preview accepts only the routed draft, personal scope and saved revisions', async t => {
+  const received = [];
+  const f = fixture(t, { factories: { createWorkspace(options) {
+    const workspace = createExplorerPageWorkspace(options);
+    return { ...workspace, websiteUpdatePreview(input) { received.push(input); return { changes: [] }; } };
+  } } });
+  const sourceScope = (await f.session.snapshot()).sourceScope;
+  const payload = { sourceScope, expectedRevision: sha256('saved-page'), expectedBindingRevision: sha256('saved-link') };
+  const request = { action: 'website-update-preview', id: 'page-a', payload, searchParams: new URLSearchParams() };
+  assert.deepEqual(await f.session.operation(request), { changes: [] });
+  for (const claim of [{ url: 'https://example.org/fixture' }, { draftId: 'other' }, { confirmed: true }, { text: 'renderer content' }]) {
+    await assert.rejects(f.session.operation({ ...request, payload: { ...payload, ...claim } }), failure('invalid_fields'));
+  }
+  await assert.rejects(f.session.operation({ ...request, searchParams: new URLSearchParams({ scope: sourceScope }) }), failure('invalid_scope'));
+  assert.deepEqual(received, [{ draftId: 'page-a', ...payload }]);
+});
+
+test('the gallery editor probe accepts the saved comparison bindings and no renderer target', async t => {
+  const received = [];
+  const f = fixture(t, { factories: { createWorkspace(options) {
+    return { ...createExplorerPageWorkspace(options), websiteGalleryProbe(input) { received.push(input); return { imageCount: 2 }; } };
+  } } });
+  const { sourceScope } = await f.session.snapshot();
+  const payload = { sourceScope, expectedRevision: sha256('saved-page'), expectedBindingRevision: sha256('saved-link'),
+    expectedGalleryFingerprint: sha256('gallery') };
+  const request = { action: 'website-gallery-probe', id: 'page-a', payload };
+  assert.deepEqual(await f.session.operation(request), { imageCount: 2 });
+  for (const extra of [{ url: 'https://example.test/' }, { sectionId: 'foreign' }, { items: [] }, { draftId: 'other' }]) {
+    await assert.rejects(f.session.operation({ ...request, payload: { ...payload, ...extra } }), failure('invalid_fields'));
+  }
+  await assert.rejects(f.session.operation({ ...request, searchParams: new URLSearchParams({ scope: sourceScope }) }), failure('invalid_scope'));
+  assert.deepEqual(received, [{ ...payload, draftId: 'page-a' }]);
+});
+
+test('gallery order routes pass only the bound comparison token or retained dispatch identity', async t => {
+  const received=[];
+  const f=fixture(t,{factories:{createWorkspace(options){
+    return {...createExplorerPageWorkspace(options),applyWebsiteGalleryReorder(input){received.push(input);return {state:'check-required'};},
+      recheckWebsiteGalleryReorder(input){received.push(input);return {state:'published'};},
+      applyWebsiteGalleryAppend(input){received.push(input);return {state:'check-required'};},
+      recheckWebsiteGalleryAppend(input){received.push(input);return {state:'published'};}};
+  }}});
+  const {sourceScope}=await f.session.snapshot(),id='page-a',token=randomUUID(),dispatchId=randomUUID();
+  const apply={action:'website-gallery-reorder-apply',id,payload:{sourceScope,token,confirmed:true}};
+  const recheck={action:'website-gallery-reorder-recheck',id,payload:{sourceScope,dispatchId}};
+  const cases=[[apply,'check-required'],[recheck,'published'],[{...apply,action:'website-gallery-append-apply'},'check-required'],
+    [{...recheck,action:'website-gallery-append-recheck'},'published']];
+  for(const [request,state] of cases) {
+    assert.deepEqual(await f.session.operation(request),{state});
+    await assert.rejects(f.session.operation({...request,payload:{...request.payload,order:['browser-provided']}}),failure('invalid_fields'));
+    await assert.rejects(f.session.operation({...request,searchParams:new URLSearchParams({scope:sourceScope})}),failure('invalid_scope'));
+  }
+  assert.deepEqual(received,cases.map(([request])=>({draftId:id,...request.payload})));
+});
+
+test('the website text approval route accepts only the server token and selected rubric IDs', async t => {
+  const received = [];
+  const f = fixture(t, { factories: { createWorkspace(options) {
+    return { ...createExplorerPageWorkspace(options), websiteTextUpdateApprove(input) { received.push(input); return { approvalId: 'test' }; } };
+  } } });
+  const sourceScope = (await f.session.snapshot()).sourceScope;
+  const payload = { sourceScope, token: 'website-text-review', rubricIds: ['appearance'], confirmed: true };
+  const request = { action: 'website-text-update-approve', id: 'page-a', payload };
+  assert.deepEqual(await f.session.operation(request), { approvalId: 'test' });
+  for (const extra of [{ url: 'https://example.org' }, { text: 'renderer content' }, { plan: {} }, { draftId: 'other' }]) {
+    await assert.rejects(f.session.operation({ ...request, payload: { ...payload, ...extra } }), failure('invalid_fields'));
+  }
+  await assert.rejects(f.session.operation({ ...request, searchParams: new URLSearchParams({ scope: sourceScope }) }), failure('invalid_scope'));
+  await assert.rejects(f.session.operation({ ...request, action: 'resolve-approved-website-text-update' }), failure('invalid_action'));
+  assert.deepEqual(received, [{ draftId: 'page-a', ...payload }]);
+});
+
+test('website rollback routes accept only saved dispatch and review bindings', async t => {
+  const received=[];
+  const f=fixture(t,{factories:{createWorkspace(options){
+    const workspace=createExplorerPageWorkspace(options);
+    return {...workspace,websiteTextRollbackPreview(input){received.push(input);return {preview:true};},
+      websiteTextRollbackApprove(input){received.push(input);return {saved:true};}};
+  }}});
+  const {sourceScope}=await f.session.snapshot(),draftId='page-a',dispatchId=randomUUID();
+  const preview={action:'website-text-rollback-preview',id:draftId,payload:{sourceScope,dispatchId,
+    expectedRevision:sha256('page'),expectedBindingRevision:sha256('link')}};
+  const approve={action:'website-text-rollback-approve',id:draftId,payload:{sourceScope,dispatchId,token:'rollback-review',confirmed:true}};
+  for(const request of [preview,approve]) {
+    for(const claim of [{plan:{}},{text:'foreign text'},{targetUrl:'https://example.org'},{draftId:'page-b'}])
+      await assert.rejects(f.session.operation({...request,payload:{...request.payload,...claim}}),failure('invalid_fields'));
+    await assert.rejects(f.session.operation({...request,searchParams:new URLSearchParams({scope:sourceScope})}),failure('invalid_scope'));
+  }
+  assert.deepEqual(await f.session.operation(preview),{preview:true});
+  assert.deepEqual(await f.session.operation(approve),{saved:true});
+  assert.deepEqual(received,[{...preview.payload,draftId},{...approve.payload,draftId}]);
 });
 
 test('the Squarespace recheck route passes only the saved personal attempt identifiers', async t => {
@@ -282,13 +379,16 @@ test('session reader dispatch passes strict saved-source bindings to the existin
   assert.deepEqual(received[0],{action:'preview',input:{draftId:'page-a',sourceScope,expectedRevision,expectedBindingRevision}});
   assert.deepEqual(await f.session.operation({action:'reader-adopt',id:'page-a',payload:{sourceScope,token:preview.token}}),queued);
   assert.deepEqual(received[1],{action:'adopt',input:{draftId:'page-a',sourceScope,token:preview.token}});
+  const rubricChoices={appearance:'use-page',observation:'keep-current'};
+  assert.deepEqual(await f.session.operation({action:'reader-adopt',id:'page-a',payload:{sourceScope,token:preview.token,rubricChoices}}),queued);
+  assert.deepEqual(received[2],{action:'adopt',input:{draftId:'page-a',sourceScope,token:preview.token,rubricChoices}});
   for(const action of ['reader-preview','reader-adopt']) {
     const payload=action==='reader-preview'?{sourceScope,expectedRevision,expectedBindingRevision}:{sourceScope,token:preview.token};
     await assert.rejects(f.session.operation({action,id:'page-a',payload:{...payload,data:{editorial:'renderer claim'}}}),failure('invalid_fields'));
     await assert.rejects(f.session.operation({action,id:'page-a',payload:{...payload,draftId:'another-page'}}),failure('draft_identity_changed'));
     await assert.rejects(f.session.operation({action,id:'page-a',payload,searchParams:new URLSearchParams({scope:sourceScope})}),failure('invalid_scope'));
   }
-  assert.equal(received.length,2);assert.ok(!f.calls.some(call=>['sync','createObject','editExistingObject'].includes(call)));
+  assert.equal(received.length,3);assert.ok(!f.calls.some(call=>['sync','createObject','editExistingObject'].includes(call)));
 });
 
 test('session reader actions enforce actual offline, readonly-session and effective project permission barriers before a client stage',async t=>{

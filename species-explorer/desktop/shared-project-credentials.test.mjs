@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { tmpdir, assertTestTempPath } from "../../scripts/test-temp.mjs";
-import { createSharedProjectCredentialStore, SharedProjectCredentialError } from "./shared-project-credentials.mjs";
+import { createLightroomRecoveryStore, createSharedProjectCredentialStore, SharedProjectCredentialError } from "./shared-project-credentials.mjs";
 
 const digest = key => createHash("sha256").update(key).digest("hex");
 const credentials = (token = "fixture-session-token") => ({ baseUrl: "https://project.example.invalid", projectId: "fixture-project", userId: "fixture-person",
@@ -193,5 +193,52 @@ test("native key rotation re-encrypts atomically using the actual async result s
 test("a plaintext-returning fake is rejected rather than written as encryption", () => scoped(async ({ directory, safeStorage }) => {
   const store = createSharedProjectCredentialStore({ directory, safeStorage: { ...safeStorage, async encryptStringAsync(value) { return Buffer.from(value); } } });
   await assert.rejects(store.set("key", credentials()), { code: "credential_encryption_failed" });
+  assert.equal(await fs.stat(directory).catch(() => null), null);
+}));
+
+test("Lightroom recovery stays encrypted and survives deletion of the ordinary credentials", () => scoped(async ({ root, safeStorage, store }) => {
+  const directory = path.join(root, "profile", "lightroom-recovery");
+  const options = { directory, safeStorage };
+  const recovery = createLightroomRecoveryStore(options), key = "fixture-assignment";
+  const value = randomBytes(32).toString("hex");
+  assert.equal(await recovery.get(key), null);
+  await store.set(key, credentials());
+  await recovery.set(key, value);
+  await store.delete(key);
+  assert.equal(await store.get(key), null);
+  const names = await fs.readdir(directory);
+  assert.deepEqual(names, [`${digest(`fn-lightroom-recovery\0${key}`)}.bin`]);
+  assert.equal((await fs.readFile(path.join(directory, names[0]))).includes(Buffer.from(value)), false);
+  const reopened = createLightroomRecoveryStore(options);
+  assert.equal(await reopened.get(key), value);
+  await reopened.delete(key);
+  assert.equal(await recovery.get(key), null);
+}));
+
+test("Lightroom recovery and normal credentials cannot be replayed across keys or storage formats", () => scoped(async ({ directory, safeStorage, store, file }) => {
+  const recovery = createLightroomRecoveryStore({ directory, safeStorage });
+  const recoveryPath = key => path.join(directory, `${digest(`fn-lightroom-recovery\0${key}`)}.bin`);
+  const value = randomBytes(32).toString("hex");
+  await recovery.set("one", value);
+  await store.set("one", credentials());
+  assert.equal((await store.get("one")).sessionToken, credentials().sessionToken);
+  assert.equal(await recovery.get("one"), value);
+  await fs.copyFile(recoveryPath("one"), recoveryPath("two"));
+  await assert.rejects(recovery.get("two"), { code: "credential_invalid_value" });
+  await fs.copyFile(recoveryPath("one"), file("two"));
+  await assert.rejects(store.get("two"), { code: "credential_invalid_value" });
+  await fs.copyFile(file("one"), recoveryPath("two"));
+  await assert.rejects(recovery.get("two"), { code: "credential_invalid_value" });
+}));
+
+test("Lightroom recovery refuses malformed or unencrypted proof storage", () => scoped(async ({ root, safeStorage }) => {
+  const directory = path.join(root, "profile", "lightroom-recovery");
+  const recovery = createLightroomRecoveryStore({ directory, safeStorage });
+  const value = randomBytes(32).toString("hex");
+  for (const invalid of [value.toUpperCase(), value.slice(1), { value }, new Uint8Array(32)]) {
+    await assert.rejects(recovery.set("fixture", invalid), { code: "credential_invalid_value" });
+  }
+  safeStorage.setAvailable(false);
+  await assert.rejects(recovery.set("fixture", value), { code: "credential_encryption_unavailable" });
   assert.equal(await fs.stat(directory).catch(() => null), null);
 }));

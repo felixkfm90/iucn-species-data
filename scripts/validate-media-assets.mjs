@@ -5,6 +5,7 @@ import { inspectMp3Buffer } from "./audio-format.mjs";
 import { IMAGE_DECODE_LIMITS, validateImageDecode } from "./image-validation.mjs";
 import { inspectJpeg, inspectPng, inspectWebp } from "./image-header.mjs";
 import { createHash } from "node:crypto";
+import { PUBLIC_SPECIES_ALIASES_FILE, validatePublicSpeciesAliases } from "../species-explorer/species-content/public-identity.mjs";
 
 const modulePath = fileURLToPath(import.meta.url);
 const isCli = path.resolve(process.argv[1] || "") === modulePath;
@@ -64,6 +65,16 @@ export async function validateRepositoryMedia(repoRoot = process.cwd(), { decode
   const expectedSafeNames = new Set();
   const results = [];
   const errors = [];
+  const aliasPath = path.join(repoRoot, PUBLIC_SPECIES_ALIASES_FILE);
+  let retained = {};
+  try {
+    const stat = fs.lstatSync(aliasPath, { throwIfNoEntry: false });
+    if (!stat) remember(aliasPath, null);
+    else {
+      if (!stat.isFile() || stat.size > 4 * MIB) throw new Error("Die Datei ist nicht regulär oder zu groß.");
+      retained = validatePublicSpeciesAliases(readBoundJson(aliasPath)).media ?? {};
+    }
+  } catch (error) { errors.push(`${PUBLIC_SPECIES_ALIASES_FILE}: ${error.message}`); }
 
   for (const species of speciesList) {
     const germanName = String(species?.german || "").trim();
@@ -121,9 +132,40 @@ export async function validateRepositoryMedia(repoRoot = process.cwd(), { decode
   }
 
   const assetRoot = path.join(repoRoot, "species-assets");
+  for (const [folder, binding] of Object.entries(retained)) {
+    const directory = path.join(assetRoot, folder);
+    if (!expectedSafeNames.has(binding.folder) || [...expectedSafeNames].some(name => name.toLowerCase() === folder.toLowerCase())) {
+      errors.push(`species-assets/${folder}: Früherer Ordner ist nicht eindeutig an eine aktive Artmedienablage gebunden.`);
+      continue;
+    }
+    if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+      errors.push(`species-assets/${folder}: Gebundener früherer Medienordner fehlt oder ist eine Verknüpfung.`);
+      continue;
+    }
+    const entries = fs.readdirSync(directory, { withFileTypes: true });
+    if (entries.length !== Object.keys(binding.files).length || entries.some(entry => !entry.isFile() || !Object.hasOwn(binding.files, entry.name))) {
+      errors.push(`species-assets/${folder}: Frühere Medienablage weicht von ihrer Dateiliste ab.`);
+      continue;
+    }
+    validateDirectorySize(directory, folder, MEDIA_LIMITS.speciesPackage, errors);
+    for (const [name, evidence] of Object.entries(binding.files)) {
+      const file = path.join(directory, name), stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size !== evidence.bytes || createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== evidence.sha256) {
+        errors.push(`${relative(file)}: Frühere Artdatei stimmt nicht mit ihrer geprüften Größe oder Prüfsumme überein.`);
+        continue;
+      }
+      if (name === "sound.mp3") validateRequiredSound(file, MEDIA_LIMITS.sound, results, errors, remember);
+      else if (name.endsWith(".json")) validateRequiredJson(file, "Artmedien-Metadaten", MEDIA_LIMITS.credits, results, errors, remember);
+      else {
+        const jpg = name === "map.jpg", limit = jpg ? MEDIA_LIMITS.map : name === "portrait.webp" ? MEDIA_LIMITS.portrait : MEDIA_LIMITS.spectrogram;
+        await validateRequiredImage(file, "Frühere Artbilddatei", jpg ? inspectJpeg : inspectWebp, limit, results, errors, repoRoot, remember, decodeImage);
+      }
+      if (checkedInputs.get(file) !== evidence.sha256) errors.push(`${relative(file)}: Frühere Artdatei wurde während der Prüfung geändert.`);
+    }
+  }
   if (fs.existsSync(assetRoot)) {
     for (const entry of fs.readdirSync(assetRoot, { withFileTypes: true })) {
-      if (entry.isDirectory() && !expectedSafeNames.has(entry.name)) {
+      if (entry.isDirectory() && !expectedSafeNames.has(entry.name) && !Object.hasOwn(retained, entry.name)) {
         errors.push(`Verwaister Assetordner: species-assets/${entry.name}`);
       }
     }

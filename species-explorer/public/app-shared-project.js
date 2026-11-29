@@ -1,11 +1,13 @@
 (function initializeSharedProject(global) {
   "use strict";
   const BASE = "/api/shared-project";
-  const ROLE_LABELS = Object.freeze({ admin: "Administration", publisher: "Redaktion mit Freigabe", contributor: "Mitarbeit", reader: "Lesen" });
-  const CONNECTION_LABELS = Object.freeze({ online: "Mit dem gemeinsamen Projekt verbunden", offline: "Offline · geladene Inhalte und lokale Entwürfe bleiben verfügbar",
+  const ROLE_LABELS = Object.freeze({ reader: "Benutzer", contributor: "Mitarbeiter", admin: "Admin", publisher: "Redaktion mit Freigabe" });
+  const CONNECTION_LABELS = Object.freeze({ online: "Mit dem Projekt verbunden", offline: "Offline · geladene Inhalte und lokale Entwürfe bleiben verfügbar",
     disconnected: "Nicht angemeldet", "authentication-required": "Erneute Anmeldung erforderlich", forbidden: "Berechtigung oder volle Anmeldung prüfen", closed: "Verbindung geschlossen" });
+  const EDITOR_UPDATE_REQUIRED = "Für die Bearbeitung im Projekt ist eine neuere Version des Arten-Explorers erforderlich. Gespeicherte Entwürfe bleiben erhalten.";
   const ERROR_LABELS = Object.freeze({ offline: "Der Dienst ist nicht erreichbar. Lokale Änderungen bleiben erhalten.",
     authentication_required: "Bitte erneut anmelden. Lokale Änderungen bleiben erhalten.", forbidden: "Für diese Aktion fehlt die Berechtigung oder eine volle Anmeldung.",
+    editor_update_required: EDITOR_UPDATE_REQUIRED,
     last_admin: "Die letzte aktive Administration muss erhalten bleiben.", user_changed: "Die Benutzerangaben wurden inzwischen geändert. Bitte neu laden.",
     local_object_changed: "Die angezeigte Fassung wurde inzwischen geändert. Deine Eingaben bleiben erhalten; bitte neu vergleichen.",
     object_changed: "Die Serverfassung wurde seit der Anzeige geändert. Bitte neu laden und vergleichen.", pending_review: "Bitte zuerst abgleichen und die bestätigte Fassung prüfen.",
@@ -14,6 +16,7 @@
     password_not_changed: "Das bisherige Passwort oder die Anmeldung muss erneut geprüft werden.", login_throttled: "Zu viele Anmeldeversuche. Bitte später erneut versuchen.",
     unsafe_server: "Bitte eine gültige HTTPS-Adresse des gemeinsamen Dienstes eingeben.", redirect_rejected: "Eine Weiterleitung wurde aus Sicherheitsgründen abgewiesen.",
     credential_store_unavailable: "Die geschützte Anmeldung konnte nicht gespeichert werden. Die Verbindung wurde nicht übernommen.",
+    desktop_renewal_unavailable: "Die dauerhafte Anmeldung ist im geschützten Windows-Explorer verfügbar.",
     pairing_server_required: "Handy-Kopplung benötigt eine neuere Version des Projektdienstes.",
     pairing_unavailable: "Der QR-Code konnte nicht angezeigt werden. Bitte eine neue Einladung erstellen." });
   const copy = (value) => JSON.parse(JSON.stringify(value));
@@ -41,36 +44,54 @@
   }
 
   function setupSharedProject({ fetchJson, confirmAction, createDialogController, canEdit,
-    onProjectState = () => {},
+    onProjectState = () => {}, openSharedProject,
     documentImpl = global.document } = {}) {
+    const dialogElement = documentImpl.querySelector("#shared-project-dialog");
     const controller = createSharedProjectController({
       elements: { sharedProjectRoot: documentImpl.querySelector("#shared-project-root") },
       fetchJson, confirmAction, documentImpl, canEdit,
-      onProjectState: (state) => { importer.setProjectState?.(state); onProjectState(state); },
+      onProjectState: (state) => { importer?.setProjectState?.(state); onProjectState(state); },
+      onConnect: () => importer?.refresh().catch(() => {}),
+      ...(typeof openSharedProject === "function" && { openSharedProject: async () => {
+        if (documentImpl.querySelector("dialog[open]:not(#shared-project-dialog)")) return false;
+        if (!dialog.close("open-shared-workspace")) return false;
+        return openSharedProject();
+      } }),
     });
-    const dialog = createDialogController({ dialog: documentImpl.querySelector("#shared-project-dialog"),
+    let loginTrigger = null;
+    const dialog = createDialogController({ dialog: dialogElement,
       closeButtons: [documentImpl.querySelector("#shared-project-close")],
       beforeClose: () => controller.getState().busy ? false : undefined,
-      afterClose: () => { controller.hidePairing(); documentImpl.querySelector("#app-menu-button")?.focus?.(); },
+      afterClose: () => {
+        controller.hidePairing();
+        const target = loginTrigger && !loginTrigger.hidden ? loginTrigger : documentImpl.querySelector("#app-menu-button");
+        loginTrigger = null;
+        target?.focus?.();
+      },
     });
-    const importer = global.SpeciesExplorerSharedImport.createInitialProjectImportController({
-      root: documentImpl.querySelector("#shared-project-import-root"), fetchJson, confirmAction,
+    const legacyImportRoot = documentImpl.querySelector("#shared-project-import-root");
+    const importer = legacyImportRoot && global.SpeciesExplorerSharedImport.createInitialProjectImportController({
+      root: legacyImportRoot, fetchJson, confirmAction,
       hasUnsavedChanges: () => controller.hasUnsavedChanges(), refreshProject: () => controller.refresh(),
       documentRef: documentImpl, canEdit,
     });
-    documentImpl.querySelector("#shared-project-open").addEventListener("click", () => {
+    function openProjectSettings(trigger = null) {
       const settings = documentImpl.querySelector("#settings-dialog");
       if (settings?.open) { settings.querySelector(".settings-cancel")?.click(); if (settings.open) return; }
-      if (dialog.open()) void (async () => { await controller.open(); await importer.refresh(); })().catch(() => {});
-    });
-    global.addEventListener("pagehide", () => { importer.destroy(); controller.destroy(); }, { once: true });
-    return { controller, importer };
+      if (!dialog.open()) return;
+      loginTrigger = trigger;
+      void (async () => { await controller.open(); await importer?.refresh(); })().catch(() => {});
+    }
+    documentImpl.querySelector("#shared-project-open").addEventListener("click", () => openProjectSettings());
+    global.addEventListener("pagehide", () => { importer?.destroy(); controller.destroy(); }, { once: true });
+    return { controller, importer, openProjectSettings };
   }
 
-  function createSharedProjectController({ elements, api, fetchJson, setStatus = () => {}, confirmAction, onProjectState = () => {}, canEdit: editingAllowed = () => true,
+  function createSharedProjectController({ elements, api, fetchJson, setStatus = () => {}, confirmAction, onProjectState = () => {},
+    onConnect = () => {}, openSharedProject, canEdit: editingAllowed = () => true,
     documentImpl = global.document } = {}) {
     const root = elements?.sharedProjectRoot || elements?.root;
-    if (!root || !documentImpl?.createElement || !api && typeof fetchJson !== "function") throw new TypeError("Gemeinsames Projekt benötigt einen Bereich und die lokale Explorer-API.");
+    if (!root || !documentImpl?.createElement || !api && typeof fetchJson !== "function") throw new TypeError("Projektverbindung benötigt einen Bereich und die lokale Explorer-API.");
     const mutationPermissions = { sync: "canRead", editExisting: "canEdit", create: "canCreate", approve: "canApprove", resolve: "canEdit",
       createUser: "canManageUsers", updateUser: "canManageUsers", issueReadPairing: "canManageDevices", revokeDevice: "canManageDevices", changePassword: "canChangePassword" };
     const readOnlyError = () => Object.assign(new Error("Im Lesemodus werden keine Projektänderungen übernommen."), { code: "local_read_only" });
@@ -80,6 +101,9 @@
       return (...args) => {
         if (Object.hasOwn(mutationPermissions, key)) {
           if (!editingAllowed()) throw readOnlyError();
+          if (key === "sync" && snapshot?.status?.editorUpdateRequired === true) {
+            throw Object.assign(new Error(EDITOR_UPDATE_REQUIRED), { code: "editor_update_required" });
+          }
           if (snapshot?.permissions?.[mutationPermissions[key]] !== true) throw Object.assign(new Error("Projektberechtigung fehlt."), { code: "forbidden" });
         }
         return value.apply(target, args);
@@ -91,9 +115,10 @@
     let removePairing = null;
     const identityKey = (value = snapshot) => JSON.stringify([value?.status?.baseUrl, value?.status?.projectId, value?.status?.user?.id]);
     const ownerKey = (value = snapshot) => JSON.stringify([value?.status?.baseUrl, value?.status?.projectId,
-      value?.status?.user?.id, value?.status?.user?.role, value?.status?.user?.version, value?.status?.readOnlySession]);
+      value?.status?.user?.id, value?.status?.user?.role, value?.status?.user?.version, value?.status?.readOnlySession,
+      value?.status?.editorUpdateRequired === true]);
     const create = (tag, text, className) => { const node = documentImpl.createElement(tag); if (text !== undefined) node.textContent = String(text); if (className) node.className = className; return node; };
-    function button(text, action, disabled = false) { const node = create("button", text); node.type = "button"; node.disabled = disabled; node.addEventListener("click", action); return node; }
+    function button(text, action, disabled = false) { const node = create("button", text, "edit-control"); node.type = "button"; node.disabled = disabled; node.addEventListener("click", action); return node; }
     function editButton(text, action, disabled = false, bound = true) {
       const generation = modeGeneration, owner = ownerKey();
       const node = button(text, (...args) => editingAllowed() && (!bound || generation === modeGeneration && owner === ownerKey()) ? action(...args) : undefined, disabled || !editingAllowed());
@@ -117,7 +142,7 @@
     }
     function details(parent, title) { const node = create("details"), content = create("div"); node.append(create("summary", title), content); parent.append(node); return content; }
     function message(text, error = false) {
-      nodes.message.textContent = text; nodes.message.className = `shared-project-message${error ? " error" : ""}`;
+      nodes.message.textContent = text; nodes.message.className = `edit-message shared-project-message ${error ? "error" : "info"}`;
       nodes.message.hidden = !text; setStatus(text, error ? "error" : "info");
     }
     async function confirm(title, text) {
@@ -139,7 +164,7 @@
     }
     function changed() { draftGeneration++; dirty = true; if (nodes.save) nodes.save.disabled = busy || !snapshot?.permissions?.canEdit && !selected?.isNew; if (nodes.approve) nodes.approve.disabled = true; }
     function permission(key) { return !busy && !speciesReview?.busy && (key === "canRead" || editingAllowed()) && Boolean(snapshot?.permissions?.[key]); }
-    async function action(fn, success) {
+    async function action(fn, success, { loginAttempt = false } = {}) {
       if (busy || speciesReview?.busy || stopped) return null;
       busy = true; const ticket = epoch;
       for (const node of root.querySelectorAll("input, textarea, select, button")) { node.sharedPreviousDisabled = node.disabled; node.disabled = true; }
@@ -150,7 +175,11 @@
       } catch (error) {
         if (!stopped && ticket === epoch) {
           try { await loadSnapshot(); } catch { /* The existing local display remains honest about the failed action. */ }
-          message(error?.code === "local_read_only" ? readOnlyError().message : ERROR_LABELS[error?.code] || "Die Aktion wurde nicht bestätigt. Gespeicherte Entwürfe und deine Formulareingaben bleiben erhalten.", true);
+          if (loginAttempt) nodes.loginDetails.open = true;
+          const errorText = loginAttempt && error?.code === "authentication_required"
+            ? "Anmeldung fehlgeschlagen. Bitte die E-Mail-Adresse oder den Benutzernamen und das Passwort deines Projektkontos prüfen."
+            : error?.code === "local_read_only" ? readOnlyError().message : ERROR_LABELS[error?.code];
+          message(errorText || "Die Aktion wurde nicht bestätigt. Gespeicherte Entwürfe und deine Formulareingaben bleiben erhalten.", true);
         }
         return null;
       } finally { if (!stopped && ticket === epoch) {
@@ -168,20 +197,36 @@
     function renderStatus() {
       const state = snapshot?.status || {};
       const unavailable = snapshot?.available === false;
-      nodes.connection.textContent = unavailable ? snapshot.message || "Gemeinsames Projekt in der Desktop-App einrichten." : CONNECTION_LABELS[state.connection] || "Noch keine Verbindung eingerichtet";
+      const editorUpdateRequired = state.editorUpdateRequired === true;
+      const writerSessionReadOnly = !editorUpdateRequired && state.user && state.user.role !== "reader" && state.readOnlySession
+        && ["online", "offline", "forbidden"].includes(state.connection);
+      nodes.connection.textContent = unavailable ? snapshot.message || "Projektverbindung in der Desktop-App einrichten." : CONNECTION_LABELS[state.connection] || "Noch keine Verbindung eingerichtet";
       nodes.counts.textContent = `${state.pending || 0} lokale Änderung(en) · ${state.conflicts || 0} Konflikt(e)${state.otherProjectPending ? ` · ${state.otherProjectPending} Änderung(en) in anderen Projektbereichen` : ""}`;
-      nodes.identity.textContent = state.user ? `${state.user.displayName} · ${ROLE_LABELS[state.user.role] || "Unbekannte Rolle"}${state.readOnlySession ? " · Sitzung nur lesend" : ""}${!editingAllowed() ? " · Explorer im Lesemodus" : ""}` : "";
+      nodes.identity.textContent = state.user ? `${state.user.displayName} · ${ROLE_LABELS[state.user.role] || "Unbekannte Rolle"}${state.user.role === "reader" ? " · Konto mit Leserechten" : ""}${writerSessionReadOnly ? " · Sitzung nur lesend" : ""}${!editingAllowed() ? " · Explorer im Lesemodus" : ""}` : "";
+      nodes.sessionHint.textContent = editorUpdateRequired ? EDITOR_UPDATE_REQUIRED : writerSessionReadOnly
+        ? "Der Dienst zeigt mit dieser Anmeldung intern freigegebene Arten. Melde dich erneut an, um deine Bearbeitungsrechte zu verwenden."
+        : state.desktopRenewal ? "Die Anmeldung wird auf diesem Windows-PC geschützt gespeichert und mit der aktuellen Projektrolle erneuert." : "";
+      nodes.sessionHint.hidden = !nodes.sessionHint.textContent;
       if (state.baseUrl && !nodes.baseUrl.value) nodes.baseUrl.value = state.baseUrl;
-      nodes.loginDetails.open = !state.user || ["authentication-required", "disconnected"].includes(state.connection);
+      if (state.baseUrl === nodes.baseUrl.value && state.user?.username && !nodes.username.value) {
+        nodes.username.value = state.user.username;
+      }
+      nodes.loginDetails.open = !state.user || writerSessionReadOnly || ["authentication-required", "disconnected"].includes(state.connection);
       nodes.loginDetails.hidden = unavailable;
+      nodes.rememberLabel.hidden = state.supportsDesktopRenewal !== true;
+      if (state.supportsDesktopRenewal && !nodes.rememberDesktopInitialized) {
+        nodes.rememberDesktop.checked = state.desktopRenewal === true;
+        nodes.rememberDesktopInitialized = true;
+      }
     }
     function renderToolbar() {
       const blocked = busy || speciesReview?.busy;
       for (const { node, requiresReview } of conflictButtons) {
         node.disabled = Boolean(blocked) || requiresReview || !editingAllowed() || !snapshot?.permissions?.canEdit;
       }
-      nodes.sync.disabled = !editingAllowed() || !snapshot?.permissions?.canRead || blocked;
+      nodes.sync.disabled = !editingAllowed() || !snapshot?.permissions?.canRead || snapshot?.status?.editorUpdateRequired === true || blocked;
       nodes.refresh.disabled = !snapshot?.permissions?.canRead || blocked;
+      if (nodes.openWorkspace) nodes.openWorkspace.disabled = blocked || !snapshot?.permissions?.canRead;
       nodes.newSpecies.disabled = !permission("canCreate"); nodes.newPage.disabled = !permission("canCreate");
       nodes.disconnect.disabled = !snapshot?.permissions?.canRead || blocked; nodes.login.disabled = blocked || snapshot?.available === false;
       if (nodes.save) nodes.save.disabled = !editingAllowed() || busy || !(selected?.isNew ? snapshot?.permissions?.canCreate : snapshot?.permissions?.canEdit);
@@ -195,7 +240,9 @@
           || (item.data.type === "website-alt-page" ? item.data.page?.title : "") || item.id;
         if (search && !`${title} ${item.id} ${item.data.scientificName || ""}`.toLocaleLowerCase("de").includes(search)) continue;
         const choose = button(`${item.data.type === "website-alt-page" ? "Bildtexte" : item.kind === "species" ? "Art" : "Seite"} · ${title}${item.localConflict ? " · Konflikt" : item.localPending ? " · lokal geändert" : item.approval === "approved" ? " · freigegeben" : " · Entwurf"}`, () => selectObject(item));
-        choose.className = "shared-project-list-item"; if (selected?.kind === item.kind && selected?.id === item.id) choose.setAttribute("aria-current", "true"); nodes.list.append(choose);
+        choose.className = "edit-control shared-project-list-item";
+        if (selected?.kind === item.kind && selected?.id === item.id) choose.setAttribute("aria-current", "true");
+        nodes.list.append(choose);
       }
       if (!nodes.list.children.length) nodes.list.append(create("p", "Noch keine passenden gemeinsamen Inhalte geladen."));
     }
@@ -240,7 +287,7 @@
       return create("p", "Diese Bildtexte und ihre Konflikte unter Website-Bildtexte → Seitenaktionen → Bildtexte gemeinsam abgleichen mit den Bildvorschauen prüfen.", "shared-project-note");
     }
     function speciesRecordLocation() {
-      return create("p", "Diese Art unter Artbestand → Gemeinsames Projekt in der normalen Artenansicht öffnen. Dort stehen die Grunddaten entsprechend deiner Berechtigung zur Bearbeitung bereit. Vorhandene Texte und Medien bleiben erhalten.", "shared-project-note");
+      return create("p", "Diese Art im Artbestand öffnen. Dort stehen die Grunddaten entsprechend deiner Berechtigung zur Bearbeitung bereit. Vorhandene Texte und Medien bleiben erhalten.", "shared-project-note");
     }
     function renderEditor() {
       nodes.editor.replaceChildren(); nodes.save = null; nodes.approve = null;
@@ -296,7 +343,7 @@
         if (canEdit) taxonomy.append(editButton("Taxonomiestufe ergänzen", () => { draft.taxonomy ||= []; draft.taxonomy.push({ rank: "family", name: "" }); changed(); renderEditor(); }));
       }
       renderImages(form, draft, canEdit);
-      nodes.save = create("button", merge ? "Zusammengeführten Zieltext bestätigen" : selected.isNew ? "Online als Entwurf anlegen" : "Entwurf lokal speichern"); nodes.save.type = "submit"; nodes.save.disabled = !canEdit || busy; form.append(nodes.save);
+      nodes.save = create("button", merge ? "Zusammengeführten Zieltext bestätigen" : selected.isNew ? "Online als Entwurf anlegen" : "Entwurf lokal speichern", "edit-control edit-save-button"); nodes.save.type = "submit"; nodes.save.disabled = !canEdit || busy; form.append(nodes.save);
       if (!selected.isNew && !merge) {
         nodes.approve = editButton("Aktuelle Version intern freigeben", approveDraft, !permission("canApprove") || dirty || selected.localPending || selected.localConflict); form.append(nodes.approve);
       }
@@ -353,7 +400,7 @@
         }
         if ([conflict.base, conflict.current, conflict.proposed, conflict.latestServer?.data].some((data) => data?.type === "fn-species-record")) {
           if (speciesReview) {
-            card.append(choice("Grunddaten vergleichen", async () => { const generation = modeGeneration, owner = ownerKey();
+            card.append(choice("Artfassungen vergleichen", async () => { const generation = modeGeneration, owner = ownerKey();
               if (await discard() && editingAllowed() && generation === modeGeneration && owner === ownerKey()) await speciesReview.open(conflict.id); }));
           }
           else card.append(speciesRecordLocation());
@@ -412,7 +459,10 @@
     function roleSelect(parent, value, update) {
       const label = create("label", "Benutzerstufe"), select = create("select");
       const generation = modeGeneration, owner = ownerKey();
-      for (const [role, title] of Object.entries(ROLE_LABELS)) { const option = create("option", title); option.value = role; select.append(option); }
+      for (const [role, title] of Object.entries(ROLE_LABELS)) {
+        if (role === "publisher" && value !== role) continue;
+        const option = create("option", title); option.value = role; select.append(option);
+      }
       select.value = value; select.disabled = !editingAllowed(); select.sharedRequiresEdit = true; select.addEventListener("change", () => { if (editingAllowed() && generation === modeGeneration && owner === ownerKey()) update(select.value); }); label.append(select); parent.append(label); return select;
     }
     function hidePairing() {
@@ -477,11 +527,11 @@
             await action(async () => { await remote.updateUser(person.id, reviewed); await loadSnapshot(); }, "Personenrechte gespeichert.");
           })); users.append(row);
         }
-        const form = create("form"); let username = "", displayName = "", role = "contributor";
+        const form = create("form"); let username = "", displayName = "", role = "reader";
         form.append(create("h4", "Person ergänzen")); editField(form, "Benutzername", "", (value) => { username = value; }, { required: true, maxLength: 80 });
         editField(form, "Anzeigename", "", (value) => { displayName = value; }, { required: true, maxLength: 120 }); roleSelect(form, role, (value) => { role = value; });
         const password = editField(form, "Persönlich gewähltes erstes Passwort · mindestens 12 Zeichen", "", () => {}, { type: "password", required: true, maxLength: 256 }); password.autocomplete = "new-password";
-        const submit = create("button", "Person anlegen"); submit.type = "submit"; form.append(submit);
+        const submit = create("button", "Person anlegen", "edit-control edit-save-button"); submit.type = "submit"; form.append(submit);
         form.addEventListener("submit", (event) => { event.preventDefault(); if (!current()) return; const input = { username, displayName, role, password: password.value }; password.value = "";
           action(async () => { await remote.createUser(input); await loadSnapshot(); }, "Person angelegt. Zugangsdaten werden hier nicht angezeigt."); }); users.append(form);
       }
@@ -516,7 +566,7 @@
         const old = editField(form, "Bisheriges Passwort", "", () => {}, { type: "password", required: true, maxLength: 256 }); old.autocomplete = "current-password";
         const next = editField(form, "Neues Passwort · mindestens 12 Zeichen", "", () => {}, { type: "password", required: true, maxLength: 256 }); next.autocomplete = "new-password";
         const repeated = editField(form, "Neues Passwort wiederholen", "", () => {}, { type: "password", required: true, maxLength: 256 }); repeated.autocomplete = "new-password";
-        const submit = create("button", "Passwort ändern und neu anmelden"); submit.type = "submit"; form.append(submit);
+        const submit = create("button", "Passwort ändern und neu anmelden", "edit-control edit-save-button"); submit.type = "submit"; form.append(submit);
         form.addEventListener("submit", (event) => {
           event.preventDefault(); if (!current()) return; if (next.value !== repeated.value || next.value.length < 12) { message("Bitte dasselbe neue Passwort mit mindestens 12 Zeichen zweimal eingeben.", true); return; }
           const input = { currentPassword: old.value, newPassword: next.value }; old.value = ""; next.value = ""; repeated.value = "";
@@ -589,18 +639,32 @@
       await action(async () => { await remote.approve(target.kind, target.id, { expectedRevision: target.revision }); await loadSnapshot(); }, "Intern freigegeben. Eine Websiteveröffentlichung ist nicht erfolgt.");
     }
     root.classList?.add("shared-project"); root.replaceChildren();
-    root.append(create("h2", "Gemeinsames Projekt"));
-    nodes.connection = create("p"); nodes.identity = create("p"); nodes.counts = create("p"); nodes.message = create("p"); nodes.message.setAttribute("role", "status"); nodes.message.setAttribute("aria-live", "polite");
-    root.append(nodes.connection, nodes.identity, nodes.counts, nodes.message);
+    const header = create("header", undefined, "edit-dialog-header");
+    header.append(create("h3", "Projektverbindung"));
+    root.append(header);
+    nodes.connection = create("p"); nodes.identity = create("p"); nodes.sessionHint = create("p"); nodes.counts = create("p"); nodes.message = create("p"); nodes.message.setAttribute("role", "status"); nodes.message.setAttribute("aria-live", "polite");
+    root.append(nodes.connection, nodes.identity, nodes.sessionHint, nodes.counts, nodes.message);
     nodes.loginDetails = create("details"); nodes.loginDetails.open = true; nodes.loginDetails.append(create("summary", "Mit dem Projektdienst verbinden"));
     const loginForm = create("form"); nodes.baseUrl = field(loginForm, "Dienstadresse · HTTPS", "", () => {}, { type: "url", required: true, maxLength: 2048 });
     nodes.username = field(loginForm, "Persönlicher Benutzername", "", () => {}, { required: true, maxLength: 80 }); nodes.username.autocomplete = "username";
     nodes.password = field(loginForm, "Passwort", "", () => {}, { type: "password", required: true, maxLength: 256 }); nodes.password.autocomplete = "current-password";
-    nodes.login = create("button", "Verbinden"); nodes.login.type = "submit"; loginForm.append(nodes.login); nodes.loginDetails.append(loginForm); root.append(nodes.loginDetails);
+    nodes.rememberLabel = create("label", undefined, "shared-project-check");
+    nodes.rememberDesktop = create("input"); nodes.rememberDesktop.type = "checkbox";
+    nodes.rememberLabel.append(nodes.rememberDesktop, create("span", "Auf diesem Windows-PC angemeldet bleiben")); loginForm.append(nodes.rememberLabel);
+    nodes.login = create("button", "Verbinden", "edit-control edit-save-button"); nodes.login.type = "submit"; loginForm.append(nodes.login); nodes.loginDetails.append(loginForm); root.append(nodes.loginDetails);
     loginForm.addEventListener("submit", (event) => {
       if (snapshot?.available === false) { event.preventDefault(); nodes.password.value = ""; return; }
-      event.preventDefault(); const input = { baseUrl: nodes.baseUrl.value, username: nodes.username.value, password: nodes.password.value }; nodes.password.value = "";
-      action(async () => { if (!await discard()) return false; dirty = false; selected = null; draft = null; await loadSnapshot(await remote.connect(input)); }, "Mit dem gemeinsamen Projekt verbunden.");
+      event.preventDefault(); const input = { baseUrl: nodes.baseUrl.value, username: nodes.username.value, password: nodes.password.value,
+        ...(!nodes.rememberLabel.hidden && { rememberDesktop: nodes.rememberDesktop.checked }) }; nodes.password.value = "";
+      action(async () => {
+        if (!await discard()) return false;
+        dirty = false; selected = null; draft = null;
+        await loadSnapshot(await remote.connect(input));
+        if (!stopped) await onConnect();
+        if (input.rememberDesktop && !snapshot?.status?.desktopRenewal) {
+          message("Verbunden. Für die dauerhafte Bearbeitungsanmeldung benötigt der Projektdienst ein Update."); return false;
+        }
+      }, "Mit dem Projekt verbunden.", { loginAttempt: true });
     });
     const toolbar = create("div", undefined, "shared-project-toolbar");
     nodes.sync = editButton("Lokale Änderungen abgleichen", () => action(async () => {
@@ -610,8 +674,22 @@
       }
     }, "Abgleich abgeschlossen. Offene Konflikte sind zur Entscheidung erhalten."), false, false);
     nodes.refresh = button("Serverstand lesen", () => action(async () => { await loadSnapshot(await remote.refresh({})); }, "Serverstand geladen. Ungesendete lokale Entwürfe bleiben erhalten."));
+    nodes.sync.className = "edit-control edit-save-button";
+    nodes.refresh.className = "edit-control edit-preview-button";
     nodes.newSpecies = button("Neue Art vorbereiten", () => newDraft("species")); nodes.newPage = button("Neue Seite vorbereiten", () => newDraft("page"));
     nodes.disconnect = button("Abmelden", async () => { if (!await discard()) return; await action(async () => { dirty = false; selected = null; draft = null; await loadSnapshot(await remote.disconnect()); }, "Lokal abgemeldet. Gespeicherte Entwürfe bleiben im persönlichen Cache."); });
+    if (typeof openSharedProject === "function") {
+      nodes.openWorkspace = button("Zum Artbestand", () => {
+        if (!permission("canRead") || stopped) return;
+        if (dirty || suspended || speciesReview?.hasUnsavedChanges()) {
+          message("Bitte zuerst die offenen Formulareingaben speichern. Deine Eingaben bleiben erhalten.", true);
+          return;
+        }
+        return openSharedProject();
+      });
+      nodes.openWorkspace.className = "edit-control edit-preview-button";
+      toolbar.append(nodes.openWorkspace);
+    }
     toolbar.append(nodes.sync, nodes.refresh, nodes.newSpecies, nodes.newPage, nodes.disconnect); root.append(toolbar);
     const workspace = create("div", undefined, "shared-project-workspace"), navigation = create("nav"); navigation.setAttribute("aria-label", "Gemeinsame Arten und Seiten");
     nodes.search = field(navigation, "Art oder Seite suchen", "", renderList, { type: "search", maxLength: 300 }); nodes.list = create("div"); navigation.append(nodes.list);
@@ -632,6 +710,12 @@
       renderStatus(); renderEditor(); renderConflicts(); renderManagement(); renderToolbar();
     }
     return { open: () => action(() => loadSnapshot()), refresh: () => action(() => loadSnapshot()), editingModeChanged,
+      resumeDesktopSession: () => action(async () => {
+        const saved = await remote.snapshot();
+        if (saved.status?.supportsDesktopRenewal === true && saved.status.desktopRenewal === true && saved.status.connection === "offline") {
+          await loadSnapshot(await remote.refresh({}));
+        }
+      }),
       select: (kind, id) => { const item = snapshot?.objects.find((entry) => entry.kind === kind && entry.id === id); return item ? selectObject(item) : null; },
       beforeClose: discard, hidePairing, hasUnsavedChanges: () => dirty || Boolean(suspended) || Boolean(speciesReview?.hasUnsavedChanges()),
       getState: () => ({ busy: busy || Boolean(speciesReview?.busy), dirty: dirty || Boolean(speciesReview?.hasUnsavedChanges()), selected: selected ? { kind: selected.kind, id: selected.id } : null, merging: Boolean(merge), stopped }),

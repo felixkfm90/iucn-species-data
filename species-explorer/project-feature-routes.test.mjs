@@ -45,6 +45,16 @@ test("Projekt- und Abschlussrouten bleiben hinter lokalen Sitzungs-/Originprüfu
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(calls.at(-1).action, "issueReadPairing");
   assert.deepEqual(calls.at(-1).payload, { projectId: "project", userId: "user" });
+  const handoff = `${origin}/api/shared-project/lightroom-handoff`, performed = calls.length;
+  response = await fetch(handoff, { headers: { origin: "https://foreign.invalid" } });
+  assert.equal(response.status, 403); await response.text();
+  response = await fetch(handoff, { method: "POST", headers: { "content-type": "application/json", origin }, body: "{}" });
+  assert.equal(response.status, 403); await response.text();
+  assert.equal(calls.length, performed);
+  response = await fetch(handoff, { headers: { origin } });
+  assert.equal(response.status, 200); await response.text();
+  assert.equal(calls.at(-1).action, "lightroom-handoff-read");
+  assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
 test("lokale Routen stellen keine freie Bindungs-, Claim- oder native Ausführungsaktion bereit", () => {
@@ -54,6 +64,32 @@ test("lokale Routen stellen keine freie Bindungs-, Claim- oder native Ausführun
   assert.notEqual(matchExplorerRoute("GET", "/api/shared-project/users/11111111-1111-4111-8111-111111111111").name, "shared-project");
   assert.deepEqual(matchExplorerRoute("POST", "/api/shared-project/devices/11111111-1111-4111-8111-111111111111/revoke"),
     { name: "shared-project", action: "revokeDevice", id: "11111111-1111-4111-8111-111111111111" });
+});
+
+test("Lightroom-Übergabe wird nur über die lokale Lese- und Schreibroute angeboten", async () => {
+  const pending = [], pathname = "/api/shared-project/lightroom-handoff";
+  const service = {
+    readLightroomHandoff: (...args) => { pending.push(args); return { available: true }; },
+    applyLightroomHandoff: (...args) => { pending.push(args); return { available: true }; },
+  };
+  const read = matchExplorerRoute("GET", pathname), write = matchExplorerRoute("POST", pathname);
+  assert.deepEqual(read, { name: "shared-project", action: "lightroom-handoff-read" });
+  assert.deepEqual(write, { name: "shared-project", action: "lightroom-handoff-apply" });
+  assert.notEqual(matchExplorerRoute("DELETE", pathname).name, "shared-project");
+  assert.deepEqual(await invokeSharedProjectOperation(null, read), { available: false });
+  await assert.rejects(invokeSharedProjectOperation(null, write), { statusCode: 503 });
+  await invokeSharedProjectOperation(service, { ...read, payload: { ignored: true } });
+  const payload = { binding: { projectId: "shown" }, input: { action: "checkout" } };
+  await invokeSharedProjectOperation(service, { ...write, payload });
+  assert.deepEqual(pending, [[], [payload]]);
+});
+
+test("Bestandsvergleich, Vorschau und bestätigte Einzelübernahme nutzen ausschließlich benannte POST-Routen", () => {
+  for (const action of ["compare", "compare-preview", "compare-stage"]) {
+    const pathname = `/api/shared-project/import/${action}`;
+    assert.deepEqual(matchExplorerRoute("POST", pathname), { name: "shared-project", action: `import-${action}` });
+    for (const method of ["GET", "HEAD", "DELETE"]) assert.notEqual(matchExplorerRoute(method, pathname).name, "shared-project");
+  }
 });
 
 test("Projektadapter gibt nur benannte Methoden weiter und bleibt ohne Einrichtung ehrlich nicht verfügbar", async () => {
@@ -66,28 +102,33 @@ test("Projektadapter gibt nur benannte Methoden weiter und bleibt ohne Einrichtu
   await assert.rejects(invokeSharedProjectOperation({}, { action: "close" }), { statusCode: 404 });
 });
 
-test("normaler gemeinsamer Arteditor erhält benannte Lese-/Vorschau-/Speicherrouten ohne lokale JSON-Umleitung", async () => {
+test("normaler gemeinsamer Arteditor erhält benannte Lese-, Vorschau-, Speicher- und Abgleichrouten", async () => {
   assert.deepEqual(matchExplorerRoute("GET", "/api/shared-project/species"), { name: "shared-project", action: "species-list" });
   assert.deepEqual(matchExplorerRoute("GET", "/api/shared-project/species/testkauz"), { name: "shared-project", action: "species-get", id: "testkauz" });
   assert.deepEqual(matchExplorerRoute("POST", "/api/shared-project/species/testkauz/preview"), { name: "shared-project", action: "species-preview", id: "testkauz" });
   assert.deepEqual(matchExplorerRoute("POST", "/api/shared-project/species/testkauz/save"), { name: "shared-project", action: "species-save", id: "testkauz" });
-  for (const [method, url] of [["POST", "/api/shared-project/species"], ["GET", "/api/shared-project/species/testkauz/save"], ["POST", "/api/shared-project/species/testkauz/delete"]]) {
+  assert.deepEqual(matchExplorerRoute("POST", "/api/shared-project/species/testkauz/sync"), { name: "shared-project", action: "species-sync", id: "testkauz" });
+  for (const [method, url] of [["POST", "/api/shared-project/species"], ["GET", "/api/shared-project/species/testkauz/save"],
+    ["GET", "/api/shared-project/species/testkauz/sync"], ["POST", "/api/shared-project/species/testkauz/delete"]]) {
     assert.notEqual(matchExplorerRoute(method, url).name, "shared-project");
   }
-  const calls = [], editor = Object.fromEntries(["list", "get", "preview", "save"].map((method) => [method, (...args) => { calls.push([method, ...args]); return { ok: true }; }]));
+  const calls = [], editor = Object.fromEntries(["list", "get", "preview", "save", "sync"].map((method) => [method, (...args) => { calls.push([method, ...args]); return { ok: true }; }]));
   for (const action of ["list", "get", "preview", "save"]) await invokeSharedProjectOperation({ speciesEditor: editor }, { action: `species-${action}`, id: "testkauz", payload: { token: "reviewed" } });
-  assert.deepEqual(calls, [["list"], ["get", "testkauz"], ["preview", "testkauz", { token: "reviewed" }], ["save", "testkauz", { token: "reviewed" }]]);
+  const pending = { sourceScope: "account", expectedEditRevision: "saved" };
+  await invokeSharedProjectOperation({ speciesEditor: editor }, { action: "species-sync", id: "testkauz", payload: pending });
+  assert.deepEqual(calls, [["list"], ["get", "testkauz"], ["preview", "testkauz", { token: "reviewed" }], ["save", "testkauz", { token: "reviewed" }], ["sync", "testkauz", pending]]);
 });
 
 test("gemeinsame Neuanlage hat ausschließlich ihre benannten bestätigungspflichtigen POST-Routen", async () => {
-  const calls = [], service = { speciesCreation: Object.fromEntries(["preview", "create", "recover"].map(operation => [operation, payload => calls.push([operation, payload])])) };
-  for (const operation of ["preview", "create", "recover"]) {
+  const calls = [], service = { speciesCreation: Object.fromEntries(["preview", "create", "recover", "journal"].map(operation => [operation, payload => calls.push([operation, payload])])) };
+  for (const operation of ["preview", "create", "recover", "journal"]) {
     const route = matchExplorerRoute("POST", `/api/shared-project/species/new/${operation}`);
     assert.deepEqual(route, { name: "shared-project", action: `species-create-${operation}` });
     await invokeSharedProjectOperation(service, { ...route, payload: { token: "own-preview" } });
     assert.notEqual(matchExplorerRoute("GET", `/api/shared-project/species/new/${operation}`).name, "shared-project");
   }
-  assert.deepEqual(calls, [["preview", { token: "own-preview" }], ["create", { token: "own-preview" }], ["recover", { token: "own-preview" }]]);
+  assert.deepEqual(calls, [["preview", { token: "own-preview" }], ["create", { token: "own-preview" }], ["recover", { token: "own-preview" }],
+    ["journal", { token: "own-preview" }]]);
 });
 
 test("Verfügbarkeit der gemeinsamen Artanlage ist ausdrücklich lesend und erhält keine Rendererquellen", async () => {

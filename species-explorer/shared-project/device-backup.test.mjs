@@ -7,6 +7,7 @@ import test from "node:test";
 import { tmpdir, assertTestTempPath } from "../../scripts/test-temp.mjs";
 import { createManagedTempSession } from "../temp-session.mjs";
 import { createSharedProjectClientStore } from "./client-store.mjs";
+import { EDITOR_PROTOCOL, LEGACY_EDITOR_PROTOCOL, EDITOR_PROTOCOL_STATE_PREFIX } from "./editor-protocol.mjs";
 import { canonicalJson, objectJson } from "./security.mjs";
 import { createPageEditorialIntent } from "./species-editorial-intent.mjs";
 import { buildSpeciesWorkingRecords } from "../species-content/working-records.mjs";
@@ -136,6 +137,23 @@ function mutateSealedFixture(filename, mutate) {
       .run(row.base_revision, objectJson(data), canonicalJson(request, { maxBytes: 4 * 1024 * 1024 + 16 * 1024, maxNodes: 300000 }), row.change_id);
   } finally { db.close(); }
 }
+
+test("the saved compatibility requirement follows only its project and person into a restored cache", async (t) => {
+  const f = await fixture(t), [first, second] = f.users;
+  f.store.saveMinimumEditorProtocol(first.id, EDITOR_PROTOCOL);
+  const snapshot = await f.prepare(), { options, directory } = await f.restoreCopy(snapshot);
+  assert.equal((await validateDeviceBackupCopy(options)).pending, 2);
+  const restored = createSharedProjectClientStore({ filename: path.join(directory, "project-cache.sqlite"), localStorageConfirmed: true });
+  try {
+    assert.equal(restored.minimumEditorProtocol(first.id), EDITOR_PROTOCOL);
+    assert.equal(restored.minimumEditorProtocol(second.id), LEGACY_EDITOR_PROTOCOL);
+    assert.equal(restored.pending(first.id).length, 1);
+  } finally { restored.close(); }
+  const invalid = new DatabaseSync(f.filename);
+  try { invalid.prepare("UPDATE state SET key=? WHERE key=?").run(EDITOR_PROTOCOL_STATE_PREFIX + "unknown", EDITOR_PROTOCOL_STATE_PREFIX + first.id); }
+  finally { invalid.close(); }
+  await assert.rejects(f.prepare(), /gespeicherte Mindestanforderung/);
+});
 
 test("sealed editorial target and purpose survive real personal backup, separate restore and client-store restart", async (t) => {
   const f = await fixture(t), request = insertSealedFixture(f), before = await f.originalHashes();

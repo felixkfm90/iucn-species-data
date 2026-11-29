@@ -192,3 +192,32 @@ test('an opaque computed hash is evidence only and produces no approval, permiss
     assert.throws(() => validatePageEditorialIntent(altered), denied(intentCode));
   }
 });
+
+test('v2 intent binds exact rubric decisions and preserves canonical ordering and all v1 hashes', () => {
+  const legacy = intent(), legacyHash = pageEditorialIntentHash(legacy);
+  assert.equal(pageEditorialIntentHash(createPageEditorialIntent({ ...request(), rubricChoices: undefined })), legacyHash);
+  const rubricChoices = { migration: 'use-page', appearance: 'keep-current' };
+  const selected = createPageEditorialIntent({ ...request(), rubricChoices });
+  assert.deepEqual(selected, { ...legacy, schemaVersion: 2, rubricChoices });
+  assert.notStrictEqual(selected.rubricChoices, rubricChoices);
+  assert.equal(pageEditorialIntentHash(selected), pageEditorialIntentHash({ ...selected,
+    rubricChoices: { appearance: 'keep-current', migration: 'use-page' } }));
+  assert.notEqual(pageEditorialIntentHash(selected), legacyHash);
+  assert.notEqual(pageEditorialIntentHash(selected), pageEditorialIntentHash({ ...selected,
+    rubricChoices: { ...rubricChoices, migration: 'keep-current' } }));
+  assert.throws(() => validatePageEditorialIntent({ ...selected, schemaVersion: 1 }), denied(intentCode));
+  assert.throws(() => validatePageEditorialIntent({ ...legacy, schemaVersion: 2 }), denied(intentCode));
+});
+
+test('rubric choices admit only the known rubric IDs and literal decisions as own plain data', () => {
+  let calls = 0;
+  const accessor = Object.defineProperty({}, 'appearance', { enumerable: true, get() { calls++; throw new Error('Must not run'); } });
+  const proxy = new Proxy({}, { ownKeys() { calls++; return []; } });
+  const hidden = Object.defineProperty({}, 'appearance', { enumerable: false, value: 'use-page' });
+  for (const rubricChoices of [null, [], 'use-page', { other: 'use-page' }, { appearance: 'KEEP-CURRENT' },
+    { appearance: { value: 'use-page' } }, { appearance: undefined }, { [Symbol('appearance')]: 'use-page' },
+    JSON.parse('{"__proto__":"use-page"}'), Object.assign(Object.create(null), { appearance: 'use-page' }), accessor, hidden, proxy]) {
+    assert.throws(() => createPageEditorialIntent({ ...request(), rubricChoices }), denied('invalid_editorial_rubric_choices'));
+  }
+  assert.equal(calls, 0);
+});

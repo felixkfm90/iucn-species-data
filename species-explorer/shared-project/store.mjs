@@ -4,19 +4,29 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { canonicalJson, objectJson, transportJson, digest, hashPassword, newToken, tokenHash, verifyPassword } from "./security.mjs";
 import { buildCatalog } from "./catalog.mjs";
-import { validateSharedSpecies, guardSpeciesRecordTransition, projectSpeciesRecordToCatalog, sharedSpeciesCollisionKeys } from "./species-record.mjs";
+import { validateSharedSpecies, guardSpeciesRecordTransition, projectSpeciesRecordToCatalog, sharedSpeciesCollisionKeys,
+  assertSharedSpeciesDisplayNameCorrection } from "./species-record.mjs";
+import { projectLegacySpeciesSections, projectStructuredSpeciesSections } from "./species-rubrics.mjs";
 import { check, fail } from "./errors.mjs";
 import { WEBSITE_ALT_TYPE, guardWebsiteAltTransition, websiteAltServerEvidence } from "./website-alt-sync.mjs";
 import { PAGE_AUTHORING_TYPE, guardPageAuthoringTransition, pageAuthoringServerEvidence } from "../page-authoring/shared.mjs";
+import { pageAuthoringTargetPath } from "../page-authoring/model.mjs";
+import { speciesPageSourceHash } from "./species-editorial.mjs";
+import { createWebsiteTextReservationStore } from "./website-text-reservations.mjs";
+import { createLightroomHandoff } from "./lightroom-handoff.mjs";
 import { assertProjectMediaSchema, installImageMediaSchema } from "./image-media.mjs";
 import { createImageMediaStore } from "./image-media-store.mjs";
 import { validatePageEditorialIntent } from "./species-editorial-intent.mjs";
-import { verifyPageEditorialAdoption } from "./species-editorial-adoption.mjs";
+import { isPageEditorialAdoptionChange, verifyPageEditorialAdoption } from "./species-editorial-adoption.mjs";
 import { createReaderCatalogService } from "./reader-service.mjs";
 import { assertNormalMediaSchema, enableSpeciesEnrichmentSchema, installNormalMediaSchema } from "./normal-media-schema.mjs";
 import { createNormalMediaStore } from "./normal-media-store.mjs";
 import { normalMediaBinding, NORMAL_MEDIA_SLOTS } from "./normal-media.mjs";
-import { projectSpeciesEnrichment, validateSpeciesEnrichmentChange } from "./species-enrichment.mjs";
+import { LOCAL_ADOPTION_MEDIA_GROUPS, projectSpeciesEnrichment, validateSpeciesEnrichmentChange } from "./species-enrichment.mjs";
+import { createSpeciesIssueReports } from "./species-issue-reports.mjs";
+import { createSpeciesMediaMaintenance } from "./species-media-maintenance.mjs";
+import { createSpeciesLifecycle } from "./species-lifecycle.mjs";
+import { createSharedSpeciesRename, speciesRenameIdentityKeys } from "./species-rename.mjs";
 import { validateImageDecode } from "../../scripts/image-validation.mjs";
 import { validateAudioDecode } from "../../scripts/audio-validation.mjs";
 
@@ -74,7 +84,7 @@ function safeDatabasePath(filename, localStorageConfirmed) {
 }
 
 /** Isolated shared project. No repository/catalog discovery and no external publication. */
-export function createSharedProjectStore({ filename, localStorageConfirmed = false, clock = Date.now, imageDecode, audioDecode } = {}) {
+export function createSharedProjectStore({ filename, localStorageConfirmed = false, clock = Date.now, imageDecode, audioDecode, lightroomCatalogRoot } = {}) {
   const databasePath = safeDatabasePath(filename, localStorageConfirmed);
   const db = new DatabaseSync(databasePath);
   fs.chmodSync(databasePath, 0o600);
@@ -140,6 +150,7 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
       transaction(() => enableSpeciesEnrichmentSchema(db));
     }
   } catch (error) { db.close(); throw error; }
+  const issues = createSpeciesIssueReports({ db, clock });
   function now() { return Number(clock()); }
   function iso() { return new Date(now()).toISOString(); }
   function transaction(fn, { readOnly = false } = {}) {
@@ -154,15 +165,40 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
   function audit(actor, action, target = null) {
     db.prepare("INSERT INTO audit(actor_id,action,target,created_at) VALUES (?,?,?,?)").run(actor?.id ?? null, action, target, iso());
   }
-  function guardNewSpeciesIdentity(data) {
-    const candidate = sharedSpeciesCollisionKeys(data);
-    for (const row of db.prepare("SELECT v.data FROM objects o JOIN versions v ON v.revision=o.current_revision WHERE o.kind='species'").iterate()) {
-      const prior = sharedSpeciesCollisionKeys(JSON.parse(row.data));
-      check(candidate.scientific !== prior.scientific, 409, "species_identity_exists", "Diese strukturierte Artidentität besteht bereits unter einer anderen Kennung.");
-      check(!candidate.german || candidate.german !== prior.german, 409, "species_name_exists", "Dieser deutsche Artname ist bereits vorhanden.");
-      check(!candidate.asset || candidate.asset !== prior.asset, 409, "species_asset_exists", "Dieser Assetname wird bereits von einer anderen Art verwendet.");
-      check(!candidate.slugs.some(slug => prior.slugs.includes(slug)), 409, "species_slug_exists", "Dieser URL-Slug wird bereits von einer anderen Art verwendet.");
+  let lightroomHandoff;
+  try {
+    if (lightroomCatalogRoot !== undefined) lightroomHandoff = createLightroomHandoff({ db, actor, transaction, audit, iso, now, packageDirectory: lightroomCatalogRoot });
+  } catch (error) { db.close(); throw error; }
+  function speciesIdentityRows({ ignoreArchivedId = null, ignoreActiveId = null } = {}) {
+    return db.prepare(`SELECT v.data FROM objects o JOIN versions v ON v.revision=o.current_revision WHERE o.kind='species'
+      AND (? IS NULL OR o.id<>?)
+      UNION ALL SELECT v.data FROM meta m JOIN versions v ON v.revision=json_extract(m.value, '$.revision')
+      WHERE m.key GLOB 'species_archive:*' AND (? IS NULL OR v.id<>?)`).iterate(ignoreActiveId, ignoreActiveId, ignoreArchivedId, ignoreArchivedId);
+  }
+  function assertSpeciesIdentityAvailable(candidate, prior) {
+    check(!candidate.scientific.some(key => prior.scientific.includes(key)), 409, "species_identity_exists", "Diese strukturierte Artidentität besteht bereits unter einer anderen Kennung.");
+    check(!candidate.german.some(key => prior.german.includes(key)), 409, "species_name_exists", "Dieser deutsche Artname ist bereits vorhanden.");
+    check(!candidate.asset.some(key => prior.asset.includes(key)), 409, "species_asset_exists", "Dieser Assetname wird bereits von einer anderen Art verwendet.");
+    check(!candidate.slugs.some(slug => prior.slugs.includes(slug)), 409, "species_slug_exists", "Dieser URL-Slug wird bereits von einer anderen Art verwendet.");
+  }
+  function guardNewSpeciesIdentity(data, options) {
+    const candidate = speciesRenameIdentityKeys(data);
+    for (const row of speciesIdentityRows(options)) {
+      assertSpeciesIdentityAvailable(candidate, speciesRenameIdentityKeys(JSON.parse(row.data)));
     }
+    for (const prior of speciesRename.reservations(options?.ignoreActiveId || options?.ignoreArchivedId || null)) {
+      assertSpeciesIdentityAvailable(candidate, prior);
+    }
+  }
+  function guardSpeciesDisplayNameCorrection(id, before, next) {
+    if (!assertSharedSpeciesDisplayNameCorrection(before, next)) return;
+    const name = sharedSpeciesCollisionKeys(next).german;
+    for (const row of speciesIdentityRows({ ignoreActiveId: id })) {
+      check(name !== sharedSpeciesCollisionKeys(JSON.parse(row.data)).german,
+        409, "species_name_exists", "Dieser deutsche Artname ist bereits vorhanden.");
+    }
+    check(!speciesRename.reservations(id).some(prior => prior.german.includes(name)), 409,
+      "species_name_exists", "Dieser deutsche Artname ist als frühere Artbezeichnung gebunden.");
   }
   function sessionUser(sessionHash) {
     return db.prepare(`SELECT u.*, s.scope, s.device_id, s.token_hash AS session_hash FROM sessions s JOIN users u ON u.id=s.user_id
@@ -210,12 +246,27 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
     return { token, expiresAt: new Date(expiresAt).toISOString(), scope, user: publicUser(user),
       projectId: db.prepare("SELECT value FROM meta WHERE key='project_id'").get().value };
   }
-  function addDevice(user, label) {
+  function addDevice(user, label, kind = "d") {
     const count = db.prepare("SELECT count(*) AS n FROM devices WHERE user_id=? AND revoked=0 AND expires_at>?").get(user.id, now()).n;
     check(count < 16, 409, "device_limit", "Bitte zuerst ein bestehendes Gerät abmelden.");
-    const token = newToken("d"), id = randomUUID(), expiresAt = now() + 30 * 24 * hours;
-    db.prepare("INSERT INTO devices VALUES (?,?,?,?,?,0,?)").run(id, user.id, tokenHash(token, "d"), short(label, 80, "Gerätename"), expiresAt, iso());
+    const token = newToken(kind), id = randomUUID(), expiresAt = now() + 30 * 24 * hours;
+    db.prepare("INSERT INTO devices VALUES (?,?,?,?,?,0,?)").run(id, user.id, tokenHash(token, kind), short(label, 80, "Gerätename"), expiresAt, iso());
     return { id, token, expiresAt: new Date(expiresAt).toISOString() };
+  }
+  function loginDevice(user, { deviceLabel, deviceRenewal, previousDeviceToken }) {
+    const desktop = deviceRenewal === "desktop", kind = desktop ? "w" : "d";
+    const hash = tokenHash(previousDeviceToken, "d") || tokenHash(previousDeviceToken, "w");
+    const prior = hash && db.prepare("SELECT id,expires_at FROM devices WHERE token_hash=? AND user_id=? AND revoked=0 AND expires_at>?")
+      .get(hash, user.id, now());
+    if (prior && tokenHash(previousDeviceToken, kind)) {
+      return { id: prior.id, token: previousDeviceToken, expiresAt: new Date(prior.expires_at).toISOString() };
+    }
+    if (prior) {
+      db.prepare("UPDATE devices SET revoked=1 WHERE id=?").run(prior.id);
+      db.prepare("DELETE FROM sessions WHERE device_id=?").run(prior.id);
+      audit(user, "device-revoked", prior.id);
+    }
+    return deviceLabel === undefined && !desktop ? null : addDevice(user, deviceLabel, kind);
   }
   // A project process restart invalidates invitations. Issued device credentials
   // still use the normal persistent device/session lifecycle.
@@ -259,13 +310,45 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
     check(row, 404, "object_not_found", "Das Objekt ist nicht vorhanden.");
     return row;
   }
+  function readerVisibleRecord(data) {
+    if (!Object.hasOwn(data, "editorialRubrics")) return data;
+    const { editorialRubrics, ...visible } = data;
+    const sections = data.schemaVersion === 2 ? projectStructuredSpeciesSections(data) : projectLegacySpeciesSections(data);
+    return validateSharedSpecies({ ...visible, editorial: { ...data.editorial, sections } }, data.id);
+  }
   function objectFor(user, row) {
     const readOnly = user.role === "reader" || user.scope === "read";
     const revision = readOnly ? row.approved_revision : row.current_revision;
     check(revision, 404, "object_not_found", "Das Objekt ist nicht freigegeben.");
-    return { ...version(row.kind, row.id, revision), approvedRevision: row.approved_revision,
+    const object = version(row.kind, row.id, revision);
+    if (readOnly && row.kind === "species") object.data = readerVisibleRecord(object.data);
+    return { ...object, approvedRevision: row.approved_revision,
       approval: row.approved_revision === revision ? "approved" : "draft" };
   }
+
+  const websiteTextReservation = createWebsiteTextReservationStore({ db, actor, transaction, audit, clock: now,
+    requireSource(input) {
+      const current = condition => check(condition, 409, "website_text_reservation_changed",
+        "Die gemeinsame Art- oder Seitenfreigabe hat sich geändert. Bitte den Website-Auftrag erneut prüfen.");
+      const find = db.prepare("SELECT current_revision FROM objects WHERE kind=? AND id=?");
+      current(find.get("page", input.pageObjectId)?.current_revision === input.pageRevision
+        && find.get("species", input.speciesId)?.current_revision === input.speciesRevision);
+      const conflict = db.prepare(`SELECT 1 FROM conflicts WHERE resolved_at IS NULL
+        AND ((kind='page' AND object_id=?) OR (kind='species' AND object_id=?)) LIMIT 1`);
+      current(!conflict.get(input.pageObjectId, input.speciesId));
+      const page = version("page", input.pageObjectId, input.pageRevision);
+      const species = version("species", input.speciesId, input.speciesRevision).data;
+      const document = page.data.document;
+      current(page.data.type === PAGE_AUTHORING_TYPE && page.data.approval?.approvalHash === input.approvalHash
+        && page.pageAuthoringEvidence?.trusted === true && page.pageAuthoringEvidence.approvals.some(receipt => receipt.approvalHash === input.approvalHash)
+        && species.type === "fn-species-record" && species.id === input.speciesId && document.slug === input.speciesId
+        && document.species.slug === input.speciesId
+        && document.species.dataSha256 === authoringCheck(() => speciesPageSourceHash(species))
+        && pageAuthoringTargetPath(document) === input.path && input.path.endsWith(`/${species.generated?.URLSlug || input.speciesId}`));
+      const websiteSource = document.sources.find(source => source.id === "public-fn-artseite")?.url || species.editorial.websiteUrl;
+      current(!websiteSource || websiteSource === `https://www.fnwildlifetravel.de${input.path}`);
+    },
+  });
   function insertVersion(user, row, serialized) {
     imageMedia.assertReferences(JSON.parse(serialized));
     const previous = row.current_revision ? version(row.kind, row.id, row.current_revision) : null;
@@ -282,10 +365,45 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
       resolution: row.resolution, resultingRevision: row.resulting_revision };
   }
 
+  const speciesLifecycle = createSpeciesLifecycle({
+    db, actor, writers, transaction, clock: now, iso, version, objectRow, objectFor, insertVersion, audit, identifier, payload,
+    guardNewSpeciesIdentity,
+  });
+  const speciesRename = createSharedSpeciesRename({
+    db, actor, writers, transaction, clock: now, audit, version, objectRow, objectFor, insertVersion, identifier, payload,
+    verifyIdentity: guardNewSpeciesIdentity,
+    ensureNoConflict(id) {
+      check(!db.prepare("SELECT 1 FROM conflicts WHERE kind='species' AND object_id=? AND resolved_at IS NULL LIMIT 1").get(id),
+        409, "species_lifecycle_conflict", "Bitte zuerst den offenen Artkonflikt entscheiden. Alle Fassungen bleiben erhalten.");
+    },
+  });
+
+  const speciesMediaMaintenance = createSpeciesMediaMaintenance({
+    db, actor, transaction, audit, normalMedia, objectRow, version, insertVersion, payload, clock,
+  });
   return {
     speciesCreation: 1,
+    speciesMediaMaintenance,
+    speciesLifecycle,
+    speciesRename,
     pageEditorialAdoption: 1,
+    pageEditorialRubricChoices: 1,
+    pageEditorialWebsiteUrl: 1,
+    websiteTextReservations: 1,
+    websiteGalleryPartialReorder: 1,
+    websiteTextReservation,
+    ...(lightroomHandoff && { lightroomHandoff }),
     speciesEnrichment: 1,
+    speciesRubrics: 1,
+    speciesPageRubrics: 1,
+    manualSpeciesMedia: 2,
+    speciesPortraitPromptMetadata: 1,
+    speciesMapLink: 1,
+    speciesProtectedMapReview: 1,
+    speciesProposedSoundRejection: 1,
+    speciesSoundTrim: 1,
+    speciesLocalAdoption: 1,
+    speciesLocalMediaReplacement: 1,
     readerCatalogVersions: Object.freeze([1, 2]),
     readerCatalog: (token) => readerCatalog.catalog(token),
     readerCatalogPage: (token, options) => readerCatalog.page(token, options),
@@ -301,6 +419,12 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
     putNormalMedia: (token, id, bytes, options) => normalMedia.put(token, id, bytes, options),
     assertNormalMediaWriteAccess: (token, binding, id) => normalMedia.assertWrite(token, binding, id),
     assertWriteAccess(token) { actor(token, writers, { write: true }); return true; },
+    submitSpeciesIssue(token, speciesId, input) {
+      return transaction(() => issues.submit(actor(token).id, speciesId, input));
+    },
+    listSpeciesIssues(token, options) {
+      return transaction(() => { actor(token, writers, { write: true }); return issues.list(options); }, { readOnly: true });
+    },
     async bootstrap({ confirmed, users }) {
       check(confirmed === true && Array.isArray(users) && users.length >= 2 && users.length <= 20,
         400, "bootstrap_confirmation", "Der einmalige Projektstart benötigt eine ausdrückliche Bestätigung und mindestens zwei Administratoren.");
@@ -318,8 +442,12 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
         return { initialized: true, adminCount: prepared.length };
       });
     },
-    async login({ username: input, password, deviceLabel, scope = "full" } = {}) {
+    async login({ username: input, password, deviceLabel, scope = "full", deviceRenewal = "read", previousDeviceToken } = {}) {
       check(["full", "read"].includes(scope), 400, "invalid_scope", "Unbekannter Sitzungsumfang.");
+      check(deviceRenewal === "read" || deviceRenewal === "desktop" && scope === "full" && typeof deviceLabel === "string",
+        400, "invalid_scope", "Die erneuerbare Desktop-Anmeldung benötigt eine volle Anmeldung und einen Gerätenamen.");
+      check(previousDeviceToken === undefined || scope === "full" && (tokenHash(previousDeviceToken, "d") || tokenHash(previousDeviceToken, "w")),
+        400, "invalid_input", "Die bisherige Desktop-Anmeldung ist ungültig.");
       let name;
       try { name = username(input); } catch { name = null; }
       const key = digest(name ?? "invalid-input"), timestamp = now();
@@ -339,7 +467,7 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           return { rejected: true };
         }
         db.prepare("DELETE FROM login_attempts WHERE key=?").run(key);
-        const device = deviceLabel === undefined ? null : addDevice(fresh, deviceLabel);
+        const device = loginDevice(fresh, { deviceLabel, deviceRenewal, previousDeviceToken });
         const result = session(fresh, { deviceId: device?.id ?? null, scope });
         if (device) result.device = device;
         audit(fresh, "login");
@@ -350,10 +478,12 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
     },
     refresh(deviceToken) {
       return transaction(() => {
+        // Only the password-authenticated desktop login can issue this token class.
+        const desktopHash = tokenHash(deviceToken, "w");
         const row = db.prepare(`SELECT u.*, d.id AS device_id, d.expires_at FROM devices d JOIN users u ON u.id=d.user_id
-          WHERE d.token_hash=? AND d.revoked=0 AND d.expires_at>? AND u.blocked=0`).get(tokenHash(deviceToken, "d"), now());
+          WHERE d.token_hash=? AND d.revoked=0 AND d.expires_at>? AND u.blocked=0`).get(desktopHash || tokenHash(deviceToken, "d"), now());
         check(row, 401, "authentication_required", "Bitte erneut anmelden.");
-        return session(row, { deviceId: row.device_id, scope: "read", expiresAt: Math.min(now() + 12 * hours, row.expires_at) });
+        return session(row, { deviceId: row.device_id, scope: desktopHash ? "full" : "read", expiresAt: Math.min(now() + 12 * hours, row.expires_at) });
       });
     },
     issueReadPairing(token) {
@@ -525,7 +655,12 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
         return result;
       }, { readOnly: true });
     },
-    getObject(token, kind, id) { return objectFor(actor(token), objectRow(kind, id)); },
+    getObject(token, kind, id) {
+      const user = actor(token);
+      check(kind !== "species" || user.scope !== "full" || !writers.includes(user.role) || !speciesLifecycle.isArchived(id),
+        409, "species_archived", "Die Art ist gelöscht. Gelöschte Arten können als Arbeitsfassung wiederhergestellt werden.");
+      return objectFor(user, objectRow(kind, id));
+    },
     createObject(token, { kind, id, data, requireAdmin = false, boundSpeciesCreation = false, expectedProjectId, expectedUserId, expectedRole, expectedUserVersion } = {}) {
       check(typeof requireAdmin === "boolean", 400, "invalid_input", "Die Importberechtigung muss ausdrücklich angegeben sein.");
       check(typeof boundSpeciesCreation === "boolean" && (!boundSpeciesCreation || kind === "species" && data?.type === "fn-species-record" && data.schemaVersion === 1),
@@ -538,16 +673,20 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
         if (boundSpeciesCreation) check(expectedUserId === user.id && expectedProjectId === db.prepare("SELECT value FROM meta WHERE key='project_id'").get().value
           && expectedRole === user.role && Number.isSafeInteger(expectedUserVersion) && expectedUserVersion === user.version,
         409, "species_creation_changed", "Projekt, Person oder Berechtigung wurden seit der Artvorschau geändert. Es wurde keine Art angelegt.");
-        check(!db.prepare("SELECT id FROM objects WHERE kind=? AND id=?").get(kind, id), 409, "object_exists", "Das Objekt ist bereits vorhanden.");
+        check(!db.prepare("SELECT id FROM objects WHERE kind=? AND id=?").get(kind, id)
+          && (kind !== "species" || !speciesLifecycle.isArchived(id)),
+        409, "object_exists", "Das Objekt ist bereits vorhanden oder archiviert.");
         if (kind === "species") {
           check(!(data.type === "fn-species-record" && data.schemaVersion === 2), 409, "species_record_adoption_required",
             "Eine redaktionelle Leserfassung wird ausschließlich aus einer vorhandenen Art und einem gespeicherten Seitenentwurf übernommen.");
           if (data.type === "fn-species-record") guardNewSpeciesIdentity(data);
+          else for (const prior of speciesRename.reservations(null)) assertSpeciesIdentityAvailable(speciesRenameIdentityKeys(data), prior);
           guardSpeciesRecordTransition({ objectId: id, before: null, next: JSON.parse(serialized) }); imageMedia.assertReferences(JSON.parse(serialized));
         }
         const evidence = kind === "page" ? altGuard(user, id, null, JSON.parse(serialized)) : [];
         const row = { kind, id, current_revision: null }, revision = insertVersion(user, row, serialized);
         db.prepare("INSERT INTO objects VALUES (?,?,?,NULL)").run(kind, id, revision);
+        if (boundSpeciesCreation) speciesLifecycle.markCreation(id, user.id);
         saveAltReceipts(user, id, revision, evidence);
         audit(user, "object-created", `${kind}/${id}`);
         return objectFor(user, objectRow(kind, id));
@@ -573,6 +712,8 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           return { ...JSON.parse(prior.result), replayed: true };
         }
         // Offline changes deliberately cannot create an absent object.
+        check(kind !== "species" || !speciesLifecycle.isArchived(id), 409, "species_archived",
+          "Die Art ist gelöscht. Die vorgemerkte Änderung kann nach einer Wiederherstellung geprüft werden.");
         const row = objectRow(kind, id);
         if (enrichment) {
           const projectId = db.prepare("SELECT value FROM meta WHERE key='project_id'").get().value;
@@ -585,6 +726,18 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           expectedSourceBindings: enrichment.sourceBindings, result: enrichment.result }) : null;
         if (projection) check(projection.complete && projection.changes.length > 0 && digest(objectJson(projection.data)) === enrichment.targetDataHash,
           409, "species_enrichment_review_changed", "Der Vorschlag entspricht nicht vollständig der geprüften Zielfassung. Bitte erneut prüfen.");
+        const replacement = enrichment?.result.localAdoption?.replaceMediaGroup;
+        const previousSlots = replacement ? LOCAL_ADOPTION_MEDIA_GROUPS[replacement].filter(slot => NORMAL_MEDIA_SLOTS.includes(slot))
+          : enrichment?.result.manualAsset?.acquisition === "pipeline" ? ["map.jpg"] : [];
+        for (const slot of previousSlots) {
+          const previous = normalMediaBinding(base.data, { projectId: enrichment.actor.projectId, slot });
+          let backedUp = !previous;
+          if (previous) {
+            try { backedUp = normalMedia.get(token, previous.contentId).complete; }
+            catch (error) { if (error.code !== "normal_media_not_found") throw error; }
+          }
+          check(backedUp, 409, "species_media_backup_unavailable", "Die bisherige Artdatei braucht vor dem Austausch eine geprüfte Originalkopie.");
+        }
         const serialized = projection ? objectJson(projection.data) : submitted, proposed = JSON.parse(serialized);
         if (kind === "species") {
           if (proof) {
@@ -593,6 +746,7 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
             verifyPageEditorialAdoption({ pageObject: objectFor(user, pageRow), speciesObject: base, projectId,
               actor: { id: user.id, projectId, role: user.role }, data: proposed, intent: proof });
           } else if (!projection) guardSpeciesRecordTransition({ objectId: id, before: base.data, next: proposed });
+          guardSpeciesDisplayNameCorrection(id, base.data, proposed);
           imageMedia.assertReferences(proposed);
         }
         const evidence = kind === "page" ? altGuard(user, id, base.data, JSON.parse(serialized)) : [];
@@ -610,7 +764,9 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           if (projection) for (const slot of NORMAL_MEDIA_SLOTS) {
             const file = proposed.assets.files[slot];
             const before = base.data.assets.files[slot];
-            if (file && !file.url && (file.sha256 !== before?.sha256 || file.bytes !== before.bytes)) {
+            const manualSlot = enrichment.result.manualAsset?.slot;
+            if (file && !file.url && (manualSlot === slot || manualSlot === "sound.mp3" && slot === "spectrogram.webp"
+              || file.sha256 !== before?.sha256 || file.bytes !== before.bytes)) {
               db.prepare("INSERT OR IGNORE INTO meta VALUES (?,'1')").run(enrichmentMediaKey(id, slot, file.sha256));
             }
           }
@@ -661,6 +817,7 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
         check(row.current_revision === expectedRevision, 409, "object_changed", "Vor der Freigabe bitte die neue Version prüfen.");
         const current = version(kind, id, row.current_revision);
         if (kind === "species") {
+          readerVisibleRecord(current.data);
           if (readerCatalogVersion === 2) {
             const reader = readerCatalog.requireReady(token, current.data);
             check(digest(canonicalJson(reader, { maxBytes: 4 * 1024 * 1024, maxNodes: 300000 })) === expectedReaderHash,
@@ -676,7 +833,10 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           409, "page_approval_required", "Ein Artseitenentwurf benötigt seine aktive serverbelegte fachliche Endfreigabe.");
         if (row.approved_revision !== expectedRevision) {
           db.prepare("UPDATE objects SET approved_revision=? WHERE kind=? AND id=?").run(expectedRevision, kind, id);
-          if (kind === "species") db.prepare("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_revision'").run();
+          if (kind === "species") {
+            speciesLifecycle.finishCreation(id);
+            db.prepare("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='catalog_revision'").run();
+          }
           audit(user, "object-approved", `${kind}/${id}`);
         }
         return { ...objectFor(user, objectRow(kind, id)), internalOnly: true, externalPublication: "not-performed" };
@@ -711,11 +871,11 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
           const serialized = strategy === "proposed" ? conflict.proposed_data : payload(row.kind, row.id, data);
           if (row.kind === "species") {
             const before = version(row.kind, row.id, row.current_revision).data, next = JSON.parse(serialized);
-            check(!(next?.type === "fn-species-record" && next.schemaVersion === 2)
-              || before.schemaVersion === 2 && canonicalJson(before.editorial, { maxBytes: 4 * 1024 * 1024, maxNodes: 300000 })
-                === canonicalJson(next.editorial, { maxBytes: 4 * 1024 * 1024, maxNodes: 300000 }),
+            const base = JSON.parse(conflict.base_data), proposed = JSON.parse(conflict.proposed_data);
+            check(!isPageEditorialAdoptionChange(base, proposed) && !isPageEditorialAdoptionChange(before, next),
             409, "editorial_adoption_review_required", "Die redaktionelle Übernahme muss mit der aktuellen Art und Seite neu geprüft werden. Alle Fassungen bleiben erhalten.");
             guardSpeciesRecordTransition({ objectId: row.id, before, next });
+            guardSpeciesDisplayNameCorrection(row.id, before, next);
           }
           const evidence = row.kind === "page" ? altGuard(user, row.id, version(row.kind, row.id, row.current_revision).data, JSON.parse(serialized)) : [];
           revision = insertVersion(user, row, serialized);
@@ -736,6 +896,6 @@ export function createSharedProjectStore({ filename, localStorageConfirmed = fal
         return buildCatalog({ revision: db.prepare("SELECT value FROM meta WHERE key='catalog_revision'").get().value, generatedAt: iso(), species });
       }, { readOnly: true });
     },
-    close() { pairings.clear(); db.close(); }
+    close() { pairings.clear(); speciesLifecycle.close(); speciesRename.close(); db.close(); }
   };
 }

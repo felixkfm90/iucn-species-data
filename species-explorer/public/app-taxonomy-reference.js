@@ -948,7 +948,7 @@
       explicitNameChoice = true;
       germanInput.value = event.target.value;
       onNamesChanged();
-      setMessage("Deutsche Namensvariante gewählt. Die globale Übernahme erfolgt erst nach dem Speichern der Art.", "info");
+      setMessage("Deutsche Namensvariante gewählt. Nach der bestätigten Artanlage gilt sie auch für die Taxonomie und Lightroom auf diesem PC.", "info");
     });
 
     return Object.freeze({

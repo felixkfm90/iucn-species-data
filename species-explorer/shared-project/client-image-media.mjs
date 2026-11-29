@@ -87,12 +87,34 @@ export function createClientImageMedia({ run, store, capture, online, ensureOpen
       409, "media_binding_changed", "Die Bildablage gehört nicht mehr zur geprüften Anmeldung.");
     return bindingStill(binding, true);
   }
-  async function remoteMetadata(id, binding) {
-    const result = await authenticated(`media/${id}`);
+  async function remoteMetadata(id, binding, signal) {
+    const result = await authenticated(`media/${id}`, { signal });
     if (result.status !== 200) throw actionError(result);
     const metadata = validateClientImageMetadata(result.value, { projectId: binding.projectId, incomplete: true });
     check(metadata.id === id, 409, "image_media_changed", "Der Dienst hat eine andere Bildkennung geliefert.");
     bindingStill(binding, true); return { metadata, complete: result.value.complete === true };
+  }
+  async function remoteBytes(metadata, signal) {
+    const result = await authenticated(`media/${metadata.id}/content`, { responseType: "buffer",
+      maxResponseBytes: metadata.bytes, signal });
+    if (result.status !== 200) throw actionError(result);
+    check(result.headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === metadata.mimeType
+      && result.headers?.get("x-content-sha256") === metadata.sha256
+      && (!result.headers?.has("content-length") || Number(result.headers.get("content-length")) === metadata.bytes),
+    409, "image_media_changed", "Die Bildantwort besitzt keine passende Format- und Quellenbindung.");
+    const { format } = verifyClientImageBytes(metadata, result.value);
+    await decode(result.value, { ...decodeOptions, format, ...(signal ? { signal } : {}) });
+    return result.value;
+  }
+  async function readLocalImage(id, binding, signal) {
+    const local = store.media.get(binding.id, id);
+    if (binding.readOnly) store.media.assertReadable(binding.id, id);
+    check(local?.buffer, 404, "image_media_not_local", "Dieses Bild wurde auf diesem Gerät noch nicht heruntergeladen.");
+    const { format } = verifyClientImageBytes(local.metadata, local.buffer);
+    await decode(local.buffer, { ...decodeOptions, format, ...(signal ? { signal } : {}) });
+    ensureOpen(); const current = bindingStill(binding);
+    if (current.readOnly) store.media.assertReadable(current.id, id);
+    return { ...local.metadata, buffer: Buffer.from(local.buffer) };
   }
   async function remember(id, binding) {
     const value = await remoteMetadata(id, binding);
@@ -140,14 +162,28 @@ export function createClientImageMedia({ run, store, capture, online, ensureOpen
           return { ...store.media.save(binding.id, metadata, bytes), complete: true };
         });
       },
-      readImage: (id) => run(async () => {
-        const binding = capture(), local = store.media.get(binding.id, id);
-        if (binding.readOnly) store.media.assertReadable(binding.id, id);
-        check(local?.buffer, 404, "image_media_not_local", "Dieses Bild wurde auf diesem Gerät noch nicht heruntergeladen.");
-        const { format } = verifyClientImageBytes(local.metadata, local.buffer); await decode(local.buffer, { ...decodeOptions, format });
-        ensureOpen(); const current = bindingStill(binding);
-        if (current.readOnly) store.media.assertReadable(current.id, id);
-        return { ...local.metadata, buffer: Buffer.from(local.buffer) };
+      readImage: (id) => run(() => readLocalImage(id, capture())),
+      readImageForView: (reference, { signal } = {}) => run(async () => {
+        const binding = capture();
+        check(MANAGED_IMAGE_ID.test(reference?.id || "") && reference.projectId === binding.projectId,
+          409, "image_media_changed", "Dieses Bild gehört nicht zur aktuellen Projektfassung.");
+        try {
+          signal?.throwIfAborted();
+          let local;
+          try { local = await readLocalImage(reference.id, binding, signal); }
+          catch (error) { if (!["image_media_not_local", "image_media_unknown"].includes(error.code)) throw error; }
+          if (local) {
+            check(same(local, reference), 409, "image_media_changed", "Die lokale Bilddatei passt nicht zur gewählten Galerie.");
+            return local;
+          }
+          const { metadata, complete } = await remoteMetadata(reference.id, binding, signal);
+          check(complete && same(metadata, reference), 409, "image_media_changed", "Die Projektbilddatei passt nicht zur gewählten Galerie.");
+          const buffer = await remoteBytes(metadata, signal);
+          ensureOpen(); bindingStill(binding, true);
+          return { ...metadata, buffer };
+        } finally {
+          check(!signal?.aborted, 409, "image_media_cancelled", "Die Bildansicht wurde beendet.");
+        }
       }),
       describeImage: (id) => run(() => { const binding = capture(); if (binding.readOnly) store.media.assertReadable(binding.id, id); return store.media.describe(binding.id, id); }),
       refreshMetadata: (id) => run(async () => {
@@ -157,15 +193,9 @@ export function createClientImageMedia({ run, store, capture, online, ensureOpen
       downloadImage: (id) => run(async () => {
         check(MANAGED_IMAGE_ID.test(id), 400, "invalid_image_media", "Die Bildkennung ist ungültig.");
         const binding = capture(); await supported(binding); const metadata = await remember(id, binding);
-        const result = await authenticated(`media/${id}/content`, { responseType: "buffer", maxResponseBytes: CLIENT_IMAGE_LIMITS.imageBytes });
-        if (result.status !== 200) throw actionError(result);
-        check(result.headers?.get("content-type")?.split(";")[0].trim().toLowerCase() === metadata.mimeType
-          && result.headers?.get("x-content-sha256") === metadata.sha256
-          && (!result.headers?.has("content-length") || Number(result.headers.get("content-length")) === metadata.bytes),
-        409, "image_media_changed", "Die Bildantwort besitzt keine passende Format- und Quellenbindung.");
-        const { format } = verifyClientImageBytes(metadata, result.value); await decode(result.value, { ...decodeOptions, format });
+        const bytes = await remoteBytes(metadata);
         await budget(store.media.admissionBytes(metadata, { buffer: true })); ensureOpen(); bindingStill(binding, true);
-        store.media.save(binding.id, metadata, result.value, { uploaded: true }); return { ...metadata, complete: true };
+        store.media.save(binding.id, metadata, bytes, { uploaded: true }); return { ...metadata, complete: true };
       }),
       budget: () => run(() => budget()),
     }),

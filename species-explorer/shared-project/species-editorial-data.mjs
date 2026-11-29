@@ -2,19 +2,22 @@ import { isProxy } from "node:util/types";
 import { check } from "./errors.mjs";
 import { canonicalJson } from "./security.mjs";
 import { validatePublicCatalogUrl } from "./catalog.mjs";
+import { isValidReaderOverviewText } from "./reader-catalog.mjs";
 import { validateEditorialSourceBindings } from "./species-editorial-intent.mjs";
 import { identifier, sourceBinding, text } from "../page-authoring/contract.mjs";
 import { NORMAL_ASSET_FILES, normalizeAssetMetadata, normalizeBlocks, emptySectionHash, hasContent } from "../page-authoring/model.mjs";
 
 const EDITORIAL_KEYS = ["websiteUrl", "title", "introduction", "sections", "sources", "galleryRequested", "gallery", "normalAssets", "sourceBindings"];
+const OPTIONAL_EDITORIAL_KEYS = ["overviewText"];
 const ASSET_KEYS = ["id", "projectId", "sha256", "bytes", "mimeType", "attribution"];
 const JSON_LIMIT = { maxBytes: 2 * 1024 * 1024, maxNodes: 300000 };
 const CODE = "invalid_reader_editorial";
 const MESSAGE = "Die redaktionelle Leserfassung ist unvollständig oder enthält unzulässige Daten.";
 
-function exact(value, keys) {
+function exact(value, keys, optional = []) {
   check(value && typeof value === "object" && !Array.isArray(value)
-    && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key)), 400, CODE, MESSAGE);
+    && keys.every(key => Object.hasOwn(value, key)) && Object.keys(value).every(key => keys.includes(key) || optional.includes(key)),
+  400, CODE, MESSAGE);
 }
 
 // Check descriptors before cloning: neither hidden fields, accessors, proxies nor
@@ -77,13 +80,14 @@ function emptyDecision(value, section) {
 /** Exact, lossless rich source. This validates claims, not current server heads. */
 export function validateReaderEditorial(input, { projectId, speciesId } = {}) {
   const value = cloneData(input);
-  exact(value, EDITORIAL_KEYS);
+  exact(value, EDITORIAL_KEYS, OPTIONAL_EDITORIAL_KEYS);
   const binding = validateEditorialSourceBindings(value.sourceBindings);
   check((projectId === undefined || binding.projectId === projectId)
     && (speciesId === undefined || binding.species.id === speciesId), 400, CODE,
   "Die redaktionelle Leserfassung gehört nicht zu dieser Art oder diesem Projekt.");
   if (value.websiteUrl !== null) validatePublicCatalogUrl(value.websiteUrl);
   text(value.title, 300);
+  if (Object.hasOwn(value, 'overviewText')) check(isValidReaderOverviewText(value.overviewText), 400, CODE, MESSAGE);
   unchanged(value.introduction, normalizeBlocks(value.introduction));
   check(Array.isArray(value.sections) && value.sections.length >= 2 && value.sections.length <= 100, 400, CODE, MESSAGE);
   for (const [index, section] of value.sections.entries()) {
@@ -126,10 +130,11 @@ export function validateReaderEditorial(input, { projectId, speciesId } = {}) {
 /** Strip only the projector envelope; rich content itself is never flattened. */
 export function readerEditorialFromProjection(input) {
   const projection = cloneData(input, { maxBytes: 4 * 1024 * 1024, maxNodes: 300000 });
-  exact(projection, ["kind", "schemaVersion", ...EDITORIAL_KEYS, "readerApproved", "externalPublication"]);
+  exact(projection, ["kind", "schemaVersion", ...EDITORIAL_KEYS, "readerApproved", "externalPublication"], OPTIONAL_EDITORIAL_KEYS);
   check(projection.kind === "page-editorial-projection" && projection.schemaVersion === 1
     && projection.readerApproved === false && projection.externalPublication === "not-performed", 400, CODE, MESSAGE);
-  return validateReaderEditorial(Object.fromEntries(EDITORIAL_KEYS.map(key => [key, projection[key]])));
+  return validateReaderEditorial(Object.fromEntries([...EDITORIAL_KEYS, ...OPTIONAL_EDITORIAL_KEYS]
+    .filter(key => Object.hasOwn(projection, key)).map(key => [key, projection[key]])));
 }
 
 function blocksAsText(blocks) {
@@ -141,13 +146,13 @@ function sourcesAsText(values) {
 }
 
 /** Derived display only. The stored rich structures remain the authoritative source. */
-export function readerEditorialSectionsAsText(input) {
+export function readerEditorialSectionsAsText(input, displaySections) {
   const editorial = validateReaderEditorial(input), used = new Set(editorial.sections.map(section => section.id));
   function freeId(wanted) { let id = wanted; while (used.has(id)) id += "-text"; used.add(id); return id; }
   const result = [];
   const introduction = blocksAsText(editorial.introduction);
   if (introduction) result.push({ id: freeId("introduction"), title: "Einleitung", text: introduction, intentionallyEmpty: false });
-  for (const section of editorial.sections) {
+  for (const section of displaySections ?? editorial.sections) {
     const body = blocksAsText(section.blocks), references = sourcesAsText(section.sources);
     result.push({ id: section.id, title: section.title, text: [body, references ? `Quellen:\n${references}` : ""].filter(Boolean).join("\n\n"),
       intentionallyEmpty: !hasContent(section.blocks) && !references && section.emptyDecision !== null });

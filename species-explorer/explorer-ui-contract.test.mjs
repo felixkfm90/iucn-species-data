@@ -319,10 +319,8 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.match(modularAppSource, /class="audio-visual"/);
   assert.match(modularAppSource, /audio-progress-marker/);
   assert.match(appMediaSource, /requestAnimationFrame/);
-  assert.match(
-    appMediaSource,
-    /const seekFromPointer = async \(event\) => \{[\s\S]*audio\.currentTime = progress \* audio\.duration;[\s\S]*await audio\.play\(\)/,
-  );
+  assert.match(appMediaSource, /visual\.addEventListener\("click", seekFromPointer\)/);
+  assert.match(appMediaSource, /audio\.addEventListener\("loadedmetadata", updateDuration\)/);
   assert.match(appPresentationSource, /Gefährdet/);
   assert.match(modularAppSource, /IUCN-Daten abgerufen/);
   assert.match(appPresentationSource, /function formatSexSpecificDataValue\(value\)/);
@@ -381,7 +379,7 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.match(modularAppSource, /indicator\.addEventListener\("click"/);
   assert.match(
     appNewSpeciesWorkflowSource,
-    /beforeClose: \(\) => \{\s*if \(busy \|\| pipelineBusy \|\| namePreferencePreparing \|\| abortPending\) return false;[\s\S]*?discardDraft\(\);[\s\S]*?form\.reset\(\);[\s\S]*?resetAll\(\);/,
+    /beforeClose: \(\) => \{\s*if \(busy \|\| sharedMediaBusy \|\| sharedJournalPending \|\| pipelineBusy \|\| namePreferencePreparing \|\| abortPending\) return false;[\s\S]*?discardDraft\(\);[\s\S]*?form\.reset\(\);[\s\S]*?resetAll\(\);/,
   );
   assert.match(appNewSpeciesWorkflowSource, /class="new-species-map-file-input" type="file"/);
   assert.match(appNewSpeciesWorkflowSource, /mapReview\.addEventListener\(eventName/);
@@ -407,7 +405,7 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.match(modularAppSource, /\/api\/pipeline\/assets\/review/);
   assert.match(modularAppSource, /autoStart/);
   assert.match(modularAppSource, /startCurrentPipelinePreview/);
-  assert.match(htmlSource, /Geschützte und fehlende Karten erneut suchen/);
+  assert.match(htmlSource, /Karten prüfen/);
   assert.match(appPipelineSource, /NC- und fehlende Sounds erneut suchen/);
   assert.doesNotMatch(appSource, /Fehlende Artporträts ergänzen/);
   assert.doesNotMatch(appSource, /strikten Ein-Bild-Regel/);
@@ -622,7 +620,8 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.match(appMeasurementsSource, /data-measurement="\$\{escapeHtml\(kind\)\}"/);
   assert.match(modularAppSource, /form\.elements\.sizeSexed/);
   assert.match(modularAppSource, /form\.elements\.weightSexed/);
-  assert.match(modularAppSource, /name="lifeExpectancyUnit"/);
+  assert.match(modularAppSource, /kind: "lifeExpectancy",\s+label: "Lebenserwartung"/);
+  assert.match(appMeasurementsSource, /name="\$\{escapeHtml\(kind\)\}Unit"/);
   assert.match(speciesModelSource, /function formatTaxonomyName\(value\)/);
   assert.match(updateSource, /createSpeciesDataPipeline\(/);
   assert.doesNotMatch(appSource, /Taxonomie und Name sind in Phase 7\.4 gesperrt\./);
@@ -702,9 +701,10 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
     modularAppSource,
     /<div class="section-actions detail-actions edit-only"[\s\S]*edit-species-open[\s\S]*delete-species-open/,
   );
-  assert.match(appMediaSource, /function inlineEditButton\(section\)/);
-  assert.match(appMediaSource, /function inlineDeleteButton\(assetType, label\)/);
-  assert.match(appMediaSource, /function inlineRestoreButton\(assetType, backup = null\)/);
+  assert.match(appMediaSource, /function inlineEditButton\(section, sharedMedia = null\)/);
+  assert.match(appMediaSource, /data-shared-media-edit="\$\{escapeHtml\(sharedMedia\.mode\)\}"/);
+  assert.match(appMediaSource, /function inlineDeleteButton\(assetType, label, shared = false\)/);
+  assert.match(appMediaSource, /function inlineRestoreButton\(assetType, backup = null, shared = false\)/);
   assert.match(appMediaSource, /function sectionActions\(/);
   assert.match(appAssetMaintenanceSource, /\/assets\/\$\{assetType\}\/restore/);
   assert.match(appAssetMaintenanceSource, /\/assets\/\$\{assetType\}\/delete/);
@@ -792,14 +792,10 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.doesNotMatch(htmlSource, /Taxonomiereferenz\s*·\s*optional/);
   assert.match(
     htmlSource,
-    /data-pipeline-mode="all"[\s\S]*data-pipeline-mode="missing"[\s\S]*data-pipeline-mode="manual-maps"/,
+    /data-shared-pipeline-mode="all"[\s\S]*data-shared-pipeline-mode="missing"[\s\S]*data-shared-pipeline-mode="manual-maps"/,
   );
-  assert.match(htmlSource, /data-pipeline-mode="missing"/);
-  assert.match(htmlSource, /data-pipeline-mode="all"/);
-  assert.match(htmlSource, /data-pipeline-mode="manual-maps"/);
-  assert.match(htmlSource, /data-pipeline-mode="nc-sounds"/);
-  assert.doesNotMatch(htmlSource, /data-pipeline-mode="portraits"/);
-  assert.match(htmlSource, /data-pipeline-mode="cleanup"/);
+  assert.match(htmlSource, /data-shared-pipeline-mode="nc-sounds"/);
+  assert.doesNotMatch(htmlSource, /data-pipeline-mode="/);
   assert.match(htmlSource, /id="pipeline-dialog"/);
   assert.match(htmlSource, /id="edit-mode-toggle"/);
   assert.match(htmlSource, /id="edit-mode-toggle"[^>]*>🔒<\/button>/);
@@ -812,11 +808,9 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.match(modularAppSource, /openPreview\("transfer", \{ transfer: true \}\)/);
   assert.match(htmlSource, /id="pipeline-mode-choice"/);
   assert.match(htmlSource, /Datenbank-Aktionen/);
-  assert.match(htmlSource, /Daten aktualisieren/);
   assert.match(htmlSource, /Backup und Einstellungen/);
-  assert.match(htmlSource, /<details class="action-group action-group-danger">/);
-  assert.match(htmlSource, /Neue\/Unvollständige Arten aktualisieren/);
-  assert.match(htmlSource, /Geschützte und fehlende Karten erneut bei IUCN prüfen/);
+  assert.match(htmlSource, /Unvollständige Arten/);
+  assert.match(htmlSource, /Karten prüfen/);
   assert.match(htmlSource, /id="asset-review-dialog"/);
   assert.match(htmlSource, /id="asset-review-list"/);
   assert.match(htmlSource, /id="asset-review-map-lightbox"/);
@@ -894,6 +888,10 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.doesNotMatch(appSource, /elements\.speciesPanel\.style\.height = `\$\{targetHeight\}px`/);
   assert.doesNotMatch(appSource, /window\.addEventListener\("resize", syncSpeciesPanelHeight\)/);
   assert.match(cssSource, /\.audio-visual\s*\{[^}]*height:\s*clamp\(64px,\s*4\.5vw,\s*84px\)/s);
+  for (const selector of [".audio-visual img", ".new-species-review-spectrogram img", ".sound-preview-spectrogram"]) {
+    const rule = cssSource.split(`${selector} {`)[1]?.split("}")[0];
+    assert.match(rule ?? "", /height:\s*auto[\s\S]*aspect-ratio:\s*auto 25 \/ 6/);
+  }
   assert.match(modularAppSource, /JPEG- oder PNG-Datei bis 20 MB oder direkter Karten-JPEG-Link/);
   assert.match(modularAppSource, /accept="\.jpg,\.jpeg,\.png,image\/jpeg,image\/png"/);
   assert.match(cssSource, /\.new-species-fields\s*\{[^}]*grid-template-columns/s);

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
@@ -12,18 +13,25 @@ import { createInitialProjectImport } from "./initial-import.mjs";
 import { createSharedProjectClient } from "./client.mjs";
 import { createLocalNormalMediaReader } from "./local-normal-media.mjs";
 import { normalMediaBinding } from "./normal-media.mjs";
+import { speciesNormalAssetMetadata } from "./species-editorial.mjs";
+import { projectSpeciesEnrichment } from "./species-enrichment.mjs";
 import { ProjectError } from "./errors.mjs";
-import { createTestWebp } from "../server-test-fixtures.mjs";
+import { createTestJpeg, createTestWebp } from "../server-test-fixtures.mjs";
+import { writeManagedAssetBackup } from "../asset-backups.mjs";
+import { resolveFfmpegPath } from "../../scripts/spectrogram-renderer.mjs";
+import { validateImageDecode } from "../../scripts/image-validation.mjs";
 import { buildCatalog } from "./catalog.mjs";
 import { createWorkingImportSource } from "../species-content/working-import-source.mjs";
+import { createLocalWorkingImportSource } from "../species-content/local-working-source.mjs";
 import { objectJson } from "./security.mjs";
 
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const denied = (code) => (error) => error.code === code;
-async function scoped(fn, { realMedia = false, ...serviceOptions } = {}) {
+async function scoped(fn, { realMedia = false, localOriginals = false, fullImageDecode = false, ...serviceOptions } = {}) {
   const f = fixture(), controllers = []; let remote, service;
   try {
-    const imageDecode = async () => ({ width: 8, height: 8 }), realPortrait = realMedia ? createTestWebp() : null;
+    const imageDecode = fullImageDecode ? validateImageDecode : async () => ({ width: 8, height: 8 });
+    const realPortrait = realMedia ? createTestWebp() : null;
     const initialized = await f.initialized(realMedia ? { imageDecode } : {}), assetsRoot = path.join(f.root, "species-assets");
     const input = ["Strix", "Bubo"].map((genus, index) => ({ german: `Testkauz ${index + 1}`, english: `Fixture owl ${index + 1}`, genus,
       species: "fixture", size: "20 cm", weight: "400 g", life_expectancy: "10 Jahre", originalPrivate: { keep: index } }));
@@ -33,7 +41,8 @@ async function scoped(fn, { realMedia = false, ...serviceOptions } = {}) {
       catalog: buildCatalog({ revision: "isolated-working-fixture", species: input.map((entry, index) => ({ ...publicSpecies(ids[index]),
         scientificName: `${entry.genus} ${entry.species}`, commonName: entry.german })) }),
       assetOverrides: { version: 1, assets: {} }, taxonomyOverrides: { version: 1, species: {} }, assessmentBindings: {},
-      bindings: ids.map((id, index) => ({ id, assetName: `Testkauz${index + 1}`, generalSectionId: null, embeddedGeneralText: null })) };
+      bindings: ids.map((id, index) => ({ id, assetName: localOriginals ? input[index].german : `Testkauz${index + 1}`,
+        generalSectionId: null, embeddedGeneralText: null })) };
     for (const binding of source.bindings) {
       await fs.mkdir(path.join(assetsRoot, binding.assetName), { recursive: true });
       if (realMedia) {
@@ -41,9 +50,16 @@ async function scoped(fn, { realMedia = false, ...serviceOptions } = {}) {
         await fs.writeFile(path.join(assetsRoot, binding.assetName, "portrait.json"), JSON.stringify({ source: "Synthetic own portrait" }));
       } else await fs.writeFile(path.join(assetsRoot, binding.assetName, "map.jpg"), `Synthetic map ${binding.id}`);
     }
+    if (localOriginals) {
+      const generated = source.speciesData.map((entry, index) => ({ ...entry, "Deutscher Name": source.speciesList[index].german }));
+      const files = { "species_list.json": source.speciesList, "speciesData.json": generated, "lastSavedAssessmentId.json": source.assessmentBindings,
+        "species-assets-overrides.json": source.assetOverrides, "species-taxonomy-overrides.json": source.taxonomyOverrides };
+      await Promise.all(Object.entries(files).map(([name, value]) => fs.writeFile(path.join(f.root, name), JSON.stringify(value))));
+    }
     remote = createSharedProjectHttp({ store: initialized.store }); const address = await remote.listen();
     const reads = [], reader = realMedia ? createLocalNormalMediaReader({ repoRoot: f.root }) : null;
     service = createExplorerSharedProjectService({ filename: path.join(f.root, "client.sqlite"), localStorageConfirmed: true, allowLoopbackHttp: true,
+      ...(localOriginals ? { repoRoot: f.root } : {}),
       ...(realMedia ? { imageDecode, normalMediaReader: { async read(record, options) { reads.push(record.id); return reader.read(record, options); } } } : {}), ...serviceOptions });
     await service.connect({ baseUrl: address.url, username: initialized.a.user.username, password: f.password });
     const adapter = createWorkingImportSource({ assetsRoot, readSources: async () => structuredClone(source) });
@@ -67,6 +83,460 @@ async function mediaResult(controller) {
   }
   assert.fail("Die lokale Bereitstellung hat noch keinen Endzustand gemeldet.");
 }
+
+test("Bestandsvergleich liest neuen Serverstand, meldet Abweichungen und bewahrt Importjournal und beide Arbeitsstände", () => scoped(async ({
+  controller, adapter, source, store, a, assetsRoot,
+}) => {
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: () => adapter.read() } });
+  const plan = await importer.prepare();
+  await importer.apply({ planId: plan.planId, confirmed: true });
+  const same = await importer.compare();
+  assert.deepEqual(same, { counts: { local: 2, project: 2, same: 2, localOnly: 0, projectOnly: 0, different: 0, identity: 0, catalogOnly: 0 }, differences: [] });
+  const first = store.getObject(a.token, "species", "first-owl"), next = structuredClone(first.data);
+  next.input.english = "Private parallel edit";
+  store.submitChange(a.token, { changeId: "comparison-parallel-edit", kind: "species", id: first.id, baseRevision: first.revision, data: next });
+  source.speciesData[1].Status = "EN";
+  const changedPath = path.join(assetsRoot, source.bindings[1].assetName, "map.jpg");
+  await fs.writeFile(changedPath, "Changed local map");
+  const before = importer.receipts(plan.planId), observed = store.listObjects(a.token), report = await importer.compare();
+  assert.equal(report.counts.different, 2);
+  assert.deepEqual(report.differences, [
+    { id: "first-owl", name: "Testkauz 1", category: "different", fields: ["input"], inputKeys: ["english"] },
+    { id: "second-owl", name: "Testkauz 2", category: "different", fields: ["generated", "media"] },
+  ]);
+  assert.deepEqual(importer.receipts(plan.planId), before);
+  assert.deepEqual(store.listObjects(a.token), observed);
+  assert.equal(await fs.readFile(changedPath, "utf8"), "Changed local map");
+  assert.doesNotMatch(JSON.stringify(report), /Private parallel edit|sourceOnly|Changed local map/);
+}));
+
+test("Bestandsvergleich verwirft Ergebnisse bei Wechsel der Projektanmeldung während der lokalen Vorbereitung", () => scoped(async ({
+  controller, adapter, service, address, b, f,
+}) => {
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: async () => {
+    await service.connect({ baseUrl: address.url, username: b.user.username, password: f.password });
+    return adapter.read();
+  } } });
+  await assert.rejects(importer.compare(), denied("comparison_project_changed"));
+  assert.equal(importer.status().plan, null);
+}));
+
+test("Der lesende Bestandsvergleich zeigt wartende Projektarbeit und verwendet nur die bestätigte Serverfassung", () => scoped(async ({
+  controller, adapter, source, service, store, a, b, address, f,
+}) => {
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: () => adapter.read(),
+    readSpeciesForAdoption: async id => ({ record: (await adapter.read()).species.find(record => record.id === id) }) },
+    readTransitionStatus: async () => ({ creation: { state: "checked", open: 1 } }) });
+  const plan = await importer.prepare();
+  await importer.apply({ planId: plan.planId, confirmed: true });
+  const id = "first-owl", onDevice = await service.get("species", id), published = store.getObject(a.token, "species", id);
+  const waiting = structuredClone(onDevice.data);
+  waiting.input.weight = "480 g";
+  await service.editExisting("species", id, { expectedEditRevision: onDevice.editRevision, data: waiting });
+  source.speciesList[0].english = "Local English name";
+
+  const first = await importer.compare();
+  assert.deepEqual(first.projectWork, { queued: 1, conflicts: 0 });
+  assert.deepEqual(first.transitionWork, { creation: { state: "checked", open: 1 } });
+  assert.deepEqual(first.differences, [{ id, name: "Testkauz 1", category: "different", fields: ["input"], inputKeys: ["english"] }]);
+  await assert.rejects(importer.comparePreview({ id, localId: id, revision: published.revision, selected: ["englishName"] }),
+    denied("comparison_pending_work"));
+  assert.equal((await service.get("species", id)).data.input.weight, "480 g");
+  assert.equal(store.getObject(a.token, "species", id).data.input.weight, "400 g");
+
+  const other = structuredClone(published.data);
+  other.input.weight = "430 g";
+  const changed = store.submitChange(b.token, { changeId: "comparison-conflict-fixture", kind: "species", id, baseRevision: published.revision, data: other }).object;
+  await service.sync();
+  const conflicted = await importer.compare();
+  assert.deepEqual(conflicted.projectWork, { queued: 1, conflicts: 1 });
+  assert.deepEqual(conflicted.differences[0].inputKeys, ["english", "weight"]);
+  assert.equal(conflicted.differences[0].manualReview, undefined);
+  assert.equal((await service.get("species", id)).data.input.weight, "480 g");
+  assert.equal(store.getObject(a.token, "species", id).data.input.weight, "430 g");
+
+  const [conflict] = store.listConflicts(b.token);
+  const resolved = store.resolveConflict(b.token, conflict.id, { expectedRevision: changed.revision, strategy: "current" }).object;
+  const archive = store.speciesLifecycle.preview(b.token, id, { action: "archive", expectedRevision: resolved.revision });
+  store.speciesLifecycle.apply(b.token, id, { confirmation: archive.confirmation });
+  for (const result of [await importer.compare(), await importer.compare()]) {
+    assert.equal(result.counts.localOnly, 1);
+    assert.strictEqual(result.differences[0].newDraftReview, undefined);
+    assert.deepEqual(result.projectWork, { queued: 1, conflicts: 1 });
+  }
+  await service.connect({ baseUrl: address.url, username: b.user.username, password: f.password });
+  const secondAccount = await importer.compare();
+  assert.equal(secondAccount.otherProjectQueued, 1);
+  assert.equal(secondAccount.projectWork, undefined);
+}));
+
+test("Eine unvollständige lokale Art zeigt separat geprüfte Arbeitsstände ohne Vergleichsergebnis", () => scoped(async ({
+  controller, adapter, source, assetsRoot,
+}) => {
+  let unreadable = false;
+  const comparisonSource = createWorkingImportSource({ assetsRoot, readSources: async () => {
+    if (unreadable) throw new Error("Fixture: lokale Quellen nicht lesbar");
+    return structuredClone(source);
+  } });
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: () => comparisonSource.read() },
+    readTransitionStatus: async () => ({ creation: { state: "checked", open: 1 } }) });
+  source.speciesData.pop();
+  const expected = { localComparisonIncomplete: true, transitionWork: { creation: { state: "checked", open: 1 } } };
+  assert.deepEqual(await importer.compare(), expected);
+  unreadable = true;
+  assert.deepEqual(await importer.compare(), expected);
+  assert.equal(importer.status().plan, null);
+}));
+
+test("Der Bestandsvergleich gibt nach einem Anmeldewechsel während der Arbeitsprüfung keine lokalen Angaben zurück", () => scoped(async ({
+  controller, adapter, service, address, f, b,
+}) => {
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: () => adapter.read() },
+    readTransitionStatus: async () => {
+      await service.connect({ baseUrl: address.url, username: b.user.username, password: f.password });
+      return { localCaptions: { state: "checked", drafts: 2, approved: 1 } };
+    } });
+  await assert.rejects(importer.compare(), denied("comparison_project_changed"));
+}));
+
+test("der Bestandsvergleich übernimmt nur ausdrücklich ausgewählte manuelle Werte in eine neue Arbeitsfassung", () => scoped(async ({
+  controller, adapter, source, service, store, a,
+}) => {
+  const importer = controller({ sourceAdapter: { ...adapter, readForComparison: () => adapter.read(),
+    readSpeciesForAdoption: async id => ({ record: (await adapter.read()).species.find(record => record.id === id) }) } });
+  const plan = await importer.prepare();
+  await importer.apply({ planId: plan.planId, confirmed: true });
+  const id = "first-owl", first = store.getObject(a.token, "species", id);
+  source.speciesList[0].english = "Local English name";
+  source.speciesList[0].weight = "450 g";
+  const { differences } = await importer.compare();
+  assert.deepEqual(differences[0].manualReview, { revision: first.revision, fields: [
+    { key: "englishName", label: "Englischer Name", local: "Local English name", shared: "Fixture owl 1" },
+    { key: "weight", label: "Gewicht", local: "450 g", shared: "400 g" },
+  ] });
+  const selection = { id, localId: id, revision: first.revision, selected: ["weight"] };
+  await assert.rejects(importer.comparePreview({ ...selection, selected: ["germanName"] }), denied("comparison_manual_selection"));
+  let preview = await importer.comparePreview(selection);
+  assert.deepEqual(preview.changes, [{ key: "weight", field: "Gewicht", before: "400 g", after: "450 g" }]);
+  await assert.rejects(importer.compareStage({ confirmation: preview.confirmation, confirmed: false }), denied("comparison_manual_review_required"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+
+  source.speciesList[0].weight = "500 g";
+  await assert.rejects(importer.compareStage({ confirmation: preview.confirmation, confirmed: true }), denied("comparison_manual_values_changed"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  preview = await importer.comparePreview(selection);
+  const newer = structuredClone(first.data);
+  newer.input.english = "Parallel English name";
+  const accepted = store.submitChange(a.token, { changeId: "comparison-parallel-update", kind: "species", id, baseRevision: first.revision, data: newer });
+  await assert.rejects(importer.compareStage({ confirmation: preview.confirmation, confirmed: true }), denied("comparison_species_changed"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+
+  const serverHead = store.getObject(a.token, "species", id);
+  assert.notEqual(serverHead.revision, first.revision);
+  assert.equal(accepted.status, "applied");
+  preview = await importer.comparePreview({ ...selection, revision: serverHead.revision });
+  assert.deepEqual(await importer.compareStage({ confirmation: preview.confirmation, confirmed: true }), { queued: true, externalPublication: "not-performed" });
+  assert.equal((await service.snapshot()).queuedChanges, 1);
+  assert.equal(store.getObject(a.token, "species", id).data.input.weight, "400 g");
+  await service.sync();
+  const after = store.getObject(a.token, "species", id);
+  assert.equal(after.data.input.weight, "500 g");
+  assert.equal(after.data.input.english, "Parallel English name");
+  assert.deepEqual(after.data.editorial, first.data.editorial);
+  assert.deepEqual(after.data.assets, first.data.assets);
+  assert.equal(after.approvedRevision, first.approvedRevision);
+}));
+
+test("der Bestandsvergleich ergänzt ein fehlendes Artporträt mit exakten Originalbytes ohne andere Dateien oder Fachdaten zu ersetzen", () => scoped(async ({
+  controller, adapter, store, f, a, service, realPortrait,
+}) => {
+  const repoRoot = f.root, working = createLocalWorkingImportSource({ repoRoot });
+  const importer = controller({ sourceAdapter: working });
+  const [record] = (await adapter.read()).species;
+  const { id } = record;
+  delete record.assets.files["portrait.webp"];
+  delete record.assets.files["portrait.json"];
+  record.assets.portraitMetadata = null;
+  record.generated.Status = "VU";
+  record.assets.files["map.jpg"] = { id: `${id}:asset:map.jpg`, bytes: 420, mimeType: "image/jpeg", sha256: "a".repeat(64) };
+  const start = store.createObject(a.token, { kind: "species", id, data: record });
+  const result = await importer.compare();
+  const media = result.differences.find(row => row.id === id)?.mediaReview;
+  assert.equal(media.revision, start.revision);
+  assert.deepEqual(media.groups.map(({ key }) => key), ["portrait"]);
+  const selection = { id, localId: id, revision: start.revision, mediaGroup: "portrait" };
+  await assert.rejects(importer.comparePreview({ ...selection, mediaGroup: "map" }), denied("comparison_manual_review_unavailable"));
+  const enrichment = service.speciesEnrichment, localPortrait = path.join(repoRoot, "species-assets", record.assets.assetName, "portrait.webp");
+  service.speciesEnrichment = { ...enrichment, async prepareLocal(...args) {
+    await fs.writeFile(localPortrait, createTestWebp(75));
+    try { return await enrichment.prepareLocal(...args); }
+    finally { await fs.writeFile(localPortrait, realPortrait); }
+  } };
+  await assert.rejects(importer.comparePreview(selection), denied("local_species_adoption_changed"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  const edit = await service.speciesEditor.get(id);
+  assert.equal((await enrichment.status(id, { sourceScope: edit.sourceScope })).candidate, null);
+  service.speciesEnrichment = enrichment;
+  const preview = await importer.comparePreview(selection);
+  assert.equal(preview.media.label, "Artporträt");
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  assert.deepEqual(await importer.compareStage({ confirmation: preview.confirmation, confirmed: true }), { queued: true, externalPublication: "not-performed" });
+  assert.equal((await service.snapshot()).queuedChanges, 1);
+  await service.sync();
+  const actual = store.getObject(a.token, "species", id);
+  assert.equal(actual.data.generated.Status, "VU", "local LC must not overwrite the shared status");
+  assert.deepEqual(actual.data.assets.files["map.jpg"], record.assets.files["map.jpg"]);
+  assert.equal(actual.data.assets.files["portrait.webp"].sha256, sha(realPortrait));
+  assert.deepEqual(actual.data.assets.portraitMetadata, { source: "Synthetic own portrait" });
+  assert.notEqual(actual.revision, start.revision);
+  assert.equal(actual.approvedRevision, start.approvedRevision);
+  assert.doesNotMatch(JSON.stringify(await importer.compare()), /"groups":\[\{"key":"portrait"/);
+}, { realMedia: true, localOriginals: true }));
+
+test("ein vorhandenes lokales Porträt wird nur einzeln und mit gesicherter Projektdatei ausgetauscht", () => scoped(async ({
+  controller, adapter, store, f, a, service, realPortrait,
+}) => {
+  const sourceAdapter = createLocalWorkingImportSource({ repoRoot: f.root });
+  const importer = controller({ sourceAdapter });
+  const [record] = (await adapter.read()).species;
+  const { id } = record, older = createTestWebp(92), priorMetadata = Buffer.from(JSON.stringify({ source: "Shared original" }));
+  record.assets.files["portrait.webp"] = { ...record.assets.files["portrait.webp"], bytes: older.length, sha256: sha(older) };
+  record.assets.files["portrait.json"] = { ...record.assets.files["portrait.json"], bytes: priorMetadata.length, sha256: sha(priorMetadata) };
+  record.assets.portraitMetadata = JSON.parse(priorMetadata);
+  record.assets.overrides.portrait = { manual: true, protectFromPipeline: true };
+  record.generated.Status = "VU";
+  const start = store.createObject(a.token, { kind: "species", id, data: record });
+  const groups = (await importer.compare()).differences.find(row => row.id === id).mediaReview.groups;
+  assert.deepEqual(groups.map(({ key, replacesExisting }) => [key, replacesExisting]), [["portrait", true]]);
+  const selection = { id, localId: id, revision: start.revision, mediaGroup: "portrait" };
+  await assert.rejects(importer.comparePreview(selection), denied("comparison_manual_review_unavailable"));
+  const preview = await importer.comparePreview({ ...selection, replaceExisting: true });
+  assert.equal(preview.media.replacesExisting, true);
+  const stage = { confirmation: preview.confirmation, confirmed: true };
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  await assert.rejects(importer.compareStage(stage), denied("species_enrichment_original_missing"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  const expectedBinding = { projectId: a.projectId, userId: a.user.id, role: a.user.role };
+  const local = await sourceAdapter.readSpeciesForAdoption(id), newPhoto = local.record.assets.files["portrait.webp"];
+  const sourceResult = { generated: null, assessmentBinding: null, credits: null,
+    files: { "portrait.webp": { sha256: newPhoto.sha256, bytes: newPhoto.bytes, mimeType: newPhoto.mimeType } },
+    localAdoption: { assetName: record.assets.assetName, scientificName: `${record.input.genus} ${record.input.species}`,
+      sourceHash: sha(objectJson(local.record)), assessmentBinding: null, overrides: {}, replaceMediaGroup: "portrait",
+      portraitDetails: { text: local.metadata["portrait.json"], sha256: local.record.assets.files["portrait.json"].sha256,
+        bytes: local.record.assets.files["portrait.json"].bytes } } };
+  const projection = projectSpeciesEnrichment({ speciesObject: start, projectId: a.projectId, result: sourceResult });
+  assert.throws(() => store.submitChange(a.token, { changeId: "unbacked-single-portrait", kind: "species", id, baseRevision: start.revision,
+    enrichment: { schemaVersion: 1, actor: { ...expectedBinding, userVersion: a.user.version }, sourceBindings: projection.sourceBindings,
+      result: sourceResult, targetDataHash: sha(objectJson(projection.data)) } }), denied("species_media_backup_unavailable"));
+  assert.deepEqual(store.getObject(a.token, "species", id), start);
+  const oldImage = store.declareNormalMedia(a.token, { speciesId: id, slot: "portrait.webp", expectedRevision: start.revision,
+    asset: speciesNormalAssetMetadata(start.data, a.projectId, "portrait"), expectedBinding });
+  await store.putNormalMedia(a.token, oldImage.contentId, older, { expectedBinding, mimeType: "image/webp" });
+  assert.equal((await importer.compareStage(stage)).queued, true);
+  await service.sync();
+  const after = store.getObject(a.token, "species", id);
+  assert.deepEqual(after.data.input, start.data.input);
+  assert.deepEqual(after.data.generated, start.data.generated);
+  assert.deepEqual(after.data.editorial, start.data.editorial);
+  assert.equal(after.data.assets.files["portrait.webp"].sha256, sha(realPortrait));
+  assert.deepEqual(after.data.assets.portraitMetadata, { source: "Synthetic own portrait" });
+  assert.equal(store.getNormalMedia(a.token, oldImage.contentId).complete, true);
+  assert.equal(store.getNormalMedia(a.token, normalMediaBinding(after.data,
+    { projectId: a.projectId, slot: "portrait.webp" }).contentId).complete, true);
+}, { realMedia: true, localOriginals: true }));
+
+test("fehlende Porträtangaben ergänzen das identische gemeinsame Bild und erhalten dessen Herkunft", () => scoped(async ({
+  controller, adapter, store, f, a, service, realPortrait,
+}) => {
+  const importer = controller({ sourceAdapter: createLocalWorkingImportSource({ repoRoot: f.root }) });
+  const [record] = (await adapter.read()).species;
+  const { id } = record;
+  delete record.assets.files["portrait.json"];
+  record.assets.portraitMetadata = null;
+  delete record.assets.overrides.portrait;
+  const care = { manual: true, protectFromPipeline: true, source: "Geprüfte gemeinsame Herkunft" };
+  record.assets.overrides.portrait = care;
+  record.generated.Status = "VU";
+  const start = store.createObject(a.token, { kind: "species", id, data: record });
+  const expectedBinding = { projectId: a.projectId, userId: a.user.id, role: a.user.role };
+  const original = store.declareNormalMedia(a.token, { speciesId: id, slot: "portrait.webp", expectedRevision: start.revision,
+    asset: speciesNormalAssetMetadata(start.data, a.projectId, "portrait"), expectedBinding });
+  await store.putNormalMedia(a.token, original.contentId, realPortrait, { expectedBinding, mimeType: "image/webp" });
+  const preview = await importer.comparePreview({ id, localId: id, revision: start.revision, mediaGroup: "portrait", replaceExisting: true });
+  await importer.compareStage({ confirmation: preview.confirmation, confirmed: true });
+  await service.sync();
+  const after = store.getObject(a.token, "species", id).data;
+  assert.equal(after.assets.files["portrait.webp"].sha256, start.data.assets.files["portrait.webp"].sha256);
+  assert.deepEqual(after.assets.portraitMetadata, { source: "Synthetic own portrait" });
+  assert.deepEqual(after.assets.overrides.portrait, { ...care, metadataSha256: after.assets.files["portrait.json"].sha256 });
+  assert.deepEqual(after.generated, start.data.generated);
+  assert.deepEqual(after.assets.credits, start.data.assets.credits);
+}, { realMedia: true, localOriginals: true }));
+
+test("eine frühere lokale Porträtsicherung wird gebunden geprüft, getrennt vorgemerkt und bytegenau abgeglichen", () => scoped(async ({
+  adapter, store, f, a, service, realPortrait,
+}) => {
+  const [record] = (await adapter.read()).species, { id } = record;
+  const active = store.createObject(a.token, { kind: "species", id, data: record });
+  const expectedBinding = { projectId: a.projectId, userId: a.user.id, role: a.user.role };
+  const currentBackup = store.declareNormalMedia(a.token, { speciesId: id, slot: "portrait.webp", expectedRevision: active.revision,
+    asset: speciesNormalAssetMetadata(active.data, a.projectId, "portrait"), expectedBinding });
+  await store.putNormalMedia(a.token, currentBackup.contentId, realPortrait, { expectedBinding, mimeType: "image/webp" });
+  const assetBackupRoot = path.join(f.root, "species-explorer", "asset-backups");
+  const original = createTestWebp(91), metadata = { source: "Archive fixture", scientific_name: `${record.input.genus} ${record.input.species}` };
+  const description = Buffer.from(JSON.stringify(metadata));
+  const writeBackup = buffer => writeManagedAssetBackup({ repoRoot: f.root, assetBackupRoot, assetType: "portrait",
+    species: { safeName: record.assets.assetName, germanName: record.input.german },
+    files: [{ fileName: "portrait.webp", buffer }, { fileName: "portrait.json", buffer: description }],
+    metadata: { action: "replace", sha256: sha(Buffer.concat([buffer, description])), override: { manual: true } } });
+  const relative = await writeBackup(original);
+  await service.refresh();
+  const editor = await service.speciesEditor.get(id), enrichment = service.speciesEnrichment;
+  const statusInput = { sourceScope: editor.sourceScope, editorModes: ["portrait-file", "local-archive-portrait"] };
+  assert.ok((await enrichment.status(id, statusInput)).modes.includes("local-archive-portrait"));
+  const input = { sourceScope: editor.sourceScope, expectedRevision: editor.revision, expectedEditRevision: editor.editRevision };
+  await assert.rejects(enrichment.prepareLocal(id, { ...input, archiveGroup: "../portrait" }), denied("invalid_species_enrichment"));
+  const preview = await enrichment.prepareLocal(id, { ...input, archiveGroup: "portrait" });
+  assert.equal(preview.mode, "local-archive-portrait");
+  assert.equal(preview.complete, true);
+  assert.deepEqual(store.getObject(a.token, "species", id), active);
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  const stage = proposal => enrichment.stage(id, { sourceScope: input.sourceScope, candidateId: proposal.candidateId, targetDataHash: proposal.targetDataHash });
+  const archived = path.join(f.root, relative, "portrait.webp");
+  await fs.writeFile(archived, createTestWebp(90));
+  await assert.rejects(stage(preview), denied("local_media_archive_unverified"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  await fs.writeFile(archived, original);
+  const fresh = await enrichment.prepareLocal(id, { ...input, archiveGroup: "portrait" });
+  await stage(fresh);
+  assert.deepEqual(store.getObject(a.token, "species", id), active);
+  assert.equal((await service.snapshot()).queuedChanges, 1);
+  await service.sync();
+  const after = store.getObject(a.token, "species", id);
+  assert.equal(after.data.assets.files["portrait.webp"].sha256, sha(original));
+  assert.deepEqual(after.data.assets.portraitMetadata, metadata);
+  assert.deepEqual(after.data.input, active.data.input);
+  assert.deepEqual(after.data.generated, active.data.generated);
+  assert.deepEqual(after.data.editorial, active.data.editorial);
+  assert.equal(store.getNormalMedia(a.token, currentBackup.contentId).complete, true);
+  assert.equal(store.getNormalMedia(a.token, normalMediaBinding(after.data, { projectId: a.projectId, slot: "portrait.webp" }).contentId).complete, true);
+  assert.deepEqual(await fs.readFile(archived), original);
+}, { realMedia: true, localOriginals: true }));
+
+test("früherer Soundersatz übernimmt gesicherte Tonbytes und erzeugt ein gebundenes neues Spektrogramm", () => scoped(async ({
+  adapter, store, f, a, service,
+}) => {
+  const [record] = (await adapter.read()).species, { id } = record;
+  const active = store.createObject(a.token, { kind: "species", id, data: record });
+  await service.refresh();
+  const captured = await service.speciesEditor.get(id);
+  const result = spawnSync(resolveFfmpegPath(), ["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
+    "-f", "lavfi", "-i", "sine=frequency=880:sample_rate=44100:duration=0.3", "-c:a", "libmp3lame", "-threads", "1",
+    "-b:a", "128k", "-id3v2_version", "0", "-write_xing", "0", "-f", "mp3", "pipe:1"], { windowsHide: true, timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr?.toString());
+  const sound = result.stdout, spectrum = createTestWebp();
+  const attribution = { scientific_name: `${record.input.genus} ${record.input.species}`, recordist: "Archivquelle",
+    license: "https://creativecommons.org/licenses/by/4.0/", url: "https://example.org/aufnahme" };
+  const credits = Buffer.from(`${JSON.stringify(attribution, null, 2)}\n`);
+  const archive = await writeManagedAssetBackup({ repoRoot: f.root, assetBackupRoot: path.join(f.root, "species-explorer", "asset-backups"),
+    species: { safeName: record.assets.assetName, germanName: record.input.german }, assetType: "sound", files: [
+      { fileName: "sound.mp3", buffer: sound }, { fileName: "credits.json", buffer: credits }, { fileName: "spectrogram.webp", buffer: spectrum },
+    ], metadata: { action: "replace", sha256: sha(Buffer.concat([sound, credits])), spectrogramOverride: { stale: true } } });
+  const { sourceScope, revision: expectedRevision, editRevision: expectedEditRevision } = captured, enrichment = service.speciesEnrichment;
+  const preview = await enrichment.prepareLocal(id, { sourceScope, expectedRevision, expectedEditRevision, archiveGroup: "sound" });
+  assert.equal(preview.mode, "local-archive-sound");
+  assert.equal(preview.complete, true);
+  const stage = { sourceScope, candidateId: preview.candidateId, targetDataHash: preview.targetDataHash };
+  const archiveFolder = path.join(f.root, archive), creditsPath = path.join(archiveFolder, "credits.json");
+  await fs.writeFile(creditsPath, "{}");
+  await assert.rejects(enrichment.stage(id, stage), denied("local_media_archive_unverified"));
+  assert.equal((await service.snapshot()).queuedChanges, 0);
+  await fs.writeFile(creditsPath, credits);
+  await fs.writeFile(path.join(archiveFolder, "spectrogram.webp"), "ungebundene Altdaten");
+  await enrichment.stage(id, stage);
+  assert.deepEqual(store.getObject(a.token, "species", id), active);
+  await service.sync();
+  const restored = store.getObject(a.token, "species", id).data.assets;
+  assert.equal(restored.files["sound.mp3"].sha256, sha(sound));
+  assert.equal(restored.files["credits.json"].sha256, sha(credits));
+  assert.deepEqual(restored.credits, attribution);
+  assert.notEqual(restored.files["spectrogram.webp"].sha256, sha(spectrum));
+  assert.equal(restored.overrides.spectrogram.stale, false);
+  assert.equal(restored.overrides.spectrogram.soundSha256, sha(sound));
+  assert.equal(restored.overrides.spectrogram.spectrogramSha256, restored.files["spectrogram.webp"].sha256);
+  assert.equal(await fs.readFile(path.join(archiveFolder, "spectrogram.webp"), "utf8"), "ungebundene Altdaten");
+}, { realMedia: true, localOriginals: true, fullImageDecode: true }));
+
+test("eine frühere Kartenfassung behält ihre Herkunft, erhält aber keine ungeprüfte aktuelle IUCN-Bindung", () => scoped(async ({
+  adapter, store, f, a, service,
+}) => {
+  const [record] = (await adapter.read()).species, { id } = record;
+  const currentMap = createTestJpeg(), archiveMap = createTestJpeg(6, 4);
+  record.generated["Assessment ID"] = 202;
+  record.assessmentBinding = { assessmentId: 202 };
+  record.assets.files["map.jpg"] = { id: `${id}:asset:map.jpg`, sha256: sha(currentMap), bytes: currentMap.length, mimeType: "image/jpeg" };
+  const active = store.createObject(a.token, { kind: "species", id, data: record });
+  const expectedBinding = { projectId: a.projectId, userId: a.user.id, role: a.user.role };
+  const currentBackup = store.declareNormalMedia(a.token, { speciesId: id, slot: "map.jpg", expectedRevision: active.revision,
+    asset: speciesNormalAssetMetadata(active.data, a.projectId, "map"), expectedBinding });
+  await store.putNormalMedia(a.token, currentBackup.contentId, currentMap, { expectedBinding, mimeType: "image/jpeg" });
+  const override = { manual: true, protectFromPipeline: true, source: "Alte Kartenquelle", reason: "Historischer Beleg" };
+  await writeManagedAssetBackup({ repoRoot: f.root, assetBackupRoot: path.join(f.root, "species-explorer", "asset-backups"),
+    species: { safeName: record.assets.assetName, germanName: record.input.german }, assetType: "map",
+    files: [{ fileName: "map.jpg", buffer: archiveMap }], metadata: { action: "replace", sha256: sha(archiveMap), override } });
+  await service.refresh();
+  const { sourceScope, revision: expectedRevision, editRevision: expectedEditRevision } = await service.speciesEditor.get(id);
+  const preview = await service.speciesEnrichment.prepareLocal(id, { sourceScope, expectedRevision, expectedEditRevision, archiveGroup: "map" });
+  assert.equal(preview.mode, "local-archive-map");
+  assert.equal(preview.changes.find(({ field }) => field === "assessmentBinding").after, null);
+  assert.deepEqual(store.getObject(a.token, "species", id).data.assessmentBinding, { assessmentId: 202 });
+  await service.speciesEnrichment.stage(id, { sourceScope, candidateId: preview.candidateId, targetDataHash: preview.targetDataHash });
+  await service.sync();
+  const restored = store.getObject(a.token, "species", id).data;
+  assert.equal(restored.assessmentBinding, null);
+  assert.equal(restored.generated["Assessment ID"], 202);
+  assert.equal(restored.assets.files["map.jpg"].sha256, sha(archiveMap));
+  assert.deepEqual(restored.assets.overrides.map, override);
+  assert.equal(store.getNormalMedia(a.token, currentBackup.contentId).complete, true);
+}, { realMedia: true, localOriginals: true, fullImageDecode: true }));
+
+test("ein ausschließlich lokaler Datensatz kann als exakter gemeinsamer Entwurf übernommen und danach mit seinem Original ergänzt werden", () => scoped(async ({
+  controller, store, f, a, service, realPortrait,
+}) => {
+  const source = createLocalWorkingImportSource({ repoRoot: f.root });
+  const importer = controller({ sourceAdapter: source }), id = "first-owl";
+  const before = await importer.compare();
+  assert.deepEqual(before.differences.map(({ category, newDraftReview }) => [category, newDraftReview]), [["localOnly", true], ["localOnly", true]]);
+  const selection = { id, localId: id, newDraft: true };
+  let preview = await importer.comparePreview(selection);
+  assert.deepEqual(preview.newDraft, { germanName: "Testkauz 1", scientificName: "Strix fixture", normalFiles: 1 });
+  await assert.rejects(importer.compareStage({ confirmation: preview.confirmation, confirmed: false }), denied("comparison_manual_review_required"));
+  const inputPath = path.join(f.root, "species_list.json");
+  const rows = JSON.parse(await fs.readFile(inputPath, "utf8"));
+  rows[0].weight = "525 g";
+  await fs.writeFile(inputPath, JSON.stringify(rows));
+  await assert.rejects(importer.compareStage({ confirmation: preview.confirmation, confirmed: true }), denied("comparison_manual_values_changed"));
+  assert.equal(store.listObjects(a.token).length, 0);
+  preview = await importer.comparePreview(selection);
+  const create = service.create;
+  service.create = async (...args) => { await create(...args); throw new Error("Creation receipt lost after commit"); };
+  assert.deepEqual(await importer.compareStage({ confirmation: preview.confirmation, confirmed: true }),
+    { created: true, recovered: true, normalFiles: 1, externalPublication: "not-performed" });
+  const object = store.getObject(a.token, "species", id);
+  assert.equal(object.approvedRevision, null);
+  assert.deepEqual(object.data, (await source.readSpeciesForAdoption(id)).record);
+  assert.equal(object.data.assets.files["portrait.webp"].sha256, sha(realPortrait));
+  await assert.rejects(importer.comparePreview(selection), denied("comparison_local_creation_exists"));
+  assert.equal(store.listObjects(a.token).length, 1);
+  const current = await service.speciesEditor.get(id);
+  const approval = await service.speciesApproval.preview(id, { sourceScope: current.sourceScope, expectedEditRevision: current.editRevision,
+    expectedRevision: current.revision, readerCatalogVersion: 2 });
+  assert.deepEqual(approval.mediaPreparation.files.map(({ slot }) => slot), ["portrait.webp"]);
+  assert.equal((await service.speciesApproval.provideMedia(id, { token: approval.token })).provided, true);
+  assert.equal(store.getObject(a.token, "species", id).approvedRevision, null);
+  assert.equal((await service.speciesApproval.preview(id, { sourceScope: current.sourceScope, expectedEditRevision: current.editRevision,
+    expectedRevision: current.revision, readerCatalogVersion: 2 })).missingMedia.length, 0);
+}, { realMedia: true, localOriginals: true }));
 
 test("the journal keeps its editorial provenance and resumes from that release after reopening", () => scoped(async ({ controller, source, assetsRoot, store, a }) => {
   const release = { kind: "bundled-catalog" }, requests = [];

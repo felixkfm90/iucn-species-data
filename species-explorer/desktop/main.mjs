@@ -1,8 +1,10 @@
-import { app, BrowserWindow, dialog, Menu, safeStorage, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, shell } from "electron";
+import { lstat, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { assertNoTempLinks } from "../temp-session.mjs";
 import {
-  createDesktopProjectImportOptions,
   getExplorerBackupStatus,
   getExplorerPendingChanges,
   getExplorerPipelineStatus,
@@ -12,21 +14,29 @@ import {
   startManagedExplorerServer,
   stopManagedExplorerServer,
 } from "./server-lifecycle.mjs";
-import { activateExplorerWindow } from "./window-activation.mjs";
+import { activateExplorerWindow, installExplorerRendererRecovery, isExplorerMainPage } from "./window-activation.mjs";
 import { installGermanSpellcheck } from "./spellcheck.mjs";
 import { EXPLORER_WINDOW_ICON } from "./window-branding.mjs";
-import { createSquarespaceBrowserAdapter } from "./squarespace-browser.mjs";
+import { createSquarespaceBrowserAdapter, readSquarespacePilotPath } from "./squarespace-browser.mjs";
 import { createSquarespaceGalleryDriver } from "./squarespace-gallery-driver.mjs";
 import { loadLocalDeviceProfile } from "./device-profile.mjs";
-import { createSharedProjectCredentialStore } from "./shared-project-credentials.mjs";
+import { createSharedProjectCredentialStore, createLightroomRecoveryStore } from "./shared-project-credentials.mjs";
 import { createExplorerMediaBudgetReader } from "../shared-project/media-profile-budget.mjs";
 import { createDesktopUpdateCompletionOwner, readTrustedCompletionPresentation } from "./update-completion-owner.mjs";
+import { createWindowsUpdateHandoff } from "./windows-update-handoff.mjs";
+import { createWindowsUpdateHost } from "./windows-update-host.mjs";
+import { createWindowsUpdateStartup, installedRoot } from "./windows-update-startup.mjs";
+import { readInstalledWindowsUpdatePolicy } from "./windows-update-policy.mjs";
+import { createDesktopLightroomWorkflowBridge, LIGHTROOM_WORKFLOW_CHANNEL } from "./lightroom-workflow-bridge.mjs";
 import {
   consumeLightroomCorrectionHandoff,
   parseLightroomCorrectionRequestIds,
 } from "../lightroom-correction-handoff.mjs";
 
 const WINDOW_TITLE = "Arten-Explorer";
+const setupReadyFile = process.env.FN_EXPLORER_SETUP_READY;
+delete process.env.FN_EXPLORER_SETUP_READY;
+const squarespacePilotPath = readSquarespacePilotPath(process.argv);
 const START_PAGE = "data:text/html;charset=utf-8,"
   + encodeURIComponent(`
 <!doctype html>
@@ -71,8 +81,32 @@ let closeCheckInProgress = false;
 let pendingSecondInstanceActivation = false;
 let explorerPageReady = false;
 let personalProjectProfile = null;
+let windowsUpdateStartup = null;
+let programUpdateClosing = false;
+let programUpdateExitAuthorized = false;
+let lightroomCorrectionRequested = false;
 const pendingCorrectionRequests = [];
 const handledCorrectionRequestIds = new Set();
+const deferredCorrectionRequestIds = new Set();
+
+const lightroomBridge = createDesktopLightroomWorkflowBridge({
+  trustedContext(event) {
+    const window = mainWindow, contents = window?.webContents;
+    if (quitting || closeCheckInProgress || !explorerPageReady || !managedServer?.baseUrl || !window || window.isDestroyed()
+      || event.sender !== contents || !event.senderFrame || event.senderFrame !== contents.mainFrame
+      || !isExplorerMainPage(event.senderFrame.url, managedServer.baseUrl)) return null;
+    return { window, workflow: managedServer.server.getLightroomWorkflow() };
+  },
+  async pickPath(window, kind) {
+    const file = kind === "catalogPath";
+    const titles = { archiveRoot: "Gemeinsamen Lightroom-Übergabeordner wählen", workRoot: "Lokalen Lightroom-Arbeitsordner wählen",
+      catalogPath: "Geschlossenen Lightroom-Katalog wählen" };
+    const selection = await dialog.showOpenDialog(window, { title: titles[kind], properties: [file ? "openFile" : "openDirectory"],
+      ...(file ? { filters: [{ name: "Lightroom Classic-Katalog", extensions: ["lrcat"] }] } : {}) });
+    return selection.canceled ? null : selection.filePaths[0] ?? null;
+  },
+  openPath: filename => shell.openPath(filename),
+});
 
 function deliverPendingCorrectionRequests() {
   if (!explorerPageReady || !mainWindow || mainWindow.isDestroyed?.()) return;
@@ -82,7 +116,17 @@ function deliverPendingCorrectionRequests() {
 }
 
 async function queueCorrectionRequests(args) {
-  for (const requestId of parseLightroomCorrectionRequestIds(args)) {
+  const ids = parseLightroomCorrectionRequestIds(args).filter(id => !handledCorrectionRequestIds.has(id));
+  if (!ids.length || quitting) return;
+  // A Lightroom handoff is durable until this function consumes it. If it
+  // arrives during the update close, cancel the update before consuming it.
+  lightroomCorrectionRequested = true;
+  windowsUpdateStartup?.cancel();
+  if (programUpdateClosing) {
+    for (const id of ids) deferredCorrectionRequestIds.add(id);
+    return;
+  }
+  for (const requestId of ids) {
     if (handledCorrectionRequestIds.has(requestId)) continue;
     handledCorrectionRequestIds.add(requestId);
     try {
@@ -119,7 +163,30 @@ function createWindow() {
       preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
     },
   });
-  mainWindow.setMenuBarVisibility(false);
+  const window = mainWindow;
+  let incidentLog = Promise.resolve();
+  const removeRecovery = installExplorerRendererRecovery({ window, dialog,
+    isActive: () => window === mainWindow && !window.isDestroyed() && Boolean(managedServer?.baseUrl)
+      && !quitting && !closeCheckInProgress && !programUpdateClosing && !lightroomBridge.busy(),
+    isReady: () => explorerPageReady,
+    markLost() { explorerPageReady = false; windowsUpdateStartup?.cancel(); },
+    async reload() {
+      const server = managedServer, current = window.webContents.getURL();
+      explorerPageReady = false;
+      await window.loadURL(isExplorerMainPage(current, server.baseUrl) ? current : server.baseUrl);
+      if (managedServer === server && window === mainWindow && !quitting && !window.isDestroyed()) {
+        explorerPageReady = true;
+        deliverPendingCorrectionRequests();
+      }
+    },
+    onIncident(event) {
+      const record = { at: new Date().toISOString(), ...event };
+      incidentLog = incidentLog.then(() => writeFile(join(app.getPath("userData"), "renderer-last-incident.json"),
+        `${JSON.stringify(record)}\n`, { mode: 0o600 })).catch(() => {});
+    },
+  });
+  window.once("closed", removeRecovery);
+  mainWindow.removeMenu();
   const removeSpellcheck = installGermanSpellcheck({ window: mainWindow, Menu, isAllowedUrl: isAllowedAppUrl });
   mainWindow.once("closed", removeSpellcheck);
   mainWindow.loadURL(START_PAGE);
@@ -140,8 +207,8 @@ function createWindow() {
     event.preventDefault();
     shell.openExternal(url);
   });
-  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl) => {
-    if (validatedUrl === START_PAGE || errorCode === -3) return;
+  mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
+    if (!isMainFrame || !explorerPageReady || validatedUrl === START_PAGE || errorCode === -3) return;
     showStartupError(new Error(`Fenster konnte ${validatedUrl} nicht laden: ${errorDescription}`));
   });
   mainWindow.on("close", handleWindowClose);
@@ -178,18 +245,121 @@ async function showStartupError(error) {
   }
 }
 
+function acquireDesktopClose() {
+  if (quitting || closeCheckInProgress) throw new Error("Ein anderer Schließvorgang läuft bereits.");
+  closeCheckInProgress = true;
+  return () => { closeCheckInProgress = false; };
+}
+
+function getProgramUpdateWindow() {
+  const window = mainWindow;
+  if (quitting || closeCheckInProgress || lightroomCorrectionRequested || !explorerPageReady || !managedServer?.baseUrl
+    || !window || window.isDestroyed() || !window.isVisible() || window.isMinimized() || !window.isEnabled()
+    || window.webContents.isDestroyed() || !isExplorerMainPage(window.webContents.getURL(), managedServer.baseUrl)) return null;
+  return window;
+}
+
+function startProgramUpdateCheck() {
+  const handoff = createWindowsUpdateHandoff({
+    getWindow: () => mainWindow,
+    getManagedServer: () => managedServer,
+    acquireDesktopClose() {
+      if (!getProgramUpdateWindow() || BrowserWindow.getAllWindows().some(window => window !== mainWindow)) {
+        throw new Error("Bitte offene Explorer-Fenster oder Lightroom-Korrekturen vor dem Update abschließen.");
+      }
+      const release = acquireDesktopClose();
+      programUpdateClosing = true;
+      return () => {
+        programUpdateClosing = false;
+        release();
+        const deferred = [...deferredCorrectionRequestIds];
+        deferredCorrectionRequestIds.clear();
+        if (deferred.length) void queueCorrectionRequests(deferred.map(id => `--taxonomy-correction-request=${id}`));
+      };
+    },
+    async confirmUpdate({ version, sequence, downloadBytes }, signal) {
+      const window = getProgramUpdateWindow();
+      if (!window || signal?.aborted) return { action: "later" };
+      const presentation = await readTrustedCompletionPresentation(window, managedServer.baseUrl, {});
+      if (!presentation.known || presentation.uiDrafts || signal?.aborted || window !== getProgramUpdateWindow()) return { action: "later" };
+      const size = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 }).format(Math.ceil(downloadBytes / 1_000_000));
+      const baseVersion = /^v?(\d+\.\d+\.\d+)(?=$|[-+])/.exec(version ?? "")?.[1];
+      const displayVersion = baseVersion ? `v${baseVersion} · Build ${sequence}` : `Build ${sequence}`;
+      const choice = await dialog.showMessageBox(window, {
+        type: "info", title: "Arten-Explorer aktualisieren", message: `Arten-Explorer ${displayVersion} ist verfügbar.`,
+        detail: `Der Download umfasst etwa ${size} MB. Nach dem Download schließt sich der Arten-Explorer automatisch. Das Setup startet anschließend die Aktualisierung. Gespeicherte Entwürfe bleiben erhalten.`,
+        buttons: ["Jetzt aktualisieren", "Später"], defaultId: 1, cancelId: 1, noLink: true,
+        checkboxLabel: "Explorer anschließend öffnen", checkboxChecked: false, signal,
+      });
+      return choice.response === 0 && !signal?.aborted && window === getProgramUpdateWindow()
+        ? { action: "install", openAfterInstall: choice.checkboxChecked === true } : { action: "later" };
+    },
+    armSetupAfterExit: createWindowsUpdateHost(),
+    async finishExplorerExit() {
+      if (lightroomCorrectionRequested) throw new Error("Eine Lightroom-Korrekturanfrage ist eingetroffen.");
+      programUpdateExitAuthorized = true;
+      quitting = true;
+      mainWindow.destroy();
+      app.quit();
+    },
+    restoreServer: restartServerAndLoad,
+  });
+  windowsUpdateStartup = createWindowsUpdateStartup({ getReadyWindow: getProgramUpdateWindow,
+    getProjectAccess: (origin, options) => managedServer?.server.getWindowsUpdateAccess(origin, options) ?? null,
+    downloadRoot: join(app.getPath("userData"), "program-updates"), handoff,
+    onProgress(window, state) { window.webContents.send("program-update-progress", state); },
+    async onFailure(error, window, { signal } = {}) {
+      if (window?.isDestroyed() || quitting) return;
+      await dialog.showMessageBox(window, { type: "warning", title: "Programmaktualisierung angehalten", buttons: ["Zur App"],
+        message: error.message, detail: "Gespeicherte Entwürfe bleiben erhalten.", signal });
+    },
+  });
+  void windowsUpdateStartup.start();
+}
+
+async function installedExplorerPolicies() {
+  const base = installedRoot();
+  if (!base) return {};
+  const workspace = join(base, "workspace");
+  if (relative(workspace, fileURLToPath(new URL("../../", import.meta.url))) !== "") return {};
+  const projectPolicy = await readInstalledWindowsUpdatePolicy({ installRoot: base });
+  if (!projectPolicy) return {};
+  const binding = join(workspace, "lightroom-plugin", "FNWildlifeTaxonomy.lrplugin", ".fn-explorer-workspace.json");
+  try {
+    const file = await lstat(binding);
+    if (file.isFile() && !file.isSymbolicLink() && file.size <= 4096) {
+      const record = JSON.parse(await readFile(binding, "utf8"));
+      if (record.schemaVersion === 1 && record.productId === "FN.ArtenExplorer" && record.workspaceRoot === workspace) {
+        return { projectPolicy, taxonomyBootstrapPolicy: projectPolicy };
+      }
+    }
+  } catch { /* A manually installed add-in has no binding for taxonomy provisioning. */ }
+  return { projectPolicy };
+}
+
 async function restartServerAndLoad() {
   try {
+    if (!programUpdateClosing) windowsUpdateStartup?.cancel();
     explorerPageReady = false;
     await stopManagedExplorerServer(managedServer).catch(() => {});
+    const { projectPolicy, taxonomyBootstrapPolicy } = await installedExplorerPolicies();
     managedServer = await startManagedExplorerServer({
+      taxonomyBootstrapPolicy,
       sharedProjectOptions: personalProjectProfile ? {
         filename: join(personalProjectProfile.directory, "project-cache.sqlite"), localStorageConfirmed: true,
         credentialStore: personalProjectProfile.credentials,
+        lightroomRecoveryStore: personalProjectProfile.lightroomRecovery,
+        lightroomStateFile: join(personalProjectProfile.directory, "lightroom-workflow.json"),
+        lightroomDefaults: projectPolicy?.lightroomCatalogArchive ? {
+          projectId: projectPolicy.lightroomCatalogArchive.projectId,
+          origin: projectPolicy.allowedPackageOrigin,
+          archiveRoot: projectPolicy.lightroomCatalogArchive.uncPath,
+          workRoot: join(personalProjectProfile.directory, "Lightroom-Arbeitskopien"),
+        } : null,
+        lightroomActivity: lightroomBridge.busy,
         mediaBudgetReader: createExplorerMediaBudgetReader({ profileRoot: personalProjectProfile.directory }),
         imageDecodeOptions: { repoRoot: fileURLToPath(new URL("../../", import.meta.url)) },
       } : null,
-      sharedProjectImportOptions: personalProjectProfile ? createDesktopProjectImportOptions(personalProjectProfile.directory) : null,
       websiteAltSyncOptions: personalProjectProfile ? {
         filename: join(personalProjectProfile.directory, "website-alt-sync.sqlite"), localStorageConfirmed: true,
       } : null,
@@ -206,13 +376,12 @@ async function restartServerAndLoad() {
         device: personalProjectProfile.device, stateRoot: join(personalProjectProfile.directory, "update-completion"), serverContext,
         getWindow: () => mainWindow, getBaseUrl: () => managedServer?.baseUrl,
         acquireDesktopClose() {
-          if (quitting || closeCheckInProgress) throw new Error("Ein anderer Schließvorgang läuft bereits.");
-          closeCheckInProgress = true;
-          return () => { closeCheckInProgress = false; };
+          const release = acquireDesktopClose();
+          windowsUpdateStartup?.cancel();
+          return release;
         },
         async finishExplorerExit() { quitting = true; mainWindow?.destroy(); app.quit(); },
         async restoreAfterFailure({ error, serverClosed }) {
-          closeCheckInProgress = false;
           if (serverClosed) await restartServerAndLoad();
           await dialog.showMessageBox(mainWindow, { type: "warning", buttons: ["Zur App"],
             title: "Abschlussaktion angehalten", message: error.message,
@@ -222,9 +391,20 @@ async function restartServerAndLoad() {
       }) : null,
       websiteAltTransferAdapterFactory: () =>
       createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow: () => mainWindow,
-        driver: createSquarespaceGalleryDriver() }) });
+        pilotPath: squarespacePilotPath, selectPilotInExplorer: true,
+        driver: createSquarespaceGalleryDriver({ enablePageAuthoring: true }) }) });
     await mainWindow.loadURL(managedServer.baseUrl);
     explorerPageReady = true;
+    if (process.platform === "win32" && process.env.FN_EXPLORER_INSTALLED === "1" && setupReadyFile && isAbsolute(setupReadyFile)) {
+      const [folder, filename, ...rest] = relative(tmpdir(), setupReadyFile).split(sep);
+      if (/^FN-ArtenExplorer-Setup-[a-f0-9]{32}$/u.test(folder) && filename === "explorer-ready" && !rest.length) {
+        try {
+          if (!mainWindow.isVisible()) mainWindow.show();
+          await assertNoTempLinks(tmpdir(), setupReadyFile);
+          await writeFile(setupReadyFile, "", { flag: "wx" });
+        } catch { /* The installer keeps its completion window open if startup cannot be acknowledged. */ }
+      }
+    }
     managedServer.server.startBackgroundFeatures();
     deliverPendingCorrectionRequests();
     if (managedServer.usedFallbackPort) {
@@ -240,18 +420,30 @@ async function handleWindowClose(event) {
   event.preventDefault();
   if (closeCheckInProgress) return;
   closeCheckInProgress = true;
+  windowsUpdateStartup?.cancel();
   try {
+    if (lightroomBridge.busy()) {
+      await dialog.showMessageBox(mainWindow, { type: "info", buttons: ["Zur App"], title: "Lightroom-Übergabe läuft",
+        message: "Bitte warte, bis die Katalogübergabe abgeschlossen ist." });
+      return;
+    }
     let pipelineStatus = null;
     let backupStatus = null;
     let pendingChanges = null;
     let websiteTransfer = null;
     let uiDrafts = false;
     const unknownStatuses = [];
+    const presentationCheck = mainWindow?.webContents
+      ? readTrustedCompletionPresentation(mainWindow, managedServer?.baseUrl, {})
+      : Promise.resolve(null);
     if (managedServer?.baseUrl) {
       const results = await Promise.allSettled([
         getExplorerPipelineStatus(managedServer.baseUrl),
         getExplorerBackupStatus(managedServer.baseUrl),
-        getExplorerPendingChanges(managedServer.baseUrl),
+        // This endpoint plans publication of files already saved by the local inventory.
+        presentationCheck.then((presentation) => presentation?.known && presentation.workspace === "shared-project"
+          ? { hasPendingChanges: false }
+          : getExplorerPendingChanges(managedServer.baseUrl)),
         getExplorerWebsiteAltTransferStatus(managedServer.baseUrl),
       ]);
       const checks = [
@@ -269,8 +461,8 @@ async function handleWindowClose(event) {
       });
       [pipelineStatus, backupStatus, pendingChanges, websiteTransfer] = values;
     }
-    if (mainWindow?.webContents) {
-      const presentation = await readTrustedCompletionPresentation(mainWindow, managedServer?.baseUrl, {});
+    const presentation = await presentationCheck;
+    if (presentation) {
       if (!presentation.known) unknownStatuses.push("Offene Formulare");
       else uiDrafts = presentation.uiDrafts;
     }
@@ -338,6 +530,7 @@ async function handleWindowClose(event) {
       if (response.response !== 1) return;
     }
 
+    await windowsUpdateStartup?.cancel();
     quitting = true;
     await stopManagedExplorerServer(managedServer).catch((error) => {
       dialog.showErrorBox("Server konnte nicht sauber beendet werden", error.message);
@@ -354,7 +547,8 @@ async function boot() {
   let profileWarning = "";
   try {
     personalProjectProfile = { directory, device: await loadLocalDeviceProfile(directory),
-      credentials: createSharedProjectCredentialStore({ directory: join(directory, "credentials"), safeStorage }) };
+      credentials: createSharedProjectCredentialStore({ directory: join(directory, "credentials"), safeStorage }),
+      lightroomRecovery: createLightroomRecoveryStore({ directory: join(directory, "lightroom-recovery"), safeStorage }) };
   } catch {
     personalProjectProfile = null;
     profileWarning = "Das persönliche Geräteprofil konnte nicht geöffnet werden. Gemeinsames Projekt und Abschlussaktionen sind vorübergehend nicht verfügbar. Die vorhandenen lokalen Explorerfunktionen bleiben erreichbar.";
@@ -365,12 +559,25 @@ async function boot() {
   await correctionRequests;
   if (profileWarning) await dialog.showMessageBox(mainWindow, { type: "warning", buttons: ["Zur App"],
     title: "Persönliches Geräteprofil prüfen", message: profileWarning });
+  if (profileWarning || quitting || mainWindow.isDestroyed()) return;
+  const window = mainWindow;
+  function checkWhenVisible() {
+    if (getProgramUpdateWindow() !== window) return;
+    window.removeListener("show", checkWhenVisible);
+    window.removeListener("restore", checkWhenVisible);
+    startProgramUpdateCheck();
+  }
+  // Page loading can complete before Electron has made the main window visible.
+  window.on("show", checkWhenVisible);
+  window.on("restore", checkWhenVisible);
+  checkWhenVisible();
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
+  ipcMain.handle(LIGHTROOM_WORKFLOW_CHANNEL, lightroomBridge.handle);
   app.on("second-instance", (_event, commandLine) => {
     void queueCorrectionRequests(commandLine);
     if (!activateExplorerWindow(mainWindow)) pendingSecondInstanceActivation = true;
@@ -379,6 +586,7 @@ if (!gotSingleInstanceLock) {
     if (process.platform !== "darwin") app.quit();
   });
   app.on("before-quit", () => {
+    if (!programUpdateExitAuthorized) windowsUpdateStartup?.cancel();
     quitting = true;
   });
   app.whenReady().then(boot).catch((error) => showStartupError(error));

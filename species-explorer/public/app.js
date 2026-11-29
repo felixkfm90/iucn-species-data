@@ -95,7 +95,6 @@ const {
   stripManualMeasureInput,
   formatManualMeasurement,
   composeManualSexedMeasurement,
-  renderUnitOptions,
   renderManualMeasurementEditor,
 } = explorerMeasurements;
 const { iucnDistributionMapUrl, fileToBase64, waitForAudioMetadata } = explorerEditorFiles;
@@ -183,8 +182,11 @@ const elements = {
   taxonomyMasterDetail: document.querySelector("#taxonomy-master-detail"),
   taxonomyMasterProgress: document.querySelector("#taxonomy-master-progress"),
   taxonomyMasterProgressDetail: document.querySelector("#taxonomy-master-progress-detail"),
+  taxonomyBootstrapStatus: document.querySelector("#taxonomy-bootstrap-status"),
   taxonomyMasterDiff: document.querySelector("#taxonomy-master-diff"),
   taxonomyMasterConflicts: document.querySelector("#taxonomy-master-conflicts"),
+  taxonomyMasterCatalogUsageButton: document.querySelector("#taxonomy-catalog-usage-confirm"),
+  taxonomyMasterCatalogUsageFeedback: document.querySelector("#taxonomy-catalog-usage-feedback"),
   taxonomyMasterTechnicalDetails: document.querySelector("#taxonomy-master-technical-details"),
   taxonomyMasterTechnicalDetailsCopy: document.querySelector("#taxonomy-master-technical-details-copy"),
   taxonomyMasterBuildButton: document.querySelector("[data-taxonomy-master-action='build']"),
@@ -248,6 +250,7 @@ const elements = {
   speciesPanel: document.querySelector(".species-panel"),
   speciesList: document.querySelector("#species-list"),
   detailPanel: document.querySelector("#detail-panel"),
+  sharedArchivesButton: document.querySelector("#shared-archives-open"),
   itemTemplate: document.querySelector("#species-item-template"),
 };
 const showQuickConfirm = createQuickConfirm({
@@ -273,7 +276,6 @@ const renderDetail = explorerDetailView.createDetailViewRenderer({
   versionedAssetUrl,
   sizeUnits: MANUAL_SIZE_UNITS, weightUnits: MANUAL_WEIGHT_UNITS, ageUnits: MANUAL_AGE_UNITS,
   parseManualMeasurement,
-  renderUnitOptions,
   renderManualMeasurementEditor,
   iucnDistributionMapUrl,
   inlineEditButton,
@@ -336,27 +338,32 @@ const getLanguageBinding = () => JSON.stringify([state.workspace || "local", sta
 const websiteAltTextsController = window.SpeciesExplorerWebsiteAltTexts.setupWebsiteAltTexts({ fetchJson, escapeHtml, createDialogController,
   canEdit: () => state.editMode, confirmAction: showQuickConfirm, openImageSuggestion: (input) => localAiController.openForImage(input),
   reviewLanguage, getLanguageBinding });
-const { controller: sharedProjectController, importer: sharedProjectImporter } = window.SpeciesExplorerSharedProject.setupSharedProject({
-  fetchJson, confirmAction: showQuickConfirm, createDialogController, canEdit: () => state.editMode, onProjectState: (project) => {
+const lightroomHandoffController = window.SpeciesExplorerLightroomHandoff.setupLightroomHandoff({
+  createDialogController, confirmAction: showQuickConfirm, formatBytes, canEdit: () => state.editMode === true,
+  enableEditing: () => { if (!state.editMode) elements.editModeToggle.click(); },
+});
+const { controller: sharedProjectController, openProjectSettings } = window.SpeciesExplorerSharedProject.setupSharedProject({
+  fetchJson, confirmAction: showQuickConfirm, createDialogController, canEdit: () => state.editMode,
+  openSharedProject: () => true, onProjectState: (project) => {
     const status = project.status || {};
     languageProjectBinding = JSON.stringify([status.baseUrl || "", status.projectId || "", status.user?.id || "",
       status.user?.role || "", status.user?.version ?? null, status.readOnlySession === true, status.connection || "",
       project.permissions?.canRead === true, project.permissions?.canEdit === true]);
     websiteAltTextsController.languageBindingChanged?.();
-    workspaceController.projectChanged(project); renderSpeciesActions();
+    lightroomHandoffController.projectChanged(project);
+    workspaceController.projectChanged(project); state.newSpeciesWorkspaceChanged?.(); renderSpeciesActions();
   },
 });
 const workspaceController = window.SpeciesExplorerWorkspace.setupSpeciesWorkspace({ state, fetchJson, hasOpenDialog, loadData: (...args) => loadData(...args) });
 const headerController = window.SpeciesExplorerHeader.setupHeader({ state, elements, createDialogController,
+  onProjectLogin: openProjectSettings,
   onDatabaseActions: (options) => options.section === "settings" ? settingsController.openSettings() : state.openPipelineActions?.(options) });
-window.addEventListener("pagehide", () => {
-  void localAiController.dispose({ discard: true }).catch(() => {});
-}, { once: true });
 window.SpeciesExplorerCompletion = window.SpeciesExplorerDesktopCompletion.setupDesktopCompletion({
-  fetchJson, selectionContainer: document.querySelector("#update-completion-selection"),
-  statusContainer: document.querySelector("#update-completion-notice"),
+  fetchJson,
   draftProviders: [() => websiteAltTextsController.hasUnsavedDrafts(), () => sharedProjectController.hasUnsavedChanges(),
-    () => localAiController.hasUnsavedChanges(), () => sharedProjectImporter.busy, () => hasPageAuthoringChanges()],
+    () => window.SpeciesExplorerRubricsEditor.hasUnsavedChanges(state),
+    () => localAiController.hasUnsavedChanges(), () => hasPageAuthoringChanges(),
+    () => lightroomHandoffController.hasUnsavedChanges()],
 });
 const {
   refreshExplorerModelOnly,
@@ -371,9 +378,11 @@ const {
   ensureSessionToken,
   loadExplorerSnapshot,
   fetchRevision,
-  onWorkspaceState: () => { websiteAltTextsController.languageBindingChanged?.(); sharedProjectController.editingModeChanged?.(); sharedProjectImporter.editingModeChanged?.();
-    settingsController.editingModeChanged(); workspaceController.render(); headerController.render(); renderDatabaseStatus(); renderSpeciesActions(); },
-  updateSummary: (summary) => { updateSummary(summary); websitePagesController.renderOverview(); },
+  onWorkspaceState: () => { websiteAltTextsController.languageBindingChanged?.(); sharedProjectController.editingModeChanged?.();
+    lightroomHandoffController.editingModeChanged();
+    settingsController.editingModeChanged(); workspaceController.render(); state.newSpeciesWorkspaceChanged?.();
+    headerController.render(); renderDatabaseStatus(); renderSpeciesActions(); },
+  updateSummary: (summary) => { updateSummary(summary); websitePagesController.renderOverview(); websitePagesController.workspaceChanged(); },
   updateValidation,
   updatePendingChanges,
   populateStatusFilter,
@@ -429,6 +438,7 @@ setupAssetReviewWorkflow({
 const { setupPipelineControl } = explorerPipelineWorkflow.createPipelineWorkflowController({
   state,
   elements,
+  selectSpecies,
   createDialogController,
   persistentStatusPresentation,
   pipelineStatusPresentation,
@@ -467,7 +477,7 @@ const { setup: setupTaxonomyMaster } =
     showQuickConfirm,
     renderDatabaseStatus,
   });
-const taxonomyDatabaseController =
+const { setup: setupTaxonomyDatabase } =
   explorerTaxonomyDatabase.createTaxonomyDatabaseController({
     state,
     elements,
@@ -479,7 +489,6 @@ const taxonomyDatabaseController =
     formatBytes,
     renderDatabaseStatus,
   });
-const { setup: setupTaxonomyDatabase } = taxonomyDatabaseController;
 
 const { setupNewSpeciesCreator } = explorerNewSpeciesWorkflow.createNewSpeciesWorkflowController({
   state,
@@ -508,6 +517,8 @@ const { setupNewSpeciesCreator } = explorerNewSpeciesWorkflow.createNewSpeciesWo
   renderAssetReviewList,
   soundSearchOutcome,
   loadData,
+  selectSpecies,
+  openSpeciesPage: (species) => selectSpecies(species.id) && openSpeciesPagePreparation(species),
   showQuickConfirm,
   iucnDistributionMapUrl,
   safeUrl,
@@ -556,7 +567,8 @@ const { setupSpeciesEditor } = explorerSpeciesEditor.createSpeciesEditorControll
   backupRetentionText,
 });
 
-const { setupSpeciesRefresh, setupSpeciesDelete, setupSpeciesApproval, setupSpeciesPagePreparation, hasPageAuthoringChanges, renderSpeciesActions } = createSpeciesActionsController({
+const { setupSpeciesRefresh, setupSpeciesDelete, setupSpeciesApproval, setupSpeciesPagePreparation, openSpeciesPagePreparation,
+  hasPageAuthoringChanges, renderSpeciesActions } = createSpeciesActionsController({
   state,
   elements,
   fetchJson,
@@ -571,15 +583,14 @@ const { setupSpeciesRefresh, setupSpeciesDelete, setupSpeciesApproval, setupSpec
 });
 
 const settingsController = setupBackupSettings({ state, elements, fetchJson, createDialogController, canEdit: () => state.editMode === true });
+window.SpeciesExplorerSharedSpeciesLifecycle.createSharedSpeciesLifecycleController({
+  state, elements, fetchJson, createDialogController, showQuickConfirm, loadData, escapeHtml, formatDate,
+}).bind();
 explorerBackupHistory.createBackupHistoryController({ state, elements, fetchJson, createDialogController, showQuickConfirm, loadData, escapeHtml, formatDate, formatBytes, backupRetentionText });
 setupPipelineControl();
 setupTaxonomyMaintenance();
 setupTaxonomyMaster();
 setupTaxonomyDatabase();
 explorerTaxonomyIdentity.setupIdentityController({ fetchJson, escapeHtml, createDialogController, state });
-window.speciesExplorerDesktop?.onTaxonomyCorrectionRequest?.((request) => {
-  void taxonomyDatabaseController.openCorrectionRequest?.(request);
-});
 setupNewSpeciesCreator();
-void startLifecycle();
-void websitePagesController.start();
+void startLifecycle(); void sharedProjectController.resumeDesktopSession(); void websitePagesController.start();

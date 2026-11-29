@@ -109,6 +109,21 @@ test("Erfolgreicher gebundener Push schließt Artauftrag; spätere Karten- und S
   }
 });
 
+test("Frische Arbeitskopie bereitet den ersten Transfer vor und quittiert erst die bestätigte Zielreferenz", async (t) => {
+  const { store, id, git, commitId } = await publicationFixture(t);
+  git("update-ref", "-d", "refs/remotes/origin/main");
+  const plan = await store.preparePublication({ runId: "first-installed-transfer" });
+  assert.equal(plan.commitId, commitId);
+  assert.deepEqual(plan.preparedIds, [id]);
+  await assert.rejects(store.confirmPublication(plan, { pushExitCode: 0 }), /Zielstand/);
+  git("update-ref", "refs/remotes/origin/main/anderer-zweig", commitId);
+  await assert.rejects(store.confirmPublication(plan, { pushExitCode: 0 }), /Zielstand/);
+  assert.deepEqual((await store.backupRetentionProtection()).safeNames, [derived.safeName]);
+  git("update-ref", "-d", "refs/remotes/origin/main/anderer-zweig");
+  git("push", "--quiet", "origin", "main");
+  assert.deepEqual((await store.confirmPublication(plan, { pushExitCode: 0 })).closedIds, [id]);
+});
+
 test("Vor erfolgreichem Push erzeugte Karten- und Soundtokens bleiben ohne explizite Artanlage-ID terminal gesperrt", async (t) => {
   const { root, store, id, git, cleanupServer } = await publicationFixture(t);
   const server = await createExplorerServer({ repoRoot: root, port: 0, sessionProtection: false, publishAssetChanges: false,

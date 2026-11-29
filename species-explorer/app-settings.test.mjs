@@ -30,7 +30,7 @@ class FakeElement {
   }
 }
 
-function createFixture(fetchJson) {
+function createFixture(fetchJson, workspace) {
   const state = { editMode: true };
   const elements = {
     settingsDialog: new FakeElement(),
@@ -46,20 +46,33 @@ function createFixture(fetchJson) {
   headerClose.textContent = "×";
   headerClose.classList = { contains: (name) => name === "edit-close" };
   elements.settingsDialog.cancelButtons = [headerClose, new FakeElement()];
+  const visibilityButton = new FakeElement(), visibilityMessage = new FakeElement();
+  elements.settingsDialog.querySelector = (selector) => ({ "#local-workspace-visibility": visibilityButton,
+    "#local-workspace-visibility-message": visibilityMessage })[selector];
   const opened = [];
+  let dialogOpen = false;
   const controller = settingsModule.createBackupSettingsController({
     state,
     elements,
     fetchJson,
+    workspace,
     canEdit: () => state.editMode,
-    createDialogController: ({ dialog, closeButtons, afterClose }) => ({
+    createDialogController: ({ dialog, closeButtons, beforeClose, afterClose }) => ({
       open() {
+        dialogOpen = true;
         opened.push({ dialog, closeButtons, afterClose });
       },
+      close(reason) {
+        if (beforeClose({ reason }) === false) return false;
+        dialogOpen = false;
+        afterClose();
+        return true;
+      },
+      isOpen: () => dialogOpen,
     }),
   });
   controller.bind();
-  return { state, elements, opened, controller };
+  return { state, elements, opened, controller, visibilityButton, visibilityMessage, isOpen: () => dialogOpen };
 }
 
 test("Backup-Einstellungen unterscheiden Standard- und eigenen Pfad", () => {

@@ -1,8 +1,40 @@
 # Arteninhalte exportieren
 
-Stand: 2026-10-31. Diese Modulgrenze erzeugt ausschließlich einen ausdrücklich angeforderten Export
-und einen möglichen späteren Importplan. Sie schreibt keine bestehenden Artdaten, keine Alttextentwürfe,
-keine Dienst-Datenbank und keine Squarespace-Inhalte.
+Stand: 2026-11-20. Diese Modulgrenze enthält lesende Exporte und den ausdrücklich bestätigten
+Übernahmeweg für die öffentlichen FN-Dateien im Explorer-Arbeitsordner.
+
+## Website-Daten aus dem gemeinsamen Bestand vorbereiten
+
+Im Bearbeitungsmodus bietet eine aktuell intern freigegebene Art **Website-Daten vorbereiten** an.
+Die Aktion liest die ausgewählte Artfassung frisch, prüft die gebundenen Dateien und legt das Paket
+im privaten Datenordner unter `website-transfer` ab. Der Explorer zeigt den vollständigen Ordnerpfad.
+Das Paket enthält die beiden Datensätze für diese eine Art, vorhandene Karte und Artporträt samt
+öffentlichen Metadaten und bei vorhandener Tierstimme die gebundenen Aufnahme-, Quellen- und Spektrogrammdateien.
+Die Liste in `transfer.json` bindet die Dateigrößen und Prüfsummen an die freigegebene Artfassung.
+
+Aus dem Paket und dem aktuellen FN-Dateibestand entsteht in einem getrennten Ordner eine Vorschau,
+einschließlich des neu aufgebauten Fehlstellenberichts. Die Projektvalidierung kontrolliert die
+vorgesehene Gesamtfassung. **In FN-Daten übernehmen** übernimmt die vorab geprüfte Dateidifferenz.
+Ändert sich vorher die gemeinsame Artfassung oder eine betroffene FN-Datei, verlangt der Explorer eine
+neue Vorschau. Bei Wiederholung der gleichen Übernahme zeigt der Explorer, dass diese Artfassung bereits
+in den FN-Daten steht. `fn-daten.patch` hält die geprüfte Änderung im privaten Paket fest.
+Der Explorer speichert bei der Übernahme einen privaten Freigabenachweis für den Arbeitsordner.
+Er gilt auch nach einem Neustart. **Website-Übernahme prüfen** gleicht alle übernommenen Artfassungen
+mit dem gemeinsamen Projekt ab. Unmittelbar vor dem Git-Transfer prüft der Explorer Freigabe und
+Fassung erneut. Bei Änderungen muss die aktuelle Artfassung nach ihrer internen Freigabe erneut
+vorbereitet werden. Sind die FN-Dateien weiterhin gleich, genügt **Artfassung bestätigen**.
+Solange ein gemeinsamer Nachweis offen ist, führt der Veröffentlichungsweg über den gemeinsamen
+Bestand. Nach bestätigtem Git-Abgleich löscht der Explorer den offenen Nachweis. Eine unklare
+Teilanwendung erhält die Dateien und das private Übergabepaket für die Prüfung. Die öffentliche
+Squarespace-Freigabe erfolgt im dazugehörigen Artseitenablauf.
+
+Vor dem Git-Transfer speichert der Explorer den geprüften Commit und dessen Ziel im privaten
+Nachweis. Nach einer unterbrochenen Übertragung führt **Website-Übernahme prüfen** zu
+**Unterbrochene Übertragung prüfen**. Ist genau dieser Commit am Git-Ziel angekommen, wird nur
+der lokale Git-Stand abgeglichen. Darauf folgende, einzeln geprüfte App-Katalog-Commits sind
+zulässig. Ist das Ziel noch auf dem ursprünglichen Stand, gibt es eine neue Vorschau mit
+ausdrücklicher Freigabe. Abweichende Git-Ziele, andere Folge-Commits oder ein widersprüchlicher
+lokaler Index halten den Abgleich an. Der gespeicherte Nachweis bleibt dann erhalten.
 
 `selectSpeciesPageUrls(speciesData,clusterRows,altPages?)` ordnet vorhandene Slugs den bereits belegten
 Artseitenadressen zu. Mehrdeutige oder fehlende Adressen bleiben offen; Seitenpfade werden nicht geraten.

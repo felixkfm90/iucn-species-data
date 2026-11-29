@@ -5,21 +5,32 @@ import { isProxy } from "node:util/types";
 import { canonicalWebsiteImageSource, normalizeWebsitePageUrl } from "../website-alt-parser.mjs";
 import { websiteAltCaptionMatchesText } from "../website-alt-policy.mjs";
 import { createSquarespaceIndependentImageTransfer } from "./squarespace-independent-images.mjs";
+import { findSquarespaceExistingGalleryPreviewSource, qualifySquarespaceExistingGalleryTarget,
+  readSquarespaceExistingGalleryBinding } from "./squarespace-existing-gallery-binding.mjs";
+import { createSquarespaceExistingTextDriver } from "./squarespace-existing-text-driver.mjs";
+import { confirmSquarespaceExistingTextPageStatus, readSquarespaceExistingTextBinding } from "./squarespace-existing-text-binding.mjs";
+import { replaceSquarespaceExistingTextBlock } from "./squarespace-existing-text-write.mjs";
 import { observeSquarespaceAdminNeutralDraft, observeSquarespaceAdminTarget } from "./squarespace-admin-target.mjs";
-import { inspectSquarespaceAssetLibrary, uploadSquarespaceLibraryImage } from "./squarespace-assets-library.mjs";
+import { findSquarespaceLibraryImage, inspectSquarespaceAssetLibrary, uploadSquarespaceLibraryImage } from "./squarespace-assets-library.mjs";
+import { squarespaceFluidGridControlsDom } from "./squarespace-fluid-grid-controls.mjs";
 import { observeSquarespacePageCreationCatalog, selectSquarespaceBlankPage } from "./squarespace-page-creation-catalog.mjs";
 import { squarespacePageCreationCatalogDom } from "./squarespace-page-creation-catalog-dom.mjs";
-import { isSquarespaceEmptyCodeLine, readSquarespacePageObservation, SQUARESPACE_DEFAULT_CODE } from "./squarespace-page-observation.mjs";
+import { identifySquarespacePageAsset, isSquarespaceEmptyCodeLine, readSquarespacePageObservation, SQUARESPACE_DEFAULT_CODE } from "./squarespace-page-observation.mjs";
 import { squarespacePageSearchDom } from "./squarespace-page-search-dom.mjs";
 import { observeSquarespacePublicNeutralDraft, observeSquarespacePublicTarget } from "./squarespace-public-target.mjs";
 import { squarespacePageSettingsControlsDom } from "./squarespace-page-settings-controls.mjs";
 import { createSquarespaceBoundGalleryReadback, createSquarespaceGalleryReadback, prepareSquarespaceFigureGallery, submitSquarespaceGalleryFile,
   uploadSquarespaceFigureGallery, uploadSquarespaceLibraryImages } from "./squarespace-page-gallery.mjs";
+import { gallerySortAnnouncement, gallerySortKeyPath, matchesGallerySortRows } from "./squarespace-gallery-sort.mjs";
 import { createSquarespacePageReadback } from "./squarespace-page-readback.mjs";
+import { bindSquarespaceHero, confirmSquarespaceHero, squarespaceHeroControlsDom, squarespaceHeroPreviewDom } from "./squarespace-page-hero.mjs";
 import { confirmSquarespaceDisabledPage, insertSquarespacePageText, isCurrentSquarespaceDisabledPage } from "./squarespace-page-text.mjs";
 import { cmsTextStepElements, createCmsContentSteps } from "../page-authoring/cms-content-steps.mjs";
 import { cmsNeutralDraftPath, cmsTargetPath, validateCmsDispatchBinding, validateCmsTargetObservation } from "../page-authoring/cms-dispatch.mjs";
 import { validateCmsSaveBinding } from "../page-authoring/cms-save-binding.mjs";
+import { FN_FIGURE_TWO_COLUMNS_REM } from "../page-authoring/templates.mjs";
+import { qualifyWebsiteGalleryAppendSource, validateWebsiteGalleryAppendPlan } from "../page-authoring/website-gallery-append.mjs";
+import { galleryReorderTarget, validateWebsiteGalleryReorderPlan } from "../page-authoring/website-gallery-reorder.mjs";
 
 const ADMIN = "https://vanilla-gerbil-jwnp.squarespace.com";
 const PERSISTED_BLANK_DRAFT = Object.freeze({ path: "/neue-seite", title: "Neue Seite" });
@@ -43,6 +54,11 @@ export function squarespacePageNames(plan) {
   const place = year && title.endsWith(` ${year}`) ? title.slice(0, -year.length - 1).trim() : "";
   return [...new Set([title, decodeURIComponent(path.split("/").at(-1)),
     ...(path === "/" ? ["Home"] : []), ...(place ? [`${year} - ${place}`] : [])].filter(Boolean))];
+}
+
+export function existingSpeciesNavigationTitles(title) {
+  const common = title.replace(/\s+\([\p{Lu}][\p{L}\p{M}-]+ [\p{Ll}][\p{L}\p{M}-]+(?: [\p{Ll}][\p{L}\p{M}-]+)?\)$/u, "");
+  return common && common !== title ? [title, common] : [title];
 }
 
 export function assessSquarespaceGalleryField(image, observed) {
@@ -71,8 +87,9 @@ export function assessSquarespaceGalleryField(image, observed) {
 
 // All page interaction is confined to the visible editor DOM. No CMS APIs,
 // session secrets, framework stores or undocumented server endpoints are used.
-function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "", pageId, blockId, sectionId, modalId, kind, defaultCode, allowBlockEdit,
-  framePoint = null, frameViewport = null, hovered = false }, emptyCodeLine) {
+function editorDomOperation({ operation, names = [], exactNames = [], sourceUrl = "", pageUrl = "", pageId, blockId, sectionId, modalId, kind, defaultCode, allowBlockEdit,
+  framePoint = null, frameViewport = null, hovered = false, figureTwoColumnsRem, revealGallery = false, revealPlacement = false,
+  diagnoseBlocks = false, expectedPreviousIds, cmsItemId, placeFocus, sourceAliases, expectedDescription }, emptyCodeLine) {
   const visible = (el) => {
     if (!el || !el.getClientRects().length) return false;
     const style = getComputedStyle(el);
@@ -101,9 +118,9 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
   };
   const buttons = [...document.querySelectorAll("button,[role=button],a")].filter(visible);
   const matchingButtons = (labels) => buttons.filter((el) => hasControlLabel(el, labels));
-  const clickPoint = (el, { reveal = true } = {}) => {
+  const clickPoint = (el, { reveal = true, immediate = false } = {}) => {
     if (!visible(el)) return null;
-    if (reveal) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (reveal) el.scrollIntoView({ block: "nearest", inline: "nearest", ...(immediate && { behavior: "instant" }) });
     const rect = el.getBoundingClientRect();
     const width = document.documentElement?.clientWidth, height = document.documentElement?.clientHeight;
     if (![rect.left, rect.top, rect.right, rect.bottom, width, height].every(Number.isFinite)
@@ -157,7 +174,7 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
         || controlLabel(editLabel.textContent) !== controlLabel("Seite bearbeiten")) return null;
     return { region, icon };
   }
-  function emptyEditorShell(article) {
+  function knownEmptyPlaceholder(article) {
     const shell = knownEditorArticleShell(article);
     if (!shell) return null;
     const { region, icon } = shell;
@@ -166,6 +183,14 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
         || placeholder.getAttribute("data-section-id") !== "PAGE_SECTIONS-placeholder" || placeholder.hasAttribute("data-sqsp-section")) return null;
     const content = onlyChild(placeholder);
     if (!knownElement(content, "DIV", "sqs-empty-section-content") || !layoutChildren(content)) return null;
+    const markers = [...article.querySelectorAll(pageContentMarkers)];
+    return markers.length === 3 && [region, placeholder, icon].every(node => markers.includes(node))
+      ? { content, placeholder } : null;
+  }
+  function emptyEditorShell(article) {
+    const shell = knownEmptyPlaceholder(article);
+    if (!shell) return null;
+    const { content, placeholder } = shell;
     const inner = content.children[content.children.length - 1];
     if (content.children.length === 2) {
       const title = content.children[0];
@@ -179,9 +204,7 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     if (!knownElement(label, "SPAN", "fs-unmask") || label.children.length !== 0
         || controlLabel(label.textContent) !== controlLabel("Abschnitt hinzufügen")) return null;
     const controls = [...document.querySelectorAll(firstSectionControlSelector)];
-    const markers = [...article.querySelectorAll(pageContentMarkers)];
-    return controls.length === 1 && controls[0] === button && markers.length === 3
-      && [region, placeholder, icon].every(node => markers.includes(node)) ? { button, placeholder } : null;
+    return controls.length === 1 && controls[0] === button ? { button, placeholder } : null;
   }
   const emptyPageArticle = (article = articleForPage()) => {
     if (emptyEditorShell(article)) return true;
@@ -196,7 +219,13 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     .filter((el) => hasControlLabel(el, galleryLabels));
   const matchingGallerySections = () => [...document.querySelectorAll('section[data-sqsp-section="gallery"]')]
     .filter((section) => [...section.querySelectorAll("img")]
-      .some((img) => canonical(img.getAttribute("data-src") || img.currentSrc || img.src) === canonical(sourceUrl)));
+      .some((img) => canonical((sectionId === undefined && img.getAttribute("data-src")) || img.currentSrc || img.src) === canonical(sourceUrl)));
+  const boundGallerySection = () => {
+    if (!/^[a-f0-9]{24}$/.test(sectionId || "") || !hasPageIdentity()) return null;
+    const sections = [...document.querySelectorAll(`section[data-section-id="${sectionId}"]`)], [section] = sections;
+    return sections.length === 1 && section.matches('section[data-sqsp-section="gallery"]')
+      && articleForPage()?.contains(section) && visible(section) ? section : null;
+  };
   const galleryPortal = (el) => {
     for (let current = el.parentElement; current; current = current.parentElement) {
       if (/^page-region-[a-f0-9]{24}-section-editor-ui-mount$/i.test(current.getAttribute("id") || "")) return current;
@@ -306,6 +335,27 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     return id && pagePath(pageUrl) && pagePath(document.URL) === pagePath(pageUrl)
       && Number.isFinite(epoch) && epoch > 0 ? { id, epoch } : null;
   }
+  if (operation === "select-neutral-draft-row" || operation === "select-bound-draft-row") {
+    const title = names[0];
+    const candidates = operation === "select-bound-draft-row" ? names : [title];
+    if (typeof title !== "string" || !title
+        || operation === "select-neutral-draft-row" && !/^FN Artseitenentwurf [a-z0-9-]+$/i.test(title)
+        || !pagePath(pageUrl)) return null;
+    const panels = [...document.querySelectorAll('[data-test="pages-panel"]')].filter(visible);
+    if (panels.length !== 1) return null;
+    const rows = [...panels[0].querySelectorAll('[data-test="pages-panel-item"]')].filter(visible);
+    const labels = rows.flatMap(row => {
+      const settings = [...row.querySelectorAll('button[data-test="collection-settings"]')];
+      const matched = settings.length === 1 && candidates.find(name => settings[0].getAttribute("aria-label") === `Seiteneinstellungen ${name}`);
+      if (!matched) return [];
+      return [...row.querySelectorAll("p")].filter(label => visible(label) && text(label) === matched);
+    });
+    if (labels.length !== 1) return null;
+    const [label] = labels;
+    label.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    const point = clickPoint(label, { reveal: false });
+    return point ? { point } : null;
+  }
   if (["draft-settings-open", "draft-settings-reveal", "draft-settings-focus", "draft-settings-focused"].includes(operation)) {
     const { state } = pageEditorState();
     if (state.mode !== "preview" || state.dialogOpen || !pagePath(pageUrl) || pagePath(state.iframeSrc) !== pagePath(pageUrl)
@@ -313,11 +363,12 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     const panels = [...document.querySelectorAll('[data-test="pages-panel"]')].filter(visible);
     if (panels.length !== 1) return null;
     const settings = [...document.querySelectorAll('button[data-test="collection-settings"][aria-label]')]
-      .filter(button => button.getAttribute("aria-label") === `Seiteneinstellungen ${names[0]}`);
+      .filter(button => names.some(name => button.getAttribute("aria-label") === `Seiteneinstellungen ${name}`));
     if (settings.length !== 1 || settings[0].disabled || settings[0].getAttribute("aria-disabled") === "true") return null;
     const [button] = settings;
     const row = button.closest('[data-test="grouped-list-item"]') || button.closest('[aria-roledescription="sortable"]');
-    const labels = row && [...row.querySelectorAll("p")].filter(label => visible(label) && text(label) === names[0]);
+    const labels = row && [...row.querySelectorAll("p")].filter(label => visible(label)
+      && button.getAttribute("aria-label") === `Seiteneinstellungen ${text(label)}`);
     if (!visible(row) || !panels[0].contains(row) || labels.length !== 1 || !visible(button)
         || button.closest('[hidden],[inert],[aria-hidden="true"]')) return null;
     if (operation === "draft-settings-reveal") row.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
@@ -347,6 +398,21 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     if (!/^[a-f0-9]{24}$/.test(sectionId || "")) return false;
     const sections = [...document.querySelectorAll(`section[data-section-id="${sectionId}"]`)];
     return sections.length === 1 && visible(sections[0]);
+  }
+  if (operation === "neutral-draft-empty-preview") {
+    if (!hasPageIdentity()) return false;
+    const article = articleForPage();
+    const region = article && emptyLayoutRegion(article);
+    // Squarespace also returns the empty collection region without its editor overlay.
+    if (document.readyState === "complete" && region && onlyChild(article) === region
+        && region.getAttribute("data-region-source") === "collection"
+        && /^[a-f0-9]{24}$/.test(region.getAttribute("data-region-id") || "")) return true;
+    const shell = knownEmptyPlaceholder(article);
+    if (!shell || shell.content.children.length !== 2) return false;
+    const [title, description] = shell.content.children;
+    return knownElement(title, "DIV", "sqs-empty-title") && title.children.length === 0 && text(title) === "Leere Seite"
+      && knownElement(description, "DIV", "sqs-empty-description") && description.children.length === 0
+      && text(description) === "Erstelle eine professionelle Seite, indem du Abschnitte hinzufügst und kombinierst.";
   }
   if (operation === "section-catalog-frame-trigger") {
     if (sectionId !== null || !hasPageIdentity()) return null;
@@ -404,14 +470,15 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     }
     return point ? { point } : null;
   }
-  if (["fluid-page-sections", "fluid-block-list", "fluid-block-choice", "fluid-section-focus", "fluid-block-placement"].includes(operation)) {
-    if (!hasPageIdentity()) return null;
+  if (["fluid-page-sections", "fluid-block-list", "fluid-block-choice", "fluid-section-focus", "fluid-block-placement", "fluid-placement-grid", "fluid-empty-grid", "fluid-gallery-width"].includes(operation)) {
+    const refuseLayout = blockListDiagnostic => diagnoseBlocks ? { blockListDiagnostic } : null;
+    if (!hasPageIdentity()) return refuseLayout("page-identity");
     const article = articleForPage();
-    if (!article) return null;
+    if (!article) return refuseLayout("article");
     const sections = [...article.querySelectorAll('section[data-section-id]')];
     const sectionRows = sections.map(section => ({ id: section.getAttribute("data-section-id"), kind: section.getAttribute("data-sqsp-section") }));
     if (sectionRows.length > 40 || sectionRows.some(({ id, kind }) => !/^[a-f0-9]{24}$/.test(id || "") || !/^[a-z-]{2,40}$/.test(kind || ""))
-        || new Set(sectionRows.map(section => section.id)).size !== sectionRows.length) return null;
+        || new Set(sectionRows.map(section => section.id)).size !== sectionRows.length) return refuseLayout("sections");
     if (operation === "fluid-page-sections") {
       if (sectionId === null) {
         if (sections.length === 0) return emptyPageArticle(article) ? [] : null;
@@ -432,9 +499,9 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
       return sectionRows;
     }
     const section = sections[sectionRows.findIndex(entry => entry.id === sectionId && entry.kind === "fluid-engine")];
-    if (!visible(section)) return null;
+    if (!visible(section)) return refuseLayout("section");
     const grids = [...section.querySelectorAll(".fluid-engine")];
-    if (grids.length !== 1 || !visible(grids[0]) || getComputedStyle(grids[0]).display !== "grid") return null;
+    if (grids.length !== 1 || !visible(grids[0]) || getComputedStyle(grids[0]).display !== "grid") return refuseLayout("grid");
     if (operation === "fluid-section-focus") {
       const rect = grids[0].getBoundingClientRect();
       const width = globalThis.innerWidth || document.documentElement?.clientWidth;
@@ -463,7 +530,16 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
       }
       return hasControlLabel(region, pickerLabels, false);
     });
-    if (regions.length > 1) return null;
+    if (regions.length > 1) return refuseLayout("picker-count");
+    if (operation === "fluid-empty-grid") {
+      const grid = grids[0], style = getComputedStyle(grid), rect = grid.getBoundingClientRect();
+      const rows = (style.gridTemplateRows || "").trim().split(/\s+/u);
+      if (regions.length || section.querySelector('.fe-block,[id^="block-"],[data-sqsp-block]')
+          || !Number.isFinite(rect.width) || rect.width <= 0 || rows.length < 2
+          || !/^[0-9.]+px$/.test(style.rowGap) || rows.some(row => row !== rows[0] || !/^[0-9.]+px$/.test(row))) return null;
+      return { rows: rows.length, baseline: { sections: sectionRows, width: rect.width, columns: style.gridTemplateColumns,
+        rowSize: rows[0], rowGap: style.rowGap, columnGap: style.columnGap } };
+    }
     if (operation === "fluid-block-choice") {
       if (regions.length !== 1 || !["text", "code"].includes(kind)) return null;
       const choiceId = `block-selector-button-website.components.${kind === "text" ? "html" : "code"}`;
@@ -472,54 +548,172 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
       if (choices.length !== 1 || !regions[0].contains(choice) || !choice.matches('div[role="button"]')
           || !hasControlLabel(choice, [kind === "text" ? "Text" : "Code"], false)
           || choice.getAttribute("aria-disabled") === "true" || choice.closest('[hidden],[inert],[aria-hidden="true"]')) return null;
-      const point = clickPoint(choice, { reveal: false }) || clickPoint(choice);
+      const point = clickPoint(choice, { reveal: false }) || clickPoint(choice, { immediate: true });
       const width = globalThis.innerWidth || document.documentElement?.clientWidth;
       const height = globalThis.innerHeight || document.documentElement?.clientHeight;
       return point ? { point, viewport: { width, height } } : null;
     }
     const wrappers = [...grids[0].children].filter(child => child.classList.contains("fe-block"));
-    if (wrappers.length > 60) return null;
+    if (wrappers.length > 60) return refuseLayout("wrapper-count");
     const blocks = [];
     for (const wrapper of wrappers) {
       const fields = [...wrapper.querySelectorAll('[id^="block-"]')];
-      if (fields.length !== 1 || !visible(wrapper) || !visible(fields[0])) return null;
+      if (fields.length !== 1) return refuseLayout("field-count");
+      if (!visible(wrapper) || !visible(fields[0])) return refuseLayout("field-visibility");
       const [field] = fields, id = field.getAttribute("id"), kind = field.getAttribute("data-sqsp-block");
       const definition = field.getAttribute("data-definition-name"), cell = field.closest('[role="gridcell"]');
-      if (!/^block-(?:[a-f0-9]{20}|[a-f0-9]{24}|yui_3_17_2_1_[0-9]{13}_[0-9]{1,12})$/.test(id || "")
-          || !["text", "code"].includes(kind) || definition !== `website.components.${kind === "text" ? "html" : "code"}`
-          || cell?.getAttribute("data-block-id") !== id.slice(6) || !wrapper.contains(cell)
-          || document.querySelectorAll(`[id="${id}"]`).length !== 1) return null;
+      if (!/^block-(?:[a-f0-9]{20}|[a-f0-9]{24}|yui_3_17_2_1_[0-9]{13}_[0-9]{1,12})$/.test(id || "")) return refuseLayout("field-id");
+      if (!["text", "code"].includes(kind) || definition !== `website.components.${kind === "text" ? "html" : "code"}`) return refuseLayout("field-type");
+      if (cell?.getAttribute("data-block-id") !== id.slice(6) || !wrapper.contains(cell)) return refuseLayout("gridcell");
+      if (document.querySelectorAll(`[id="${id}"]`).length !== 1) return refuseLayout("duplicate-id");
       blocks.push({ id, kind });
     }
-    if (section.querySelectorAll('[id^="block-"],[data-sqsp-block]').length !== blocks.length) return null;
-    if (operation === "fluid-block-placement") {
-      if (regions.length || blocks.at(-1)?.id !== blockId) return null;
+    if (section.querySelectorAll('[id^="block-"],[data-sqsp-block]').length !== blocks.length) return refuseLayout("block-markers");
+    if (["fluid-block-placement", "fluid-placement-grid", "fluid-gallery-width"].includes(operation)) {
+      const index = blocks.findIndex(block => block.id === blockId);
+      if (regions.length || index < 0) return refuseLayout("placement-target");
+      const precedingIds = blocks.filter(block => block.id !== blockId).map(block => block.id);
+      if (expectedPreviousIds === undefined ? index !== blocks.length - 1
+        : !Array.isArray(expectedPreviousIds) || precedingIds.length !== expectedPreviousIds.length
+          || precedingIds.some((id, position) => id !== expectedPreviousIds[position])) return refuseLayout("placement-baseline");
       const grid = grids[0], gridRect = grid.getBoundingClientRect();
       const rects = wrappers.map(wrapper => wrapper.getBoundingClientRect());
       if (rects.some(rect => ![rect.left, rect.right, rect.top, rect.bottom].every(Number.isFinite)
           || rect.left < gridRect.left || rect.right > gridRect.right || rect.top < gridRect.top || rect.bottom > gridRect.bottom
-          || rect.right <= rect.left || rect.bottom <= rect.top)) return null;
-      const preceding = rects.slice(0, -1);
-      if (preceding.some((rect, index) => index > 0 && rect.top < preceding[index - 1].bottom)) return null;
-      const previous = preceding.map((rect, index) => ({ id: blocks[index].id, bounds: [rect.left - gridRect.left,
+          || rect.right <= rect.left || rect.bottom <= rect.top)) return refuseLayout("placement-rectangles");
+      const preceding = rects.map((rect, position) => ({ rect, id: blocks[position].id })).filter(block => block.id !== blockId);
+      if (preceding.some(({ rect }, position) => position > 0 && rect.top < preceding[position - 1].rect.bottom)) return refuseLayout("placement-overlap");
+      const previous = preceding.map(({ rect, id }) => ({ id, bounds: [rect.left - gridRect.left,
         rect.top - gridRect.top, rect.right - gridRect.left, rect.bottom - gridRect.top] }));
-      const rect = rects.at(-1), after = preceding.at(-1);
-      if (!after || rect.top >= after.bottom) return { aligned: true, previous };
+      const rect = rects[index], wrapper = wrappers[index], after = preceding.at(-1)?.rect;
+      if (operation === "fluid-gallery-width") {
+        if (blocks[index].kind !== "code" || after && rect.top < after.bottom) return null;
+        const minimum = figureTwoColumnsRem * Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+        if (!Number.isFinite(minimum) || minimum <= 0) return null;
+        const anchor = { left: rect.left - gridRect.left, top: rect.top - gridRect.top };
+        if (rect.width >= minimum || gridRect.width < minimum) return { wide: true, previous, anchor };
+        const editorId = `fluid-engine-block-editing-indicator-${blockId.slice(6)}`;
+        const y = Math.round((rect.top + rect.bottom) / 2);
+        if (y < 0 || y >= document.documentElement.clientHeight) {
+          if (revealGallery) wrapper.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+          return { needsReveal: true, previous, anchor };
+        }
+        if (revealGallery) return null;
+        if (wrapper.getAttribute("aria-selected") !== "true") return { needsSelection: true, previous, anchor };
+        const [overlay, ...duplicates] = [...grid.children].filter(child => child.classList.contains("fluid-engine-block-wrapper")
+          && child.classList.contains(editorId) && visible(child));
+        if (!overlay || duplicates.length) return null;
+        const from = { x: Math.round(rect.right), y };
+        const hit = document.elementFromPoint?.(from.x, from.y);
+        if (!overlay.contains(hit) || getComputedStyle(hit).cursor !== "col-resize" || getComputedStyle(hit).pointerEvents === "none") return null;
+        const gridStyle = getComputedStyle(grid), columns = gridStyle.gridTemplateColumns.split(/\s+/u);
+        const gap = Number.parseFloat(gridStyle.columnGap);
+        if (columns.length !== 26 || columns.some(column => !/^\d+(?:\.\d+)?px$/.test(column))
+            || !/^\d+(?:\.\d+)?px$/.test(gridStyle.columnGap)) return null;
+        // The outer tracks are side margins. Allow for Squarespace snapping one track inward.
+        let edge = gridRect.left + Number.parseFloat(columns[0]);
+        let firstWideEdge, targetEdge;
+        for (const column of columns.slice(1, -1)) {
+          edge += gap + Number.parseFloat(column);
+          if (firstWideEdge !== undefined) { targetEdge = edge; break; }
+          if (edge - rect.left >= minimum) firstWideEdge = edge;
+        }
+        const to = { x: Math.round(targetEdge ?? firstWideEdge), y: from.y };
+        if (!Number.isFinite(to.x) || to.x <= from.x) return null;
+        const target = document.elementFromPoint?.(to.x, to.y);
+        if (!target || target.closest('section[data-section-id]') !== section || target.closest(".fe-block")) return null;
+        return { wide: false, previous, anchor, from, to, viewport: {
+          width: globalThis.innerWidth || document.documentElement.clientWidth,
+          height: globalThis.innerHeight || document.documentElement.clientHeight,
+        } };
+      }
+      if (operation === "fluid-block-placement" && after && rect.top >= after.bottom) return { aligned: true, previous };
       const style = getComputedStyle(grid), rows = style.gridTemplateRows.split(/\s+/u);
-      if (!/^[0-9.]+px$/.test(style.rowGap) || rows.length < 2 || rows.some(row => row !== rows[0] || !/^[0-9.]+px$/.test(row))) return null;
+      if (!/^[0-9.]+px$/.test(style.rowGap) || rows.length < 2 || rows.some(row => row !== rows[0] || !/^[0-9.]+px$/.test(row))) return refuseLayout("placement-row-tracks");
       const gap = Number.parseFloat(style.rowGap), pitch = Number.parseFloat(rows[0]) + gap;
-      if (!(gap >= 0 && pitch >= 8 && pitch <= 250)) return null;
+      if (!(gap >= 0 && pitch >= 8 && pitch <= 250)) return refuseLayout("placement-pitch");
+      // One clear row above the first block keeps heading ascenders inside the section.
+      const start = after?.bottom ?? gridRect.top + pitch - 0.5;
+      if (operation === "fluid-block-placement" && !after && rect.top >= start) return { aligned: true, previous };
+      if (operation === "fluid-placement-grid") {
+        return {
+          rows: rows.length,
+          baseline: {
+            sections: sectionRows, blocks, previous,
+            source: [rect.left - gridRect.left, rect.top - gridRect.top, rect.right - gridRect.left, rect.bottom - gridRect.top],
+            width: gridRect.width, columns: style.gridTemplateColumns, columnGap: style.columnGap, pitch,
+          },
+        };
+      }
       const width = globalThis.innerWidth || document.documentElement?.clientWidth;
       const height = globalThis.innerHeight || document.documentElement?.clientHeight;
-      const from = { x: Math.floor(rect.left + Math.min(30, rect.width / 2)), y: Math.floor(rect.top + Math.min(45, rect.height / 2)) };
-      const steps = Math.ceil((after.bottom - rect.top + gap - 0.5) / pitch) + 1;
-      const to = { x: from.x, y: Math.round(from.y + steps * pitch) };
-      if (from.x < 0 || from.x >= width || from.y < 0 || to.y >= height || to.y >= gridRect.bottom) return null;
-      const hit = document.elementFromPoint?.(from.x, from.y), target = document.elementFromPoint?.(to.x, to.y);
-      const targetBlock = target?.closest(".fe-block");
-      if (!hit?.classList.contains("sqs-editing-overlay") || hit.closest(".fe-block") !== wrappers.at(-1)
-          || target?.closest('section[data-section-id]') !== section || targetBlock && targetBlock !== wrappers.at(-1)) return null;
-      return { aligned: false, previous, from, to, viewport: { width, height } };
+      if (![width, height].every(value => Number.isFinite(value) && value > 0)) return refuseLayout("placement-destination");
+      const steps = Math.ceil((start - rect.top + (after ? gap : 0) - 0.5) / pitch) + 1;
+      const extraRows = Math.max(0, Math.ceil((rect.bottom + steps * pitch - gridRect.bottom - 0.5) / pitch));
+      if (extraRows > 0) {
+        if (rows.length + extraRows > 10000) return refuseLayout("placement-row-limit");
+        return { aligned: false, previous, extraRows };
+      }
+      const sourceHit = ({ x, y }) => {
+        const hit = document.elementFromPoint?.(x, y);
+        if (!hit || hit.closest(".fe-block") !== wrapper) return false;
+        if (hit.closest(".sqs-editing-overlay")?.closest(".fe-block") === wrapper) return true;
+        // Fluid Engine also marks the selected block itself as a drag target.
+        return wrapper.getAttribute("aria-selected") === "true"
+          && ["grab", "move"].includes(getComputedStyle(hit).cursor)
+          && !hit.closest('button, input, textarea, select, a, [role="button"], [contenteditable="true"]');
+      };
+      const anchors = [
+        [Math.min(30, rect.width / 2), Math.min(45, rect.height / 2)],
+        [rect.width * 0.75, rect.height * 0.25],
+        [rect.width * 0.5, rect.height * 0.5],
+        [rect.width * 0.75, rect.height * 0.75],
+        [rect.width * 0.25, rect.height * 0.75],
+      ].map(([x, y]) => ({ x: Math.floor(rect.left + x), y: Math.floor(rect.top + y) }));
+      const destination = (point, count = steps) => ({ x: point.x, y: Math.round(point.y + count * pitch) });
+      const insideViewport = point => point.x >= 0 && point.x < width && point.y >= 0 && point.y < height;
+      const targetHit = point => {
+        const target = document.elementFromPoint?.(point.x, point.y);
+        const targetBlock = target?.closest(".fe-block");
+        return target?.closest('section[data-section-id]') === section && (!targetBlock || targetBlock === wrapper);
+      };
+      const sources = anchors.filter(point => insideViewport(point) && sourceHit(point));
+      const from = sources.find(point => insideViewport(destination(point)) && targetHit(destination(point))) ?? sources[0] ?? anchors[0];
+      const to = destination(from);
+      if (from.x < 0 || from.x >= width || !Number.isFinite(to.y) || !Number.isFinite(from.y)) return refuseLayout("placement-destination");
+      const path = (start, end) => ({ left: start.x - gridRect.left, top: start.y - gridRect.top, distance: end.y - start.y });
+      const move = path(from, to);
+      const coveredBelow = sources.length > 0 && to.y >= height * 2 / 3 && !targetHit(to);
+      if ((to.y >= height || coveredBelow) && move.distance > height * 0.8 && !revealPlacement) {
+        // A long drag may extend beyond the visible frame even after scrolling.
+        // Stop first in a visible gap and let the caller verify the new row.
+        const limit = Math.min(steps - 1, Math.floor(height * 0.7 / pitch));
+        for (let count = limit; count >= 2; count--) {
+          const start = sources.find(point => {
+            const end = destination(point, count);
+            return insideViewport(end) && targetHit(end);
+          });
+          if (start) {
+            const end = destination(start, count);
+            return { aligned: false, partial: true, previous, move: path(start, end), from: start, to: end, viewport: { width, height } };
+          }
+        }
+      }
+      if (from.y < 0 || to.y >= height || coveredBelow) {
+        const margin = 12;
+        const scrollDelta = Math.round((from.y + to.y - height) / 2);
+        const scroller = document.scrollingElement;
+        if (!scroller || move.distance > height - 2 * margin || scrollDelta === 0) return refuseLayout("placement-view-distance");
+        const targetScroll = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, scroller.scrollTop + scrollDelta));
+        const shift = targetScroll - scroller.scrollTop;
+        if (!Number.isFinite(shift) || shift === 0 || from.y - shift < 0 || to.y - shift >= height) return refuseLayout("placement-scroll");
+        if (revealPlacement) scroller.scrollTo({ top: targetScroll, behavior: "instant" });
+        return { aligned: false, previous, move, needsReveal: true };
+      }
+      if (revealPlacement) return null;
+      if (!sourceHit(from)) return refuseLayout("placement-source-hit-test");
+      if (!targetHit(to)) return refuseLayout("placement-target-hit-test");
+      return { aligned: false, previous, move, from, to, viewport: { width, height } };
     }
     return { blocks, pickerOpen: regions.length === 1 };
   }
@@ -558,7 +752,8 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
   if (operation === "select-page") {
     const labels = [...document.querySelectorAll("p")].filter((el) => visible(el) && text(el).length <= 250
       && el.closest('[role="button"]'));
-    let candidates = labels.filter((el) => names.includes(text(el)));
+    const exact = label => names.includes(label) || exactNames.includes(label);
+    let candidates = labels.filter((el) => exact(text(el)));
     // CMS navigation labels and public SEO titles can differ (e.g. Palast von Knossos).
     // Use complete words only when no exact title exists, and still demand a single row.
     // openPage subsequently proves the exact public URL before any editor field is opened.
@@ -588,7 +783,7 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     if (candidates.length !== 1) return null;
     const point = clickPoint(candidates[0]);
     const label = text(candidates[0]);
-    return point ? { name: names.includes(label) ? label : matchedName(label), label, point } : null;
+    return point ? { name: exact(label) ? label : matchedName(label), label, point } : null;
   }
   if (operation === "edit-page") {
     if (pageUrl) {
@@ -600,8 +795,9 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     const point = clickPoint(candidates[0]);
     return point ? { point } : null;
   }
-  if (operation === "text-block-activation") {
-    if (!hasBlockIdentity() || !(/^block-[a-f0-9]{24}$/.test(blockId) || blockId.startsWith("block-yui_"))) return null;
+  if (operation === "text-block-activation" || operation === "existing-text-block-activation") {
+    const existing = operation === "existing-text-block-activation";
+    if (!hasBlockIdentity() || !existing && !(/^block-[a-f0-9]{24}$/.test(blockId) || blockId.startsWith("block-yui_"))) return null;
     const mains = [...document.querySelectorAll("main")].filter(visible);
     const articles = mains.length === 1 ? [...mains[0].querySelectorAll("article")].filter(visible) : [];
     const blocks = [...document.querySelectorAll(`[id="${blockId}"]`)];
@@ -610,22 +806,28 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
         || block.querySelector('[id^="block-"]')) return null;
     const declaredKind = block.getAttribute("data-sqsp-block");
     if (declaredKind !== null && declaredKind !== "text") return null;
-    if (blockId.startsWith("block-yui_")) {
-      const cell = block.closest('[role="gridcell"]');
+    const cell = block.closest('[role="gridcell"]');
+    if (existing || blockId.startsWith("block-yui_")) {
       if (declaredKind !== "text" || block.getAttribute("data-definition-name") !== "website.components.html"
           || cell?.getAttribute("data-block-id") !== blockId.slice(6)) return null;
     }
+    if (existing && (!visible(cell) || document.querySelectorAll(`[role="gridcell"][data-block-id="${blockId.slice(6)}"]`).length !== 1
+        || block.parentElement.closest('[id^="block-"],header,footer,nav,template'))) return null;
     const editors = [...block.querySelectorAll('[contenteditable="true"][role="textbox"]')];
     if (editors.length) {
       const [editor] = editors;
+      if (existing) {
+        const selected = [...document.querySelectorAll('[role="gridcell"][aria-selected="true"]')].filter(visible);
+        if (selected.length !== 1 || selected[0] !== cell) return null;
+      }
       return editors.length === 1 && visible(editor) && editor.isContentEditable
         && editor.getAttribute("aria-readonly") !== "true" && editor.getAttribute("aria-disabled") !== "true" ? { active: true } : null;
     }
     if (declaredKind !== "text" || block.getAttribute("data-definition-name") !== "website.components.html") return null;
     const rendered = [...block.querySelectorAll('div[data-sqsp-text-block-content]')];
     const [field] = rendered;
-    if (rendered.length !== 1 || field.textContent.trim()
-        || [...field.querySelectorAll("*")].some(node => !["P", "BR"].includes(node.tagName))) return null;
+    if (rendered.length !== 1 || existing && !field.textContent.trim()
+        || !existing && (field.textContent.trim() || [...field.querySelectorAll("*")].some(node => !["P", "BR"].includes(node.tagName)))) return null;
     const point = clickPoint(field);
     const width = globalThis.innerWidth || document.documentElement?.clientWidth;
     const height = globalThis.innerHeight || document.documentElement?.clientHeight;
@@ -650,9 +852,26 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
       const selected = [...document.querySelectorAll('[role="gridcell"][aria-selected="true"]')].filter(visible);
       return selected.length === 1 && selected[0] === gridCell;
     }
-    const point = clickPoint(gridCell);
     const width = globalThis.innerWidth || document.documentElement?.clientWidth;
     const height = globalThis.innerHeight || document.documentElement?.clientHeight;
+    const visibleHit = () => {
+      const rect = gridCell.getBoundingClientRect();
+      const left = Math.max(rect.left, 0), top = Math.max(rect.top, 0);
+      const right = Math.min(rect.right, document.documentElement.clientWidth), bottom = Math.min(rect.bottom, document.documentElement.clientHeight);
+      if (right - left < 16 || bottom - top < 16) return null;
+      const candidates = [[0.5, 0.5], [0.25, 0.3], [0.75, 0.3], [0.25, 0.7], [0.75, 0.7]];
+      for (const [x, y] of candidates) {
+        const point = { x: Math.floor(left + x * (right - left)), y: Math.floor(top + y * (bottom - top)) };
+        const hit = document.elementFromPoint?.(point.x, point.y);
+        if (gridCell.contains(hit) && !hit.closest('a,button,input,select,textarea,[role="button"],[contenteditable="true"]')) return point;
+      }
+      return null;
+    };
+    let point = visibleHit();
+    if (!point) {
+      gridCell.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      point = visibleHit();
+    }
     return point ? { point, viewport: { width, height } } : null;
   }
   if (operation === "classic-insert-hover" || operation === "classic-insert-trigger") {
@@ -746,6 +965,7 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     const sections = matchingGallerySections();
     if (sections.length !== 1 || !visible(sections[0])) return null;
     const section = sections[0];
+    if (sectionId !== undefined && section !== boundGallerySection()) return null;
     section.scrollIntoView({ block: "center", inline: "nearest" });
     const rect = section.getBoundingClientRect();
     const width = globalThis.innerWidth || document.documentElement?.clientWidth;
@@ -757,6 +977,15 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     const point = { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
     const hit = document.elementFromPoint?.(point.x, point.y);
     return hit && (hit === section || section.contains(hit)) ? { point, viewport: { width, height } } : null;
+  }
+  if (operation === "gallery-caption-state") {
+    const section = boundGallerySection();
+    if (!section) return null;
+    const selector = `div.gallery-grid[data-controller="GalleryGrid"][data-section-id="${sectionId}"]`;
+    const settings = [...section.querySelectorAll(selector)].filter(visible);
+    if (settings.length !== 1) return null;
+    const value = settings[0].getAttribute("data-show-captions");
+    return value === "true" ? true : value === "false" ? false : null;
   }
   if (operation === "map-gallery-hover") {
     const iframes = [...document.querySelectorAll("iframe#sqs-site-frame")].filter(visible);
@@ -844,24 +1073,76 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
   }
   if (operation === "gallery-closed") return ![...document.querySelectorAll('[role="dialog"]')].some(visible);
   const editor = galleryDialog();
+  const boundGalleryDialog = () => {
+    const visibleDialogs = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"]')].filter(visible);
+    return /^m[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(modalId || "") && visibleDialogs.length === 1
+      && visibleDialogs[0] === editor && editor.getAttribute("data-modal-id") === modalId;
+  };
+  const managerRows = () => {
+    const rows = [...editor.querySelectorAll('[data-cypress="draggable-item"]')], seen = new Set(), evidence = [];
+    if (!rows.length || rows.length > 200) return null;
+    for (const [index, row] of rows.entries()) {
+      const id = row.getAttribute("data-itemid"), images = [...row.querySelectorAll("img")].filter(image => visible(image)
+        && Boolean(image.currentSrc || image.getAttribute("src")) && !image.closest("button"));
+      if (!row.matches(thumbnailSelector) || !/^[a-f0-9]{24}$/.test(id || "") || seen.has(id)
+          || row.getAttribute("data-index") !== String(index) || !visible(row) || images.length !== 1) return null;
+      seen.add(id);
+      evidence.push({ cmsItemId: id, source: images[0].currentSrc || images[0].getAttribute("src") });
+    }
+    return { rows, evidence };
+  };
+  if (operation === "gallery-bound-order") {
+    const rows = editor && boundGalleryDialog() && managerRows();
+    return rows ? { modalId, rows: rows.evidence } : null;
+  }
+  if (operation === "gallery-sort-state") {
+    if (!editor || !boundGalleryDialog() || !Array.isArray(expectedPreviousIds) || !expectedPreviousIds.includes(cmsItemId)) return null;
+    const announcers = [...editor.querySelectorAll('[aria-live="assertive"]')].filter(visible), observed = managerRows();
+    if (announcers.length !== 1 || !observed || observed.rows.length !== expectedPreviousIds.length) return null;
+    const handles = [], { rows, evidence } = observed;
+    for (const [index, row] of rows.entries()) {
+      const controls = [...row.querySelectorAll('[data-cypress="draggable-handle"]')];
+      const [handle] = controls, { left, top, width, height } = row.getBoundingClientRect();
+      if (evidence[index].cmsItemId !== expectedPreviousIds[index] || controls.length !== 1 || handle.tagName !== "BUTTON"
+          || !visible(handle) || handle.disabled || handle.getAttribute("aria-disabled") === "true"
+          || ![left, top, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+      handles.push(handle);
+      Object.assign(evidence[index], { x: left + width / 2, y: top + height / 2 });
+    }
+    const announcement = text(announcers[0]);
+    if (announcement.length > 240) return null;
+    if (placeFocus === true) {
+      const handle = handles[expectedPreviousIds.indexOf(cmsItemId)];
+      handle.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+      handle.focus({ preventScroll: true });
+    }
+    const focusedIndex = handles.indexOf(document.activeElement);
+    return { modalId, rows: evidence, announcement, focusedId: expectedPreviousIds[focusedIndex] ?? null };
+  }
   if (operation === "close-gallery") {
     if (!editor) return null;
+    if (modalId !== undefined && !boundGalleryDialog()) return null;
     const controls = [...editor.querySelectorAll("button,[role=button]")].filter((el) => visible(el)
       && hasControlLabel(el, ["Schließen", "Close"]));
     if (controls.length !== 1 || controls[0].disabled || controls[0].getAttribute("aria-disabled") === "true") return null;
     const point = clickPoint(controls[0]);
     return point ? { point } : null;
   }
+  const sameGallerySource = value => canonical(value) === canonical(sourceUrl)
+    || modalId !== undefined && Array.isArray(sourceAliases) && sourceAliases.includes(canonical(value));
+  const ownGalleryItem = row => modalId === undefined || row.getAttribute("data-itemid") === cmsItemId;
   if (operation === "select-image") {
-    if (!editor) return null;
+    if (!editor || modalId !== undefined && !boundGalleryDialog()) return null;
     const targets = [...editor.querySelectorAll(thumbnailSelector)].filter((item) => visible(item)
-      && item.getAttribute("data-itemid")?.trim() && [...item.querySelectorAll("img")].some((img) => visible(img)
-        && canonical(img.currentSrc || img.src) === canonical(sourceUrl)));
+      && item.getAttribute("data-itemid")?.trim() && ownGalleryItem(item)
+      && [...item.querySelectorAll("img")].some(img => visible(img) && sameGallerySource(img.currentSrc || img.src)));
     if (targets.length !== 1 || targets[0].disabled || targets[0].getAttribute("aria-disabled") === "true") return null;
     const point = clickPoint(targets[0]);
     return point ? { point } : null;
   }
-  if (!editor) return null;
+  if (!editor || modalId !== undefined && (!boundGalleryDialog()
+      || [...editor.querySelectorAll(thumbnailSelector)].filter(row => ownGalleryItem(row)
+        && [...row.querySelectorAll("img")].some(img => visible(img) && sameGallerySource(img.currentSrc || img.src))).length !== 1)) return null;
   const fields = descriptionFields(editor);
   if (fields.length !== 1) return null;
   const field = fields[0];
@@ -882,7 +1163,10 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     return visible(img) && rect.width >= 200 && rect.height >= 100 && inside(rect, clip) && inside(rect, paneRect);
   });
   const previewSources = new Set(previews.map((img) => canonical(img.currentSrc || img.src)));
-  if (previews.length !== 1 || previewSources.size !== 1 || !previewSources.has(canonical(sourceUrl))) return null;
+  if (previews.length !== 1 || previewSources.size !== 1 || !sameGallerySource(previews[0].currentSrc || previews[0].src)) return null;
+  const rich = field.matches('[contenteditable="true"]');
+  const description = rich ? field.innerText.replace(/\r\n/g, "\n").replace(/\n$/, "") : field.value;
+  if (expectedDescription !== undefined && description !== expectedDescription) return null;
   if (operation === "focus-description") {
     field.focus();
     if (document.activeElement !== field || typeof field.select !== "function") return false;
@@ -890,10 +1174,9 @@ function editorDomOperation({ operation, names = [], sourceUrl = "", pageUrl = "
     return field.selectionStart === 0 && field.selectionEnd === field.value.length;
   }
   if (operation === "blur-description") { field.blur(); return true; }
-  const rich = field.matches('[contenteditable="true"]');
   return { sourceUrl: previews[0].currentSrc || previews[0].src,
-    description: rich ? field.innerText.replace(/\r\n/g, "\n").replace(/\n$/, "") : field.value,
-    plainText: !rich || !field.querySelector("strong,b,em,i,a,ul,ol,h1,h2,h3,span[style]") };
+    description, plainText: !rich || !field.querySelector("strong,b,em,i,a,ul,ol,h1,h2,h3,span[style]"),
+    ...(modalId !== undefined && { focused: document.activeElement === field, selected: field.selectionStart === 0 && field.selectionEnd === field.value.length }) };
 }
 
 export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_000, fetchPublicTarget = globalThis.fetch,
@@ -907,6 +1190,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
   const settingsOperationSource = `(${squarespacePageSettingsControlsDom.toString()})`;
   const searchOperationSource = `(${squarespacePageSearchDom.toString()})`;
   const creationCatalogSource = `(${squarespacePageCreationCatalogDom.toString()})`;
+  const gridControlsSource = `(${squarespaceFluidGridControlsDom.toString()})`;
   async function perform(frame, payload) {
     return frame.executeJavaScript(`${editorOperationSource}(${JSON.stringify(payload)})`, true);
   }
@@ -1022,27 +1306,28 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     } while (performance.now() < deadline);
     throw failure(message);
   }
-  async function openBoundDraftSettings(webContents, { top, pageUrl, title, samePage, authorize, signal, message }) {
-    const read = operation => boundedRead(top, { operation, pageUrl, names: [title] });
-    await authorize();
-    if (!await samePage()) return false;
-    let control = await read("draft-settings-open");
-    if (!control) {
+  async function openBoundDraftSettings(webContents, { top, pageUrl, title, names = [title], samePage, authorize, signal, message }) {
+    const read = operation => boundedRead(top, { operation, pageUrl, names });
+    const input = await waitFor(async () => {
+      await authorize();
+      if (!await samePage()) return null;
+      const control = await read("draft-settings-open");
+      if (control) {
+        return await samePage() && isDeepStrictEqual(control, await read("draft-settings-open")) ? { control } : null;
+      }
       const target = await read("draft-settings-reveal");
       if (!target || !await samePage() || !isDeepStrictEqual(target, await read("draft-settings-reveal"))
-          || !hover(webContents, target, signal)) return false;
-      control = await read("draft-settings-open");
-      if (!control && await samePage() && await read("draft-settings-focus") === true) {
-        await authorize();
-        if (!await samePage() || await read("draft-settings-focused") !== true) return false;
-        stopIfAborted(signal);
-        for (const type of ["keyDown", "char", "keyUp"]) webContents.sendInputEvent({ type, keyCode: "Enter" });
-        return true;
-      }
-      if (!control) control = await waitFor(async () => await samePage() && await read("draft-settings-open"), message, signal);
-    }
+          || !hover(webContents, target, signal)) return null;
+      if (await read("draft-settings-open")) return null;
+      return await samePage() && await read("draft-settings-focus") === true ? { keyboard: true } : null;
+    }, message, signal);
     await authorize();
-    return await samePage() && isDeepStrictEqual(control, await read("draft-settings-open")) && click(webContents, control, signal);
+    if (!await samePage()) return false;
+    if (input.control) return isDeepStrictEqual(input.control, await read("draft-settings-open")) && click(webContents, input.control, signal);
+    if (await read("draft-settings-focused") !== true) return false;
+    stopIfAborted(signal);
+    for (const type of ["keyDown", "char", "keyUp"]) webContents.sendInputEvent({ type, keyCode: "Enter" });
+    return true;
   }
   async function navigate(webContents, url, signal) {
     stopIfAborted(signal);
@@ -1282,10 +1567,12 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       && frame?.parent === top && previewFrame(webContents, pageUrl) === frame;
     return current() && await boundedRead(frame, { operation: "draft-collection-identity", pageUrl, pageId }) === true && current();
   }
-  async function openPage(webContents, plan, signal, { allowUnloadedPreview = false, boundPageId } = {}) {
+  async function openPage(webContents, plan, signal, { allowUnloadedPreview = false, boundPageId, beforeEdit,
+    returnBoundPreview = false, boundNavigationTitles } = {}) {
+    const previewTimeout = boundPageId ? Math.min(timeoutMs * 3, 50_000) : timeoutMs;
     const hasUnloadedPreview = state => allowUnloadedPreview && (!boundPageId || state?.iframeDocumentBlank === true)
       && hasBoundUnloadedPreview(webContents, plan.pageUrl, state);
-    let top = mainFrame(webContents), frame = previewFrame(webContents, plan.pageUrl);
+    let top = mainFrame(webContents), frame = previewFrame(webContents, plan.pageUrl), selectedTitle;
     const initialTop = top;
     const previewOnly = state => mainFrame(webContents) === initialTop && webContents.getURL() === `${ADMIN}/config/pages`
       && state?.mode === "preview" && state.iframeCount === 1 && state.dialogOpen === false;
@@ -1303,7 +1590,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       state = await waitFor(async () => {
         const current = await previewState(webContents);
         return current?.iframeCount === 1 && ["preview", "editing"].includes(current.mode) ? current : null;
-      }, "Der Zustand der Squarespace-Seitenbearbeitung ist nicht eindeutig. Es wurden keine Bildtexte eingegeben.", signal);
+      }, "Der Zustand der Squarespace-Seitenbearbeitung ist nicht eindeutig. Es wurden keine Bildtexte eingegeben.", signal, previewTimeout);
       top = mainFrame(webContents);
       frame = previewFrame(webContents, plan.pageUrl);
     }
@@ -1324,10 +1611,23 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       for (let attempt = 0; attempt < 40 && !selected; attempt += 1) {
         stopIfAborted(signal);
         if (boundPageId && !previewOnly(await previewState(webContents))) throw changed();
-        const target = await perform(top, { operation: "select-page", names: pageNames, pageUrl: plan.pageUrl });
+        if (boundPageId) {
+          const readBoundRow = () => boundedRead(top, { operation: "select-bound-draft-row",
+            names: boundNavigationTitles || [plan.pageTitle], pageUrl: plan.pageUrl });
+          const row = await readBoundRow();
+          if (row && hover(webContents, row, signal)) {
+            await delay(waitMs, undefined, { signal });
+            if (!previewOnly(await previewState(webContents))) throw changed();
+            if (isDeepStrictEqual(row, await readBoundRow())) selected = click(webContents, row, signal);
+            if (selected) { selectedTitle = plan.pageTitle; break; }
+            continue;
+          }
+        }
+        const target = await perform(top, { operation: "select-page", names: pageNames, pageUrl: plan.pageUrl,
+          ...(boundNavigationTitles && { exactNames: boundNavigationTitles }) });
         if (boundPageId && !previewOnly(await previewState(webContents))) throw changed();
-        selected = pageNames.includes(target?.name) && click(webContents, target, signal);
-        if (selected) break;
+        selected = (pageNames.includes(target?.name) || boundNavigationTitles?.includes(target?.name)) && click(webContents, target, signal);
+        if (selected) { selectedTitle = target.label || target.name; break; }
         const folder = await perform(top, { operation: "expand-folder" });
         if (boundPageId && !previewOnly(await previewState(webContents))) throw changed();
         click(webContents, folder, signal);
@@ -1338,7 +1638,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         state = await waitFor(async () => {
           const current = await previewState(webContents);
           return previewFrame(webContents, plan.pageUrl) || hasUnloadedPreview(current) ? current : null;
-        }, "Die Squarespace-Seitenvorschau lädt nicht. Es wurden keine Bildtexte eingegeben.", signal);
+        }, "Die Squarespace-Seitenvorschau lädt nicht. Es wurden keine Bildtexte eingegeben.", signal, previewTimeout);
         frame = previewFrame(webContents, plan.pageUrl);
       } else {
         frame = await waitFor(() => previewFrame(webContents, plan.pageUrl),
@@ -1350,9 +1650,29 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     if (state?.iframeCount !== 1 || !["preview", "editing"].includes(state?.mode)) {
       throw failure("Der Zustand der Squarespace-Seitenbearbeitung ist nicht eindeutig. Es wurden keine Bildtexte eingegeben.");
     }
-    if (boundPageId && !await isBoundPreview(state, frame)) throw changed();
+    if (boundPageId) {
+      const bound = await waitFor(async () => {
+        const current = await previewState(webContents), currentFrame = previewFrame(webContents, plan.pageUrl);
+        if (mainFrame(webContents) !== top || current?.dialogOpen === true || current?.mode === "editing") throw changed();
+        return await isBoundPreview(current, currentFrame) ? { state: current, frame: currentFrame } : null;
+      }, changed().message, signal, previewTimeout);
+      ({ state, frame } = bound);
+    }
+    if (returnBoundPreview) {
+      if (!boundPageId || !frame || !await isBoundPreview(state, frame)) throw changed();
+      return { frame, pageTitle: selectedTitle || plan.pageTitle };
+    }
     if (state.mode === "editing") return frame;
-    const target = await perform(top, { operation: "edit-page", ...(allowUnloadedPreview || boundPageId ? { pageUrl: plan.pageUrl } : {}) });
+    if (beforeEdit && frame) await beforeEdit();
+    const editRequest = { operation: "edit-page", ...(allowUnloadedPreview || boundPageId ? { pageUrl: plan.pageUrl } : {}) };
+    const target = boundPageId ? await waitFor(async () => {
+      const first = await boundedRead(top, editRequest);
+      if (!nativePoint(webContents, first) || !await isBoundPreview(await previewState(webContents), previewFrame(webContents, plan.pageUrl))) return null;
+      if (!hover(webContents, first, signal)) return null;
+      await delay(waitMs, undefined, { signal });
+      const second = await boundedRead(top, editRequest);
+      return isDeepStrictEqual(second, first) ? second : null;
+    }, changed().message, signal, previewTimeout) : await perform(top, editRequest);
     if (allowUnloadedPreview) {
       const current = await previewState(webContents), currentFrame = previewFrame(webContents, plan.pageUrl);
       if (mainFrame(webContents) !== top || current?.mode !== "preview" || current.iframeCount !== 1 || current.dialogOpen !== false
@@ -1365,12 +1685,15 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         || !await isBoundPreview(await previewState(webContents), previewFrame(webContents, plan.pageUrl)))) throw changed();
     if (!click(webContents, target, signal)) throw failure("Die Seitenbearbeitung lässt sich nicht eindeutig öffnen.");
     return waitFor(async () => {
-      const current = previewFrame(webContents, plan.pageUrl), editing = await previewState(webContents);
+      const current = previewFrame(webContents, plan.pageUrl), editing = await previewState(webContents, Boolean(boundPageId));
       if (!current || editing?.iframeCount !== 1 || editing?.mode !== "editing") return null;
-      if (boundPageId && (editing.dialogOpen !== false || editing.saveDisabled !== true
-          || !await isBoundCollectionFrame(webContents, top, current, plan.pageUrl, boundPageId))) throw changed();
+      if (boundPageId) {
+        if (editing.dialogOpen === true || editing.saveDisabled === false) throw changed();
+        if (editing.dialogOpen !== false || editing.saveDisabled !== true
+            || !await isBoundCollectionFrame(webContents, top, current, plan.pageUrl, boundPageId)) return null;
+      }
       return current;
-    }, "Die Bearbeitung der freigegebenen Seite ist noch nicht eindeutig geladen. Es wurden keine Bildtexte eingegeben.", signal);
+    }, "Die Bearbeitung der freigegebenen Seite ist noch nicht eindeutig geladen. Es wurden keine Bildtexte eingegeben.", signal, previewTimeout);
   }
   async function closeGallery(webContents, top, signal) {
     const target = await perform(top, { operation: "close-gallery" });
@@ -1380,6 +1703,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
   }
   async function exitSavedPage(webContents, expectedPageUrl, signal, allowBlockEdit = false, boundPageId) {
     const top = mainFrame(webContents), adminUrl = new URL(webContents.getURL());
+    const exitTimeout = boundPageId ? Math.min(timeoutMs * 3, 50_000) : timeoutMs;
     const readState = () => previewState(webContents, allowBlockEdit);
     const state = await readState();
     let previousPage;
@@ -1404,12 +1728,18 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       if (boundPageId && !await isBoundCollectionFrame(webContents, top, currentFrame, previousPage, boundPageId)) return null;
       if (current.mode === "preview") return { completed: current };
       if (current.mode !== "editing" || current.saveDisabled !== true) return null;
-      const action = await perform(top, { operation: "exit-page", pageUrl: previousPage, ...(allowBlockEdit && { allowBlockEdit }) });
+      const request = { operation: "exit-page", pageUrl: previousPage, ...(allowBlockEdit && { allowBlockEdit }) };
+      const action = await perform(top, request);
+      if (boundPageId) {
+        if (!hover(webContents, action, signal)) return null;
+        await delay(waitMs, undefined, { signal });
+        if (!isDeepStrictEqual(action, await boundedRead(top, request))) return null;
+      }
       // Save may replace the same page's frame. Bind it freshly and require it
       // to remain unchanged throughout this read before sending one native click.
       return mainFrame(webContents) === top && previewFrame(webContents, previousPage) === currentFrame
         && (!boundPageId || await isBoundCollectionFrame(webContents, top, currentFrame, previousPage, boundPageId)) ? action : null;
-    }, "Die gespeicherte FN-Seitenbearbeitung lässt sich nicht eindeutig beenden.", signal);
+    }, "Die gespeicherte FN-Seitenbearbeitung lässt sich nicht eindeutig beenden.", signal, exitTimeout);
     if (target.completed) return target.completed;
     if (!click(webContents, target, signal)) {
       throw failure("Die gespeicherte FN-Seitenbearbeitung lässt sich nicht eindeutig beenden.");
@@ -1421,7 +1751,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       return current?.mode === "preview" && current.iframeCount === 1 && current.dialogOpen === false
         && samePage && preview?.parent === mainFrame(webContents)
         && (!boundPageId || await isBoundCollectionFrame(webContents, top, preview, previousPage, boundPageId)) ? current : null;
-    }, "Das Beenden der FN-Seitenbearbeitung ist noch nicht als Vorschau bestätigt. Bitte den Abschluss prüfen.", signal);
+    }, "Das Beenden der FN-Seitenbearbeitung ist noch nicht als Vorschau bestätigt. Bitte den Abschluss prüfen.", signal, exitTimeout);
   }
   const readDraftSettings = (top, payload) => boundedRead(top, payload,
     (frame, request) => frame.executeJavaScript(`${settingsOperationSource}(${JSON.stringify(request)})`, true));
@@ -1519,11 +1849,12 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     }
     return { dispatch, top, scope, title, neutralPath, message, changed, read, assertBound, samePage, authorize, previewWithoutDialog, confirmSaved };
   }
-  async function deactivateIdentifiedDraft(webContents, draft, { path, title, signal }) {
+  async function deactivateIdentifiedDraft(webContents, draft, { path, title, mustBeDisabled = false, signal }) {
     const { read, changed, message, authorize, samePage, confirmSaved } = draft;
     const expected = { title, navigationTitle: title, slug: path.slice(1), enabled: false, saveAvailable: false };
     const initial = await read(path);
-    if (typeof initial?.enabled !== "boolean" || !isDeepStrictEqual(initial, { ...expected, enabled: initial.enabled, modalId: initial.modalId })
+    if (typeof initial?.enabled !== "boolean" || mustBeDisabled && initial.enabled
+        || !isDeepStrictEqual(initial, { ...expected, enabled: initial.enabled, modalId: initial.modalId })
         || !await samePage(path)) throw changed();
     async function clickSetting(operation, state) {
       await authorize(path);
@@ -1541,7 +1872,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
   }
   async function disableNeutralDraftSettings(webContents, plan, options) {
     const { signal } = options, draft = bindDraftSettings(webContents, plan, options);
-    const saved = await deactivateIdentifiedDraft(webContents, draft, { path: draft.neutralPath, title: draft.title, signal });
+    const saved = await deactivateIdentifiedDraft(webContents, draft, { path: draft.neutralPath, title: draft.title,
+      mustBeDisabled: options.mustBeDisabled, signal });
     return rememberDisabledDraft(Object.freeze({}), webContents, draft, draft.neutralPath, saved);
   }
   function rememberDisabledDraft(proof, webContents, draft, sourcePath, saved) {
@@ -1610,8 +1942,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const pageUrl = new URL(path, "https://www.fnwildlifetravel.de").href, title = plan.structure.title;
     const expected = assignedDraftSettings.get(disabledPage)?.settings;
     const message = "Die Bearbeitung der deaktivierten Squarespace-Artseite konnte nicht eindeutig geöffnet werden.";
-    let stage = "settings";
-    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED", stage });
+    let stage = "settings", editorDiagnostic;
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED", stage, editorDiagnostic });
     const current = () => isCurrentSquarespaceDisabledPage(disabledPage, webContents, pageId, dispatch, { expectedTitle: title });
     if (!expected || !current() || !isDeepStrictEqual(await draft.read(path), expected)) throw changed();
     const documentEpoch = () => boundedRead(top, { operation: "document-epoch" });
@@ -1633,9 +1965,13 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       }, message, signal);
       stage = "edit-control";
       const edit = () => boundedRead(top, { operation: "edit-page", pageUrl });
-      const first = nativePoint(webContents, await edit());
+      const initialControl = await edit();
+      const first = nativePoint(webContents, initialControl);
       if (!first || await options.assertWritable(scope) !== true || !await draft.previewWithoutDialog(path, true)) throw changed();
       await assertDocument();
+      if (!hover(webContents, initialControl, signal)) throw changed();
+      await delay(waitMs, undefined, { signal });
+      if (!await draft.previewWithoutDialog(path, true)) throw changed();
       const confirmed = await edit();
       draft.assertBound();
       if (!isDeepStrictEqual(nativePoint(webContents, confirmed), first) || !current() || !click(webContents, confirmed, signal)) throw changed();
@@ -1644,22 +1980,24 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       return await waitFor(async () => {
         await assertDocument();
         const state = await previewState(webContents), address = redactedAddress(state?.iframeSrc);
+        editorDiagnostic = state?.mode === "preview" ? "preview-still-open" : "editor-tools-loading";
         if (state?.dialogOpen === true || state?.iframeCount > 1
             || address.status === "foreign" || address.status === "loaded" && address.pathname !== path) throw changed();
         if (state?.mode !== "editing" || state.dialogOpen !== false || state.iframeCount !== 1 || address.pathname !== path) return null;
+        editorDiagnostic = "empty-editor-save-state";
         if (state.saveDisabled !== true) throw changed();
         const frame = previewFrame(webContents, pageUrl);
+        editorDiagnostic = "editor-frame-unobserved";
         if (frame?.parent !== top || !await draft.samePage(path)) return null;
         const sectionScope = { ...scope, sectionId: null };
         const empty = await boundedRead(frame, { ...sectionScope, pageUrl, operation: "section-catalog-anchor" });
+        editorDiagnostic = "empty-editor-unobserved";
         if (empty !== true) return null;
-        const currentFrame = () => current() && frame === previewFrame(webContents, pageUrl);
-        const control = await readSectionCatalogTrigger({ top, frame, pageUrl, scope: sectionScope, current: currentFrame });
         const after = await previewState(webContents);
         await assertDocument();
-        return nativePoint(webContents, control) && isDeepStrictEqual(after, state) && currentFrame()
+        return isDeepStrictEqual(after, state) && frame === previewFrame(webContents, pageUrl)
           ? { status: "editing", pageId, path } : null;
-      }, message, signal, timeoutMs * 2);
+      }, message, signal, Math.min(timeoutMs * 3, 50_000));
     } catch (error) {
       stopIfAborted(signal);
       if (error?.message === message) throw changed();
@@ -1683,6 +2021,46 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     assignedDraftSettings.set(proof, { webContents, pageId, dispatch, settings: Object.freeze(current) });
     return proof;
   }
+  async function reopenEmptyAssignedDraftSettings(webContents, plan, options) {
+    const { pageId, signal, assertWritable } = options, path = plan.target.path, title = plan.structure.title;
+    const pageUrl = new URL(path, "https://www.fnwildlifetravel.de").href;
+    const message = "Der leere Squarespace-Entwurf konnte nach dem Laden des Editors nicht erneut geöffnet werden.";
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED", stage: "retry-empty-editor" });
+    const adminPages = `${ADMIN}/config/pages`;
+    if (webContents.getURL() !== adminPages || await assertWritable({ pageId, path }) !== true) throw changed();
+    await navigate(webContents, adminPages, signal);
+    const top = mainFrame(webContents);
+    const authorize = async () => {
+      stopIfAborted(signal);
+      if (mainFrame(webContents) !== top || webContents.getURL() !== adminPages
+          || await assertWritable({ pageId, path }) !== true) throw changed();
+    };
+    const select = async () => {
+      const state = await previewState(webContents);
+      if (state?.mode === "editing" || state?.dialogOpen === true) throw changed();
+      return state?.mode === "preview" && state.dialogOpen === false
+        ? boundedRead(top, { operation: "select-bound-draft-row", names: [title], pageUrl }) : null;
+    };
+    const control = await waitFor(async () => {
+      const first = await select();
+      if (!hover(webContents, first, signal)) return null;
+      await delay(waitMs, undefined, { signal });
+      return isDeepStrictEqual(first, await select()) ? first : null;
+    }, message, signal);
+    await authorize();
+    if (!isDeepStrictEqual(await select(), control) || !click(webContents, control, signal)) throw changed();
+    const sameEmptyPage = async () => {
+      const frame = previewFrame(webContents, pageUrl);
+      return frame?.parent === top && await isBoundCollectionFrame(webContents, top, frame, pageUrl, pageId)
+        && await boundedRead(frame, { operation: "neutral-draft-empty-preview", pageUrl, pageId }) === true;
+    };
+    await waitFor(sameEmptyPage, message, signal, timeoutMs * 2);
+    if (!await openBoundDraftSettings(webContents, { top, pageUrl, title, samePage: sameEmptyPage, authorize, signal, message })) throw changed();
+    const saved = await waitFor(() => inspectIdentifiedDraftSettings(webContents, { path, title }, { signal, includeSettings: true }),
+      message, signal, timeoutMs * 2);
+    if (saved.pageId !== pageId || saved.settings.enabled !== false) throw changed();
+    return confirmAssignedDraftSettings(webContents, plan, options, saved.settings);
+  }
   async function readSectionCatalogTrigger({ top, frame, pageUrl, scope, current }) {
     const topTrigger = () => boundedRead(top, { ...scope, pageUrl, operation: "section-catalog-trigger" });
     const topControl = await topTrigger();
@@ -1692,8 +2070,9 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     if (!frameControl || !current()) return null;
     const mapped = await boundedRead(top, { pageUrl, operation: "map-gallery-hover",
       framePoint: frameControl.point, frameViewport: frameControl.viewport });
-    return mapped?.point && !mapped.blocked && (await topTrigger())?.frameTriggerAllowed === true
-      ? { point: mapped.point, frameControl } : null;
+    if (!mapped?.point || mapped.blocked) return null;
+    if ((await topTrigger())?.frameTriggerAllowed !== true) return { blocked: "section-trigger-changed" };
+    return { point: mapped.point, frameControl };
   }
   async function openPageSectionCatalog(webContents, plan, { pageId, afterSectionId, dispatchBinding, disabledPage, assertWritable, signal }) {
     const dispatch = validateCmsDispatchBinding(dispatchBinding, { planHash: plan.planHash, targetPath: plan.target.path });
@@ -1708,7 +2087,20 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const trigger = () => readSectionCatalogTrigger({ top, frame, pageUrl, scope, current });
     stopIfAborted(signal);
     if (!current() || typeof assertWritable !== "function" || !await anchor() || !current()) throw changed();
-    const initial = await trigger(), target = nativePoint(webContents, initial);
+    let initial;
+    try {
+      initial = await waitFor(async () => {
+        if (!current() || !await anchor()) throw changed();
+        const observed = await trigger();
+        if (observed?.blocked === "section-trigger-changed") throw changed();
+        return nativePoint(webContents, observed) ? observed : null;
+      }, message, signal);
+    } catch (error) {
+      stopIfAborted(signal);
+      if (error?.message === message) throw changed();
+      throw error;
+    }
+    const target = nativePoint(webContents, initial);
     if (!target || !current() || await assertWritable(scope) !== true || !current() || !await anchor() || !current()) throw changed();
     const confirmed = await trigger(), point = nativePoint(webContents, confirmed);
     if (!current() || !point || point.x !== target.x || point.y !== target.y
@@ -1789,9 +2181,12 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     let stage = "open-picker";
     let openState = "layout-unobserved";
     let choiceState;
+    let confirmationState = "layout-unobserved";
+    let blockListDiagnostic;
     const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_FLUID_BLOCK_UNCONFIRMED", stage,
       ...(stage === "open-picker" && { openState }),
-      ...(stage === "choose-block" && choiceState && { choiceState }) });
+      ...(stage === "choose-block" && choiceState && { choiceState }),
+      ...(stage === "confirm-added-block" && { blockKind: kind, confirmationState, blockListDiagnostic }) });
     async function waitForBlockState(read) {
       try { return await waitFor(read, message, signal); }
       catch (error) {
@@ -1863,70 +2258,439 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       choiceState = target ? "point-confirmed" : "point-unreachable";
       return target;
     };
-    const choice = await waitForBlockState(readChoice);
-    await draft.authorize();
-    const current = await readChoice();
-    if (!current) throw changed();
-    if (!isDeepStrictEqual(current.point, choice.point)) {
+    const current = await waitForBlockState(async () => {
+      const choice = await readChoice();
+      if (!choice) return null;
+      await draft.authorize();
+      if (!hover(webContents, choice, signal)) throw changed();
+      await delay(waitMs, undefined, { signal });
+      const hovered = await readChoice();
+      if (!hovered) return null;
+      if (isDeepStrictEqual(hovered.point, choice.point)) return hovered;
       choiceState = "point-changed";
-      throw changed();
-    }
+      return null;
+    });
     if (!click(webContents, current, signal)) throw changed();
     stage = "confirm-added-block";
     return waitForBlockState(async () => {
-      const after = await readBlocks();
-      if (!after || isDeepStrictEqual(after.blocks, before.blocks)) return null;
-      const added = after.blocks.at(-1);
-      if (after.blocks.length !== before.blocks.length + 1 || added?.kind !== kind
-          || before.blocks.some(block => block.id === added.id) || !isDeepStrictEqual(after.blocks.slice(0, -1), before.blocks)) throw changed();
-      if (after.pickerOpen !== false) return null;
+      const after = await draft.read(draft.frame, "fluid-block-list", { diagnoseBlocks: true });
+      if (!Array.isArray(after?.blocks)) {
+        confirmationState = "layout-unobserved";
+        blockListDiagnostic = after?.blockListDiagnostic;
+        return null;
+      }
+      blockListDiagnostic = undefined;
+      if (isDeepStrictEqual(after.blocks, before.blocks)) {
+        confirmationState = after.pickerOpen === true ? "picker-without-new-block" : "unchanged";
+        blockListDiagnostic = { blockCount: before.blocks.length, reasonCodes: [after.pickerOpen ? "picker-open" : "picker-closed"] };
+        return null;
+      }
+      const knownIds = new Set(before.blocks.map(block => block.id));
+      const inserted = after.blocks.filter(block => !knownIds.has(block.id));
+      const [added] = inserted;
+      blockListDiagnostic = { blockCount: before.blocks.length,
+        reasonCodes: [
+          inserted.length === 1 ? `inserted-${added.kind}` : "inserted-ambiguous",
+          inserted.length === 1 && added === after.blocks.at(-1) ? "inserted-last" : "inserted-elsewhere",
+          after.pickerOpen ? "picker-open" : "picker-closed",
+        ] };
+      if (after.blocks.length !== before.blocks.length + 1) { confirmationState = "block-count"; throw changed(); }
+      if (added?.kind !== kind) { confirmationState = "wrong-kind"; throw changed(); }
+      if (inserted.length !== 1 || !isDeepStrictEqual(after.blocks.filter(block => block !== added), before.blocks)) {
+        confirmationState = "order-changed"; throw changed();
+      }
+      if (after.pickerOpen !== false) { confirmationState = "picker-still-open"; return null; }
       const created = appendedFluidBlocks.get(disabledPage) || new Map();
-      created.set(added.id, { sectionId, kind, stage: "appended" });
+      created.set(added.id, { sectionId, kind, stage: "appended", previousIds: [...knownIds] });
       appendedFluidBlocks.set(disabledPage, created);
       return { blockId: added.id };
     });
   }
+  async function readFluidSectionControl(draft, plan, sectionId, operation, openedAtEpoch) {
+    draft.assertBound();
+    const payload = { operation, pageUrl: new URL(plan.target.path, "https://www.fnwildlifetravel.de").href, sectionId, openedAtEpoch };
+    const observed = await boundedRead(draft.top, payload,
+      (frame, request) => frame.executeJavaScript(`${gridControlsSource}(${JSON.stringify(request)})`, true));
+    draft.assertBound();
+    return observed;
+  }
+  async function openFluidSectionSettings(webContents, plan, { draft, sectionId, signal, changed, unchanged, waitForPlacement }) {
+    const trigger = () => readFluidSectionControl(draft, plan, sectionId, "fluid-section-settings-trigger");
+    const findGridPoint = async () => {
+      const source = await draft.read(draft.frame, "fluid-section-focus");
+      for (const framePoint of source?.points ?? []) {
+        const target = await draft.read(draft.top, "map-gallery-hover", { framePoint, frameViewport: source.viewport });
+        if (nativePoint(webContents, target)) return target;
+      }
+      return null;
+    };
+    let focusDispatched = false;
+    const control = await waitForPlacement(async () => {
+      const first = await trigger();
+      if (first) {
+        await draft.authorize();
+        return isDeepStrictEqual(await trigger(), first) ? first : null;
+      }
+      if (focusDispatched) return null;
+      const focus = await findGridPoint();
+      if (!focus) return null;
+      await draft.authorize();
+      if (!isDeepStrictEqual(await findGridPoint(), focus) || !await unchanged() || await trigger()) return null;
+      focusDispatched = true;
+      if (!click(webContents, focus, signal)) throw changed();
+      return null;
+    });
+    if (!click(webContents, control, signal)) throw changed();
+    return control;
+  }
+  async function setFluidGridRowCount(webContents, plan, { draft, sectionId, signal, changed, setStage, unchanged, markInput, waitForPlacement }, initial, wanted) {
+    setStage("open-grid-settings");
+    const control = await openFluidSectionSettings(webContents, plan, { draft, sectionId, signal, changed, unchanged, waitForPlacement });
+    const field = () => readFluidSectionControl(draft, plan, sectionId, "fluid-section-row-count", control.epoch);
+    const key = (keyCode, modifiers = []) => {
+      draft.assertBound();
+      for (const type of ["keyDown", "keyUp"]) webContents.sendInputEvent({ type, keyCode, modifiers });
+    };
+    setStage("observe-grid-row-field");
+    const previous = await waitForPlacement(field);
+    if (!previous.point || previous.epoch !== control.epoch || Number(previous.value) !== initial
+        || !Number.isSafeInteger(wanted) || wanted < Number(previous.min) || wanted > Number(previous.max)) throw changed();
+    const readSameField = async expected => {
+      const current = await field();
+      return current?.epoch === control.epoch && current.fieldId === previous.fieldId
+        && current.min === previous.min && current.max === previous.max && Number(current.value) === expected ? current : null;
+    };
+    const isFocused = async expected => (await readSameField(expected))?.focused === true;
+    setStage("focus-grid-row-field");
+    const stable = await waitForPlacement(async () => {
+      const first = await readSameField(initial);
+      if (!first) return null;
+      await draft.authorize();
+      const next = await readSameField(initial);
+      return next && isDeepStrictEqual(next.point, first.point) ? next : null;
+    });
+    if (!stable.focused && !click(webContents, stable, signal)) throw changed();
+    await waitForPlacement(() => isFocused(initial));
+    setStage("confirm-grid-before-input");
+    await waitForPlacement(async () => {
+      await draft.authorize();
+      return await isFocused(initial) && await unchanged();
+    });
+    setStage("set-grid-row-count");
+    markInput?.();
+    key("A", ["control"]);
+    await webContents.insertText(String(wanted));
+    await waitForPlacement(() => isFocused(wanted));
+    key("Tab");
+    setStage("close-grid-settings");
+    const updated = await waitForPlacement(() => readSameField(wanted));
+    if (!updated.focused && (!updated.point || !click(webContents, updated, signal))) throw changed();
+    await waitForPlacement(() => isFocused(wanted));
+    key("Escape");
+    await waitForPlacement(async () => !await field());
+  }
+  async function readHeroSection(frame, { pageId, contentSectionId, heroSectionId }) {
+    const payload = { pageId, contentSectionId, heroSectionId };
+    return boundedRead(frame, payload, (target, request) =>
+      target.executeJavaScript(`(${squarespaceHeroPreviewDom.toString()})(${JSON.stringify(request)})`, true));
+  }
+  async function setFluidHero(webContents, plan, { sectionId, contentSectionId, signal, ...options }, expected) {
+    const message = "Titelbild und Bildfokus konnten im deaktivierten Squarespace-Entwurf nicht eindeutig bestätigt werden.";
+    let stage = "open-hero-section-settings";
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_HERO_UNCONFIRMED", stage });
+    const draft = bindFluidDraft(webContents, plan, { ...options, sectionId, signal }, changed);
+    const pageUrl = new URL(plan.target.path, "https://www.fnwildlifetravel.de").href;
+    const fileName = expected.sourceUrl && new URL(expected.sourceUrl).pathname.split("/").at(-1);
+    let panelKey;
+    const observe = async () => {
+      draft.assertBound();
+      return readHeroSection(draft.frame, { pageId: options.pageId, contentSectionId, heroSectionId: sectionId });
+    };
+    const unchanged = async () => (await observe())?.status === "empty";
+    const wait = check => waitFor(check, message, signal, Math.min(timeoutMs, 6000));
+    try {
+      if (!await unchanged()) throw changed();
+      const { epoch } = await openFluidSectionSettings(webContents, plan, {
+        draft, sectionId, signal, changed, unchanged, waitForPlacement: wait,
+      });
+      const read = async operation => {
+        draft.assertBound();
+        const payload = { operation, pageUrl, sectionId, epoch, cmsAssetId: expected.cmsAssetId, panelKey, fileName };
+        const result = await boundedRead(draft.top, payload, (target, request) =>
+          target.executeJavaScript(`(${squarespaceHeroControlsDom.toString()})(${JSON.stringify(request)})`, true));
+        draft.assertBound();
+        return result;
+      };
+      const confirmed = operation => wait(async () => {
+        const previous = await read(operation);
+        if (!previous) return null;
+        await draft.authorize();
+        return isDeepStrictEqual(await read(operation), previous) ? previous : null;
+      });
+      const activate = async operation => {
+        if (!click(webContents, await confirmed(operation), signal)) throw changed();
+      };
+      stage = "open-hero-background";
+      const background = await confirmed("tab");
+      panelKey = background.panelKey;
+      if (!click(webContents, background, signal)) throw changed();
+      stage = "open-hero-library";
+      const first = await wait(async () => {
+        for (const operation of ["asset-picker", "add-image", "image-mode"]) if (await read(operation)) return operation;
+        return null;
+      });
+      if (first === "image-mode") await activate("image-mode");
+      if (first !== "asset-picker") {
+        const next = await wait(async () => await read("asset-picker") ? "asset-picker" : await read("add-image") ? "add-image" : null);
+        if (next === "add-image") await activate(next);
+      }
+      await activate("asset-picker");
+      stage = "select-bound-hero-asset";
+      const picker = await wait(async () => await read("select-asset") ? "asset" : await read("search-asset") ? "search" : null);
+      if (picker === "search") {
+        const search = await confirmed("search-asset");
+        if (search.empty) {
+          if (!search.focused && !click(webContents, search, signal)) throw changed();
+          const active = await confirmed("search-asset");
+          if (!active.focused || !active.empty) throw changed();
+          await webContents.insertText(fileName);
+        }
+      }
+      await activate("select-asset");
+      const requiresApply = await wait(async () => await read("preview-image") ? "ready"
+        : await read("apply-asset") ? "apply" : null);
+      if (requiresApply === "apply") await activate("apply-asset");
+      stage = "verify-selected-hero";
+      const source = await wait(async () => {
+        const hero = await observe();
+        return hero?.status === "observed" && confirmSquarespaceHero({ ...expected, x: hero.x, y: hero.y }, hero) ? hero : null;
+      });
+      if (!confirmSquarespaceHero(expected, source)) {
+        stage = "adjust-hero-focal-point";
+        if (!hover(webContents, await confirmed("preview-image"), signal)) throw changed();
+        const focal = await confirmed("focal-point");
+        const to = { x: Math.round(focal.image.left + focal.image.width * expected.x),
+          y: Math.round(focal.image.top + focal.image.height * expected.y) };
+        if (!nativePoint(webContents, { point: focal.from, viewport: focal.viewport })
+            || !nativePoint(webContents, { point: to, viewport: focal.viewport })) throw changed();
+        await dragWithinFluidDraft(webContents, draft, focal.from, to, signal);
+        await wait(async () => confirmSquarespaceHero(expected, await observe()));
+      }
+      stage = "close-hero-section-settings";
+      await confirmed("tab");
+      for (const type of ["keyDown", "keyUp"]) webContents.sendInputEvent({ type, keyCode: "Escape" });
+      await wait(async () => !await read("tab") && confirmSquarespaceHero(expected, await observe()));
+    } catch (error) {
+      stopIfAborted(signal);
+      throw error?.code ? error : Object.assign(changed(), { cause: error });
+    }
+  }
   async function placeFluidEditorBlock(webContents, plan, { pageId, sectionId, blockId, dispatchBinding, disabledPage, assertWritable, signal }) {
     const message = "Die Position des neu angelegten Squarespace-Blocks ist nicht eindeutig bestätigt.";
-    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_FLUID_PLACEMENT_UNCONFIRMED" });
+    let stage = "measure-new-block";
+    let blockListDiagnostic, gridDiagnostic;
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_FLUID_PLACEMENT_UNCONFIRMED", stage, blockListDiagnostic, gridDiagnostic });
     const created = appendedFluidBlocks.get(disabledPage);
     const entry = created?.get(blockId);
     if (entry?.sectionId !== sectionId || entry?.stage !== "appended" || typeof sectionId !== "string") throw changed();
     const draft = bindFluidDraft(webContents, plan, { pageId, sectionId, dispatchBinding, disabledPage, assertWritable, signal }, changed);
-    const readPlacement = () => draft.read(draft.frame, "fluid-block-placement", { blockId });
-    const before = await readPlacement();
-    if (!Array.isArray(before?.previous)) throw changed();
-    if (before.aligned !== true) {
-      const map = async point => nativePoint(webContents, await draft.read(draft.top, "map-gallery-hover",
-        { framePoint: point, frameViewport: before.viewport }));
-      if (!before.from || !before.to) throw changed();
-      const from = await map(before.from), to = await map(before.to);
-      await draft.authorize();
-      if (!from || !to || from.x !== to.x || from.y >= to.y || !isDeepStrictEqual(await readPlacement(), before)
-          || !isDeepStrictEqual(await map(before.from), from) || !isDeepStrictEqual(await map(before.to), to)) throw changed();
-      // A dispatched move is single-use, including ambiguous outcomes.
-      entry.stage = "placement-dispatched";
-      let point = from;
-      webContents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+    const readPlacement = async (revealPlacement = false) => {
+      const observed = await draft.read(draft.frame, "fluid-block-placement",
+        { blockId, revealPlacement, diagnoseBlocks: true, expectedPreviousIds: entry.previousIds });
+      blockListDiagnostic = observed?.blockListDiagnostic;
+      return Array.isArray(observed?.previous) ? observed : null;
+    };
+    async function waitForPlacement(read, readyTimeout) {
       try {
-        for (const step of [1, 2, 3, 4, 5, 6]) {
-          await delay(18, undefined, { signal });
-          draft.assertBound();
-          point = { x: from.x, y: Math.round(from.y + (to.y - from.y) * step / 6) };
-          webContents.sendInputEvent({ type: "mouseMove", ...point, modifiers: ["leftButtonDown"] });
-        }
-      } finally {
-        if (!webContents.isDestroyed?.()) webContents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
+        return await waitFor(read, message, signal, readyTimeout);
+      } catch (error) {
+        stopIfAborted(signal);
+        if (error?.message === message && !error.code) throw changed();
+        throw error;
       }
-      await waitFor(async () => {
+    }
+    async function revealPlacement(before) {
+      if (before.needsReveal !== true) return before;
+      stage = "reveal-new-block";
+      const ready = await waitForPlacement(async () => {
+        const current = await readPlacement();
+        if (!current) return null;
+        if (!isDeepStrictEqual(current.previous, before.previous)) throw changed();
+        if (current.needsReveal !== true) return current;
+        await draft.authorize();
+        return isDeepStrictEqual(current, await readPlacement()) ? current : null;
+      });
+      if (ready.needsReveal !== true) return ready;
+      if (!isDeepStrictEqual(ready, await readPlacement(true))) throw changed();
+      return waitForPlacement(async () => {
+        const current = await readPlacement();
+        if (!current) return null;
+        if (!isDeepStrictEqual(current.previous, ready.previous)
+            || !current.partial && !current.aligned && current.move?.distance !== ready.move?.distance) throw changed();
+        return current.needsReveal === true ? null : current;
+      }, Math.min(timeoutMs, 4000));
+    }
+    async function dispatchDrag(before, entryState) {
+      const { from, to } = await waitForPlacement(async () => {
+        const current = await readPlacement();
+        if (!current) return null;
+        if (!isDeepStrictEqual(current.previous, before.previous)) throw changed();
+        if (!current.from || !current.to || current.partial !== before.partial || current.move?.distance !== before.move?.distance) return null;
+        const map = async point => nativePoint(webContents, await draft.read(draft.top, "map-gallery-hover",
+          { framePoint: point, frameViewport: current.viewport }));
+        const from = await map(current.from), to = await map(current.to);
+        if (!from || !to) {
+          blockListDiagnostic = from ? "placement-top-target-unconfirmed" : "placement-top-source-unconfirmed";
+          return null;
+        }
+        await draft.authorize();
+        if (from.x !== to.x || from.y >= to.y || !hover(webContents, { point: from }, signal)) throw changed();
+        await delay(waitMs, undefined, { signal });
+        await draft.authorize();
+        if (isDeepStrictEqual(await readPlacement(), current)
+            && isDeepStrictEqual(await map(current.from), from) && isDeepStrictEqual(await map(current.to), to)) return { from, to };
+        blockListDiagnostic = "placement-points-changed-after-hover";
+        return null;
+      });
+      entry.stage = entryState;
+      await dragWithinFluidDraft(webContents, draft, from, to, signal);
+    }
+    const readGrid = () => draft.read(draft.frame, "fluid-placement-grid", { blockId, expectedPreviousIds: entry.previousIds });
+    let before = await revealPlacement(await waitForPlacement(() => readPlacement()));
+    if (before.extraRows > 0) {
+      stage = "grow-section-grid";
+      const initial = await readGrid();
+      if (!Number.isSafeInteger(initial?.rows) || !isDeepStrictEqual(initial.baseline?.previous, before.previous)) throw changed();
+      const wanted = initial.rows + before.extraRows;
+      gridDiagnostic = { previousRows: initial.rows, expectedRows: wanted };
+      await setFluidGridRowCount(webContents, plan, { draft, sectionId, signal, changed,
+        setStage: value => { stage = value; }, unchanged: async () => isDeepStrictEqual(await readPlacement(), before),
+        markInput: () => { entry.stage = "grid-growth-dispatched"; }, waitForPlacement,
+      }, initial.rows, wanted);
+      stage = "confirm-section-grid";
+      before = await revealPlacement(await waitForPlacement(async () => {
+        const grid = await readGrid();
+        gridDiagnostic = { previousRows: initial.rows, expectedRows: wanted, observedRows: grid?.rows ?? null };
+        if (!grid || grid.rows === initial.rows) return null;
+        if (grid.rows !== wanted || !isDeepStrictEqual(grid.baseline, initial.baseline)) throw changed();
+        const current = await readPlacement();
+        if (current && (current.extraRows || !isDeepStrictEqual(current.previous, before.previous))) throw changed();
+        return current;
+      }));
+    }
+    for (let partialMoves = 0; before.aligned !== true;) {
+      stage = "move-new-block";
+      const startGrid = before.partial ? await readGrid() : null;
+      if (before.partial && (!startGrid?.baseline || ++partialMoves > 3)) throw changed();
+      // Another move is possible only after a confirmed partial move.
+      await dispatchDrag(before, "placement-dispatched");
+      stage = "confirm-new-position";
+      const next = await waitForPlacement(async () => {
         const after = await readPlacement();
         if (after && !isDeepStrictEqual(after.previous, before.previous)) throw changed();
-        return after?.aligned === true;
-      }, message, signal);
+        if (!after) return null;
+        if (!startGrid) return after.aligned ? after : null;
+        const finished = await readGrid();
+        if (!finished?.baseline) return null;
+        const { source: start, blocks: startBlocks, ...baseline } = startGrid.baseline;
+        const { source: end, blocks: endBlocks, ...current } = finished.baseline;
+        const otherBlocks = blocks => blocks.filter(block => block.id !== blockId);
+        if (finished.rows !== startGrid.rows || !isDeepStrictEqual(current, baseline)
+            || !isDeepStrictEqual(otherBlocks(startBlocks), otherBlocks(endBlocks))
+            || end[0] !== start[0] || end[2] !== start[2] || Math.abs(end[3] - end[1] - (start[3] - start[1])) > 0.5) throw changed();
+        const progress = end[1] - start[1], tracks = progress / baseline.pitch;
+        if (progress < 0 || progress > before.move.distance + baseline.pitch || Math.abs(tracks - Math.round(tracks)) > 0.05) throw changed();
+        return tracks >= 0.95 && !after.extraRows ? after : null;
+      });
+      before = await revealPlacement(next);
     }
     if (entry.kind === "code") entry.stage = "positioned";
     else created.delete(blockId);
     return { blockId, positioned: true };
+  }
+  async function dragWithinFluidDraft(webContents, draft, from, to, signal) {
+    draft.assertBound();
+    let point = from;
+    webContents.sendInputEvent({ type: "mouseDown", ...point, button: "left", clickCount: 1 });
+    try {
+      // The editor installs its pointer handlers after the native press and
+      // updates the snapped position on animation frames during the drag.
+      await delay(70, undefined, { signal });
+      const steps = 12;
+      for (let step = 1; step <= steps; step++) {
+        await delay(28, undefined, { signal });
+        draft.assertBound();
+        point = { x: Math.round(from.x + (to.x - from.x) * step / steps), y: Math.round(from.y + (to.y - from.y) * step / steps) };
+        webContents.sendInputEvent({ type: "mouseMove", ...point, modifiers: ["leftButtonDown"] });
+      }
+      await delay(60, undefined, { signal });
+      draft.assertBound();
+    } finally {
+      if (!webContents.isDestroyed?.()) webContents.sendInputEvent({ type: "mouseUp", ...point, button: "left", clickCount: 1 });
+    }
+  }
+  async function sizeFluidGallery(webContents, plan, { blockId, disabledPage, sectionId, signal, ...options }) {
+    const message = "Der neue Galerieblock konnte nicht sicher verbreitert werden. Bitte die Breite im Squarespace-Entwurf prüfen.";
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_FLUID_GALLERY_WIDTH_UNCONFIRMED" });
+    const entry = appendedFluidBlocks.get(disabledPage)?.get(blockId);
+    if (entry?.stage !== "positioned" || entry.sectionId !== sectionId || entry.kind !== "code") throw changed();
+    const draft = bindFluidDraft(webContents, plan, { ...options, sectionId, disabledPage, signal }, changed);
+    const read = (revealGallery = false) => draft.read(draft.frame, "fluid-gallery-width",
+      { blockId, figureTwoColumnsRem: FN_FIGURE_TWO_COLUMNS_REM, revealGallery, expectedPreviousIds: entry.previousIds });
+    const map = async (point, viewport) => nativePoint(webContents, await draft.read(draft.top, "map-gallery-hover",
+      { framePoint: point, frameViewport: viewport }));
+    const waitForWidth = async check => {
+      try { return await waitFor(check, message, signal, Math.min(timeoutMs, 4000)); }
+      catch (error) { stopIfAborted(signal); throw error?.code ? error : changed(); }
+    };
+    await draft.authorize();
+    let before = await read();
+    if (before?.wide === true) return;
+    const samePosition = (a, b) => isDeepStrictEqual(a.previous, b.previous) && isDeepStrictEqual(a.anchor, b.anchor);
+    if (before?.needsReveal === true) {
+      await draft.authorize();
+      if (!isDeepStrictEqual(before, await read()) || !isDeepStrictEqual(before, await read(true))) throw changed();
+      const originalPosition = before;
+      before = await waitForWidth(async () => {
+        const after = await read();
+        if (!after) return null;
+        if (!samePosition(after, originalPosition)) throw changed();
+        return after.needsReveal === true ? null : after;
+      });
+    }
+    if (before?.wide === true) return;
+    const positionBeforeSelection = before;
+    if (await draft.read(draft.frame, "code-block-selected", { blockId }) !== true) {
+      const target = await draft.read(draft.frame, "code-block-point", { blockId });
+      if (!target) throw changed();
+      const point = await map(target.point, target.viewport);
+      await draft.authorize();
+      if (!point || !isDeepStrictEqual(target, await draft.read(draft.frame, "code-block-point", { blockId }))
+          || !isDeepStrictEqual(point, await map(target.point, target.viewport))
+          || positionBeforeSelection && !isDeepStrictEqual(positionBeforeSelection, await read())) throw changed();
+      if (await draft.read(draft.frame, "code-block-selected", { blockId }) !== true
+          && !click(webContents, { point }, signal)) throw changed();
+    }
+    before = await waitForWidth(async () => {
+      const result = await read();
+      if (result && positionBeforeSelection && !samePosition(result, positionBeforeSelection)) throw changed();
+      return result && !result.needsReveal && !result.needsSelection ? result : null;
+    });
+    if (before.wide === true) return;
+    const from = await map(before.from, before.viewport), to = await map(before.to, before.viewport);
+    await draft.authorize();
+    if (!from || !to || to.x <= from.x || to.y !== from.y || !isDeepStrictEqual(before, await read())
+        || !isDeepStrictEqual(from, await map(before.from, before.viewport))
+        || !isDeepStrictEqual(to, await map(before.to, before.viewport))) throw changed();
+    entry.stage = "gallery-resize-dispatched";
+    await dragWithinFluidDraft(webContents, draft, from, to, signal);
+    await waitForWidth(async () => {
+      const after = await read();
+      if (after && !samePosition(after, before)) throw changed();
+      return after?.wide === true && isDeepStrictEqual(after, await read());
+    });
+    await draft.authorize();
+    entry.stage = "positioned";
   }
   async function dispatchClassicBlockPickerClick(webContents, plan, { pageId, afterBlockId, dispatchBinding, disabledPage, assertWritable, signal }) {
     const dispatch = validateCmsDispatchBinding(dispatchBinding, { planHash: plan.planHash, targetPath: plan.target.path });
@@ -1982,13 +2746,13 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     }
     throw changed();
   }
-  async function activateEmptyPageText(webContents, { pageId, path, blockId, assertCurrent, changed, signal }) {
+  async function activateEmptyPageText(webContents, { pageId, path, blockId, assertCurrent, changed, signal, existing = false }) {
     const pageUrl = new URL(path, "https://www.fnwildlifetravel.de").href;
     const top = mainFrame(webContents), frame = previewFrame(webContents, pageUrl);
     const current = () => frame?.parent === top && mainFrame(webContents) === top && previewFrame(webContents, pageUrl) === frame;
     await assertCurrent();
     if (!current()) throw changed();
-    const request = { operation: "text-block-activation", pageUrl, pageId, blockId };
+    const request = { operation: existing ? "existing-text-block-activation" : "text-block-activation", pageUrl, pageId, blockId };
     const initial = await boundedRead(frame, request);
     if (!initial || !current()) throw changed();
     if (initial.active === true) return false;
@@ -1998,13 +2762,17 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const target = await boundedRead(frame, request);
     if (!target || !current()) throw changed();
     if (target.active === true) return false;
-    const mapped = await boundedRead(top, { operation: "map-gallery-hover", pageUrl, framePoint: target.point, frameViewport: target.viewport });
+    const mapRequest = { operation: "map-gallery-hover", pageUrl, framePoint: target.point, frameViewport: target.viewport };
+    const mapped = await boundedRead(top, mapRequest);
+    if (existing && (await assertCurrent() !== true || !isDeepStrictEqual(target, await boundedRead(frame, request))
+        || !isDeepStrictEqual(mapped, await boundedRead(top, mapRequest)))) throw changed();
     if (!current() || !click(webContents, mapped, signal)) throw changed();
     await waitFor(async () => {
       if (!current()) throw changed();
       const confirmed = await boundedRead(frame, request);
       return current() && confirmed?.active === true;
-    }, "Der leere Squarespace-Textblock wurde nicht eindeutig zur Eingabe geöffnet.", signal);
+    }, existing ? "Der bestehende Squarespace-Textblock wurde nicht eindeutig zur Eingabe geöffnet."
+      : "Der leere Squarespace-Textblock wurde nicht eindeutig zur Eingabe geöffnet.", signal);
     return true;
   }
   async function openBoundPageCode(webContents, { pageUrl, pageId, path, blockId, sectionId, module, expectedMapCode, signal }) {
@@ -2016,9 +2784,14 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const block = { pageUrl, pageId, blockId, sectionId };
     const selected = () => boundedRead(frame, { ...block, operation: "code-block-selected" });
     if (await selected() !== true) {
-      const source = await boundedRead(frame, { ...block, operation: "code-block-point" });
-      if (!source || !current()) return null;
-      const mapped = await boundedRead(top, { operation: "map-gallery-hover", pageUrl, framePoint: source.point, frameViewport: source.viewport });
+      const readSource = () => boundedRead(frame, { ...block, operation: "code-block-point" });
+      const mapped = await waitFor(async () => {
+        if (!current()) return null;
+        const source = await readSource();
+        if (!source || !current()) return null;
+        const target = await boundedRead(top, { operation: "map-gallery-hover", pageUrl, framePoint: source.point, frameViewport: source.viewport });
+        return nativePoint(webContents, target) && isDeepStrictEqual(source, await readSource()) && current() ? target : null;
+      }, "Die Position des zugehörigen Squarespace-Codeblocks konnte nicht eindeutig bestätigt werden.", signal);
       if (!current() || !click(webContents, mapped, signal)) return null;
     }
     const edit = await waitFor(async () => {
@@ -2059,12 +2832,19 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     }, "Der Squarespace-Codeeditor wurde nicht eindeutig geschlossen.", signal);
     return true;
   }
-  async function readPageCode(webContents, { pageUrl, pageId, path, contentOrder, saveDisabled, mapStep, signal }) {
+  async function readPageCode(webContents, { pageUrl, pageId, path, sectionId, contentOrder, saveDisabled, mapStep, signal }) {
     const confirmed = [];
     for (const { kind, id } of contentOrder.filter(block => ["species", "map"].includes(block.kind))) {
       const expectedMapCode = kind === "map" && mapStep?.mapElements ? mapStep.code : undefined;
-      const session = await openBoundPageCode(webContents, { pageUrl, pageId, path, blockId: id, module: kind, expectedMapCode, signal });
-      if (!session || !await closeBoundPageCode(webContents, session, { pageUrl, path, saveDisabled, signal })) return null;
+      try {
+        const session = await openBoundPageCode(webContents, { pageUrl, pageId, path, sectionId, blockId: id, module: kind, expectedMapCode, signal });
+        if (!session || !await closeBoundPageCode(webContents, session, { pageUrl, path, saveDisabled, signal })) {
+          throw failure("Das geprüfte Squarespace-Codefeld ließ sich nicht eindeutig wieder schließen.");
+        }
+      } catch (error) {
+        stopIfAborted(signal);
+        throw Object.assign(failure("Der freigegebene Squarespace-Code konnte nicht vollständig zurückgelesen werden."), { cause: error, reasonCode: `read-${kind}-code` });
+      }
       confirmed.push({ kind, cmsBlockId: id, ...(expectedMapCode && { sourceHash: createHash("sha256").update(expectedMapCode).digest("hex") }) });
     }
     return confirmed;
@@ -2154,8 +2934,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const dispatch = validateCmsDispatchBinding(dispatchBinding, { planHash: plan.planHash, targetPath: plan.target.path });
     const path = dispatch.targetPath, pageUrl = new URL(path, "https://www.fnwildlifetravel.de").href;
     createCmsContentSteps(plan);
-    const gallery = prepareSquarespaceFigureGallery(plan.structure.slots.find(slot => slot.type === "gallery").items, galleryUpload);
-    const readGallery = createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload);
+    const gallery = prepareSquarespaceFigureGallery(plan.structure.slots.find(slot => slot.type === "gallery").items, galleryUpload, plan);
+    const readGallery = createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload, plan);
     const scope = { pageId, path, blockId: gallery.blockId };
     const currentProof = () => isCurrentSquarespaceDisabledPage(disabledPage, webContents, pageId, dispatch, { expectedTitle: plan.structure.title });
     const changed = () => Object.assign(failure("Die deaktivierte Seite oder ihr leeres Squarespace-Galeriefeld konnte nicht eindeutig bestätigt werden."),
@@ -2170,7 +2950,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       if (!await closeBoundPageCode(webContents, session, { pageUrl, path, saveDisabled: false, signal })) throw uncertain();
       return await waitFor(async () => {
         if (!session.current() || !currentProof()) throw uncertain();
-        const observation = await readSquarespacePageObservation(webContents, { expectedPageId: pageId, expectedPath: path, signal });
+        const observation = await readSquarespacePageObservation(webContents, { expectedPageId: pageId, expectedPath: path,
+          expectedFluidSectionId, signal });
         return observation.page.id === pageId && observation.page.path === path && observation.modalOpen === false ? readGallery(observation) : null;
       }, "Die Squarespace-Vorschau bestätigt die freigegebene Galerie noch nicht vollständig.", signal);
     } catch (error) { stopIfAborted(signal); throw error?.code === "SQUARESPACE_PAGE_GALLERY_INPUT_UNCONFIRMED" ? error : uncertain(); }
@@ -2190,7 +2971,10 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const galleryItems = plan.structure.slots.find(slot => slot.type === "gallery").items;
     const steps = contentSteps.filter(step => step.kind !== "gallery" || galleryItems.length > 0);
     const preparedLibrary = libraryBindings !== undefined;
+    const hero = bindSquarespaceHero(plan, libraryBindings);
+    if (hero && afterFluidSectionId !== null) throw changed(["hero-requires-new-native-sections"]);
     const needsUpload = galleryItems.length > 0 && galleryUpload === undefined && !preparedLibrary;
+    const fillAsPlaced = afterFluidSectionId !== undefined && !needsUpload;
     if (preparedLibrary && (!galleryItems.length || galleryUpload !== undefined || !Array.isArray(libraryBindings)
         || libraryBindings.length !== galleryItems.length || [uploadImage, openUploadGallery, uploadLibraryImage].some(upload => upload !== undefined))) throw changed();
     if (needsUpload) {
@@ -2208,13 +2992,15 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       }
     } else if (!preparedLibrary) {
       if (galleryItems.length && galleryUpload?.layout !== "figures") throw changed();
-      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload);
+      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload, plan);
     }
     const currentProof = () => isCurrentSquarespaceDisabledPage(disabledPage, webContents, pageId, dispatch, { expectedTitle: plan.structure.title });
     if (typeof assertWritable !== "function" || typeof reconfirmDisabled !== "function") throw changed();
     const assertCurrent = async () => {
       stopIfAborted(signal);
-      if (!currentProof() || await assertWritable(scope) !== true || !currentProof()) throw changed();
+      if (!currentProof()) throw changed(["disabled-page-proof-unavailable"]);
+      if (await assertWritable(scope) !== true) throw changed(["write-authorization-unconfirmed"]);
+      if (!currentProof()) throw changed(["disabled-page-proof-unavailable"]);
       stopIfAborted(signal);
     };
     await assertCurrent();
@@ -2246,20 +3032,69 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         throw error;
       }
     }
+    const confirmWriteLayout = expected => waitForInsertedLayout(async () => {
+      const observed = await readLayout({ afterInsertion: true });
+      if (observed && !isDeepStrictEqual(observed, expected)) throw changed();
+      return observed;
+    });
+    const contentOptions = () => ({ pageId, dispatchBinding: dispatch, disabledPage, expectedFluidSectionId, galleryUpload,
+      assertWritable, reconfirmDisabled, rememberSaveBinding, signal });
+    async function writeStep(step, index, expected) {
+      stage = `write-prepared-${step.kind}-${index + 1}`;
+      await confirmWriteLayout(expected);
+      const blockId = expected[index].id;
+      const options = contentOptions();
+      if (step.kind === "text") {
+        const activated = await activateEmptyPageText(webContents, { ...scope, blockId, assertCurrent, changed, signal });
+        if (activated) await confirmWriteLayout(expected);
+        await insertSquarespacePageText(webContents, { ...options, blockId, step });
+      } else if (step.kind === "gallery") await insertPageGallery(webContents, plan, options);
+      else await insertPageModule(webContents, plan, { ...options, blockId, kind: step.kind });
+    }
+    function bindPreparedGallery(blockId) {
+      galleryUpload = { layout: "figures", blockId, mediaBindings: libraryBindings };
+      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload, plan);
+    }
     let layout = await readLayout();
     if (afterFluidSectionId !== undefined) {
-      if (layout.length || expectedFluidSectionId !== undefined || appendEmptyBlock !== undefined || galleryUpload) throw changed();
-      await observeSquarespacePublicTarget(path, { fetchImpl: fetchPublicTarget, signal });
+      if (layout.length || expectedFluidSectionId !== undefined || appendEmptyBlock !== undefined || galleryUpload) throw changed(["initial-layout-unexpected"]);
+      stage = "check-public-before-layout";
+      if (assignedDraftSettings.get(disabledPage)?.publicTargetConfirmed !== true) {
+        await observeSquarespacePublicTarget(path, { fetchImpl: fetchPublicTarget, signal });
+      }
       await assertCurrent();
-      if ((await readLayout()).length) throw changed();
+      if ((await readLayout()).length) throw changed(["initial-layout-unexpected"]);
       const draftOptions = { pageId, dispatchBinding: dispatch, disabledPage, assertWritable, signal };
-      const { sectionId } = await createBlankFluidSection(webContents, plan, { ...draftOptions, afterSectionId: afterFluidSectionId });
+      const heroSection = hero ? await createBlankFluidSection(webContents, plan, { ...draftOptions, afterSectionId: null }) : null;
+      const { sectionId } = await createBlankFluidSection(webContents, plan, { ...draftOptions, afterSectionId: heroSection?.sectionId ?? afterFluidSectionId });
+      if (heroSection) await setFluidHero(webContents, plan, { ...draftOptions, sectionId: heroSection.sectionId, contentSectionId: sectionId }, hero);
       expectedFluidSectionId = sectionId;
       stage = "confirm-new-section";
-      if ((await readLayout()).length) throw changed();
-      appendEmptyBlock = async ({ kind }) => {
+      if ((await waitForInsertedLayout(() => readLayout({ afterInsertion: true }))).length) throw changed();
+      const boundSection = bindFluidDraft(webContents, plan, { ...draftOptions, sectionId }, changed);
+      const readEmptyGrid = () => boundSection.read(boundSection.frame, "fluid-empty-grid");
+      const waitForGrid = observe => waitFor(observe, "Das leere Squarespace-Raster wurde nicht eindeutig bestätigt.", signal);
+      const initialGrid = await waitForGrid(readEmptyGrid);
+      // The native empty blocks occupy two rows for text and six for code.
+      // Keep the row gap and snapping margin between consecutive blocks.
+      const requiredRows = steps.reduce((rows, step) => rows + (step.kind === "text" ? 2 : 6), 2 * steps.length);
+      if (initialGrid.rows < requiredRows) {
+        await setFluidGridRowCount(webContents, plan, { draft: boundSection, sectionId, signal, changed,
+          setStage: value => { stage = value; }, unchanged: async () => isDeepStrictEqual(await readEmptyGrid(), initialGrid),
+          waitForPlacement: waitForGrid,
+        }, initialGrid.rows, requiredRows);
+        stage = "confirm-prepared-grid";
+        await waitForGrid(async () => {
+          const grid = await readEmptyGrid();
+          if (!grid || grid.rows === initialGrid.rows) return null;
+          if (grid.rows !== requiredRows || !isDeepStrictEqual(grid.baseline, initialGrid.baseline)) throw changed();
+          return grid;
+        });
+      }
+      appendEmptyBlock = async ({ kind, gallery }) => {
         const { blockId } = await appendFluidEditorBlock(webContents, plan, { ...draftOptions, sectionId, kind });
         await placeFluidEditorBlock(webContents, plan, { ...draftOptions, sectionId, blockId });
+        if (gallery && galleryItems.length >= 2) await sizeFluidGallery(webContents, plan, { ...draftOptions, sectionId, blockId });
         return { blockId };
       };
     }
@@ -2274,7 +3109,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         stage = "before-append";
         await assertCurrent();
         if (!isDeepStrictEqual(await readLayout(), layout)) throw changed();
-        const appended = await appendEmptyBlock({ ...scope, kind, afterBlockId: layout.at(-1)?.id ?? null, assertCurrent, signal });
+        const appended = await appendEmptyBlock({ ...scope, kind, ...(afterFluidSectionId !== undefined && { gallery: step.kind === "gallery" }),
+          afterBlockId: layout.at(-1)?.id ?? null, assertCurrent, signal });
         stage = kind === "text" ? "confirm-new-text-block" : "confirm-new-code-block";
         layout = await waitForInsertedLayout(async () => {
           await assertCurrent();
@@ -2294,20 +3130,27 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
           }
           return updated;
         });
+        if (fillAsPlaced) {
+          const index = layout.length - 1;
+          if (step.kind === "gallery" && preparedLibrary) bindPreparedGallery(layout[index].id);
+          await writeStep(step, index, layout);
+          stage = `confirm-written-${step.kind}-${index + 1}`;
+          const { id } = layout[index];
+          layout = await confirmWriteLayout([...layout.slice(0, -1), { id, kind, empty: false }]);
+        }
       }
     }
     stage = "prepared-layout";
     const preparedCode = appendedFluidBlocks.get(disabledPage);
-    const isPreparedBlock = block => block.empty === true || afterFluidSectionId !== undefined && block.defaultPlaceholder === true
-      && preparedCode?.get(block.id)?.stage === "prepared-default";
+    const isPreparedBlock = block => fillAsPlaced ? block.empty === false : block.empty === true
+      || afterFluidSectionId !== undefined && block.defaultPlaceholder === true && preparedCode?.get(block.id)?.stage === "prepared-default";
     if (layout.length !== steps.length || layout.some((block, index) => !isPreparedBlock(block)
         || block.kind !== (steps[index].kind === "text" ? "text" : "code")
         || steps[index].kind === "gallery" && galleryUpload && block.id !== galleryUpload.blockId)
         || new Set(layout.map(block => block.id)).size !== layout.length) throw changed();
-    if (preparedLibrary) {
+    if (preparedLibrary && !fillAsPlaced) {
       const blockId = layout[steps.findIndex(step => step.kind === "gallery")].id;
-      galleryUpload = { layout: "figures", blockId, mediaBindings: libraryBindings };
-      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload);
+      bindPreparedGallery(blockId);
     } else if (needsUpload) {
       const blockId = layout[steps.findIndex(step => step.kind === "gallery")].id;
       const assertLayout = async () => {
@@ -2326,24 +3169,15 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
             // Zero rendered rows are an upload baseline only in the same qualified native file dialog.
             return allowEmpty && galleryEditor.renderedRowsEmpty === true ? [] : null;
           } });
-      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload);
+      createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload, plan);
     }
-    const options = { pageId, dispatchBinding: dispatch, disabledPage, expectedFluidSectionId, galleryUpload, assertWritable,
-      reconfirmDisabled, rememberSaveBinding, signal };
-    for (const [index, step] of steps.entries()) {
-      stage = "write-prepared-content";
-      const expected = layout.map((block, position) => position >= index ? block : { kind: block.kind, id: block.id, empty: false });
-      if (!isDeepStrictEqual(await readLayout(), expected)) throw changed();
-      const blockId = layout[index].id;
-      if (step.kind === "text") {
-        const activated = await activateEmptyPageText(webContents, { ...scope, blockId, assertCurrent, changed, signal });
-        if (activated && !isDeepStrictEqual(await readLayout(), expected)) throw changed();
-        await insertSquarespacePageText(webContents, { ...options, blockId, step });
+    if (!fillAsPlaced) {
+      for (const [index, step] of steps.entries()) {
+        await writeStep(step, index, layout.map((block, position) => position >= index
+          ? block : { kind: block.kind, id: block.id, empty: false }));
       }
-      else if (step.kind === "gallery") await insertPageGallery(webContents, plan, options);
-      else await insertPageModule(webContents, plan, { ...options, blockId, kind: step.kind });
     }
-    const saved = await saveAndReopenPageContent(webContents, plan, { ...options, expectedBlockIds: layout.map(block => block.id),
+    const saved = await saveAndReopenPageContent(webContents, plan, { ...contentOptions(), expectedBlockIds: layout.map(block => block.id),
       verifyPublicDraft: afterFluidSectionId !== undefined });
     return needsUpload || preparedLibrary ? { ...saved, mediaBindings: galleryUpload.mediaBindings.map(({ sourceUrl, ...binding }) => binding) } : saved;
   }
@@ -2352,7 +3186,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const dispatch = validateCmsDispatchBinding(dispatchBinding, { planHash: plan.planHash, targetPath: plan.target.path });
     const title = plan.structure.title, pageUrl = new URL(dispatch.targetPath, "https://www.fnwildlifetravel.de").href;
     const scope = { pageId, path: dispatch.targetPath };
-    const { readContent, readCode, matchesEditor } = bindPageContentReadback(webContents, plan,
+    const { readContent, readCode, matchesEditor, contentDiagnostic } = bindPageContentReadback(webContents, plan,
       { ...scope, pageUrl, expectedBlockIds, expectedFluidSectionId, galleryUpload, signal });
     let stage = "check-content-before-save";
     const targetChanged = () => Object.assign(failure("Squarespace-Seite, Inhalt oder Freigabe stimmen vor dem Speichern nicht eindeutig überein."),
@@ -2363,7 +3197,7 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     if (!settingsCurrent(disabledPage) || typeof assertWritable !== "function" || typeof reconfirmDisabled !== "function") throw targetChanged();
     const top = mainFrame(webContents), frame = previewFrame(webContents, pageUrl);
     if (!frame || frame.parent !== top || await assertWritable(scope) !== true) throw targetChanged();
-    const before = await readContent(), epoch = await boundedRead(top, { operation: "document-epoch" });
+    const before = await readContent(Math.min(timeoutMs, 30_000)), epoch = await boundedRead(top, { operation: "document-epoch" });
     const state = await previewState(webContents, true);
     if (!before || !Number.isFinite(epoch) || !matchesEditor(state, false)) throw targetChanged();
     if (verifyPublicDraft) {
@@ -2380,8 +3214,10 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     stage = "check-code-before-save";
     let beforeCode;
     try { beforeCode = await readCode(before, false); }
-    catch (error) { stopIfAborted(signal); throw targetChanged(); }
-    if (!beforeCode || await assertWritable(scope) !== true || !isDeepStrictEqual(await readContent(), before)) throw targetChanged();
+    catch (error) { stopIfAborted(signal); throw Object.assign(targetChanged(), { cause: error.cause ?? error, reasonCode: error.reasonCode }); }
+    if (!beforeCode || await assertWritable(scope) !== true || !isDeepStrictEqual(await readContent(), before)) {
+      throw Object.assign(targetChanged(), { reasonCode: "prepared-content-changed-after-code-read" });
+    }
     if (rememberSaveBinding !== undefined) {
       stage = "record-save-binding";
       const binding = { schemaVersion: 1, attemptId: dispatch.attemptId, dispatchId: dispatch.dispatchId, planHash: dispatch.planHash,
@@ -2397,8 +3233,10 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       if (!isDeepStrictEqual(await readContent(), before) || !matchesEditor(await previewState(webContents, true), false)) throw targetChanged();
     }
     stage = "send-save";
-    const save = await boundedRead(top, { operation: "save-page", pageUrl, allowBlockEdit: true });
-    if (!save || await assertWritable(scope) !== true
+    const saveRequest = { operation: "save-page", pageUrl, allowBlockEdit: true };
+    const save = await boundedRead(top, saveRequest);
+    if (!save || await assertWritable(scope) !== true || !isDeepStrictEqual(await readContent(), before)
+        || !isDeepStrictEqual(await boundedRead(top, saveRequest), save)
         || mainFrame(webContents) !== top || await boundedRead(top, { operation: "document-epoch" }) !== epoch
         || !settingsCurrent(disabledPage) || previewFrame(webContents, pageUrl) !== frame
         || !click(webContents, save, signal)) throw targetChanged();
@@ -2407,21 +3245,30 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       await waitFor(async () => matchesEditor(await previewState(webContents, true), true),
         "Der Abschluss des Squarespace-Speichervorgangs bleibt offen.", signal);
       stage = "exit-saved-editor";
-      await exitSavedPage(webContents, pageUrl, signal, true);
+      await exitSavedPage(webContents, pageUrl, signal, true, pageId);
       stage = "reload-page-administration";
       await navigate(webContents, `${ADMIN}/config/pages`, signal);
       const freshEpoch = await boundedRead(mainFrame(webContents), { operation: "document-epoch" });
       if (!Number.isFinite(freshEpoch) || freshEpoch <= epoch) throw uncertain();
       stage = "reopen-saved-editor";
-      await openPage(webContents, { pageUrl, pageTitle: title }, signal, { allowUnloadedPreview: true });
+      let reopened, readInPreview = false;
+      const beforeEdit = expectedFluidSectionId === undefined ? undefined : async () => {
+        stage = "compare-reopened-content";
+        reopened = await readContent(Math.min(timeoutMs, 30_000));
+        if (!isDeepStrictEqual(reopened, before)) throw Object.assign(uncertain(), { reasonCode: contentDiagnostic() ?? "reopened-content-changed" });
+        readInPreview = true;
+        stage = "reopen-saved-editor";
+      };
+      await openPage(webContents, { pageUrl, pageTitle: title }, signal, { allowUnloadedPreview: true, boundPageId: pageId, beforeEdit });
       stage = "compare-reopened-content";
-      const reopened = await readContent(Math.min(timeoutMs, 30_000));
-      if (!isDeepStrictEqual(reopened, before)) throw uncertain();
+      reopened ??= await readContent(Math.min(timeoutMs, 30_000));
+      if (!isDeepStrictEqual(reopened, before)) throw Object.assign(uncertain(), { reasonCode: contentDiagnostic() ?? "reopened-content-changed" });
       stage = "compare-reopened-code";
       const reopenedCode = await readCode(reopened, true);
-      if (!isDeepStrictEqual(reopenedCode, beforeCode) || !isDeepStrictEqual(await readContent(), reopened)) throw uncertain();
+      if (!isDeepStrictEqual(reopenedCode, beforeCode) || !readInPreview && !isDeepStrictEqual(await readContent(), reopened)) throw uncertain();
       stage = "reconfirm-disabled-page";
-      await exitSavedPage(webContents, pageUrl, signal, true);
+      await exitSavedPage(webContents, pageUrl, signal, true, pageId);
+      if (readInPreview && !isDeepStrictEqual(await readContent(Math.min(timeoutMs, 30_000)), reopened)) throw uncertain();
       const reconfirmStarted = performance.now();
       const freshSettings = await reconfirmDisabled({ ...scope, expectedTitle: title });
       stopIfAborted(signal);
@@ -2451,20 +3298,38 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const galleryIndex = steps.findIndex(step => step.kind === "gallery");
     const hasGallery = plan.structure.slots[steps[galleryIndex].slotIndex].items.length > 0;
     const expectedOrder = steps.map(step => step.kind).filter(kind => kind !== "gallery" || hasGallery);
-    const galleryReadback = savedMediaBindings === undefined ? createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload)
-      : createSquarespaceBoundGalleryReadback(plan.structure.slots, { blockId: expectedBlockIds[galleryIndex], mediaBindings: savedMediaBindings });
+    const galleryReadback = savedMediaBindings === undefined ? createSquarespaceGalleryReadback(plan.structure.slots, galleryUpload, plan)
+      : createSquarespaceBoundGalleryReadback(plan.structure.slots, { blockId: expectedBlockIds[galleryIndex], mediaBindings: savedMediaBindings }, plan);
     const options = { expectedPageId: pageId, expectedPath: path, expectedFluidSectionId, signal };
+    const expectedHero = bindSquarespaceHero(plan, savedMediaBindings ?? galleryUpload?.mediaBindings);
+    let readDiagnostic;
     async function readContent(waitForContentMs = 0) {
       const observation = await readSquarespacePageObservation(webContents, { ...options, waitForContentMs });
       const blockIds = observation.contentOrder.map(block => block.id);
-      if (observation.page.id !== pageId || observation.page.path !== path || observation.modalOpen !== false
-          || observation.reasonCodes.length || !isDeepStrictEqual(observation.contentOrder.map(block => block.kind), expectedOrder)
-          || expectedBlockIds && !isDeepStrictEqual(blockIds, expectedBlockIds)
-          || expectedFluidSectionId !== undefined && !isDeepStrictEqual(observation.fluidVisualOrder, blockIds)
-          || !isDeepStrictEqual(observation.contentOrder.find(block => block.kind === "map")?.mapElements, mapStep.mapElements)
-          || !isDeepStrictEqual(observation.textBlocks.map(block => block.blocks), expected)) return null;
+      readDiagnostic = observation.reasonCodes[0];
+      if (readDiagnostic) return null;
+      if (observation.page.id !== pageId || observation.page.path !== path || observation.modalOpen !== false) readDiagnostic = "content-page-unbound";
+      else if (!isDeepStrictEqual(observation.contentOrder.map(block => block.kind), expectedOrder)) readDiagnostic = "content-block-kinds-changed";
+      else if (expectedBlockIds && !isDeepStrictEqual(blockIds, expectedBlockIds)) readDiagnostic = "content-block-ids-changed";
+      else if (expectedFluidSectionId !== undefined && !isDeepStrictEqual(observation.fluidVisualOrder, blockIds)) readDiagnostic = "content-block-visual-order-changed";
+      else if (!isDeepStrictEqual(observation.contentOrder.find(block => block.kind === "map")?.mapElements, mapStep.mapElements)
+          || !isDeepStrictEqual(observation.textBlocks.map(block => block.blocks), expected)) readDiagnostic = "content-text-changed";
+      if (readDiagnostic) return null;
       const gallery = galleryReadback(observation);
+      if (!gallery) readDiagnostic = "content-gallery-changed";
+      let hero;
+      if (expectedHero) {
+        const frame = previewFrame(webContents, pageUrl);
+        if (!frame || frame.parent !== mainFrame(webContents) || expectedFluidSectionId === undefined) return null;
+        const result = await readHeroSection(frame, { pageId, contentSectionId: expectedFluidSectionId });
+        hero = confirmSquarespaceHero(expectedHero, result);
+        if (!hero || frame !== previewFrame(webContents, pageUrl)) {
+          readDiagnostic = "content-hero-changed";
+          return null;
+        }
+      }
       return gallery && { gallery, contentOrder: observation.contentOrder,
+        ...(hero && { hero }),
         textBlocks: observation.textBlocks.map(({ cmsBlockId, blocks }) => ({ cmsBlockId, blocks })) };
     }
     function matchesEditor(state, saveDisabled) {
@@ -2472,8 +3337,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         && redactedAddress(state.iframeSrc).pathname === path;
     }
     const readCode = (content, saveDisabled) => readPageCode(webContents,
-      { pageUrl, pageId, path, contentOrder: content.contentOrder, saveDisabled, mapStep, signal });
-    return { readContent, readCode, matchesEditor };
+      { pageUrl, pageId, path, sectionId: expectedFluidSectionId, contentOrder: content.contentOrder, saveDisabled, mapStep, signal });
+    return { readContent, readCode, matchesEditor, contentDiagnostic: () => readDiagnostic };
   }
 
   async function recheckUnpublishedPage(webContents, plan, { saveBinding, assertCurrent, signal } = {}) {
@@ -2497,24 +3362,42 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       await authorize();
       const epoch = await boundedRead(top, { operation: "document-epoch" });
       if (!Number.isFinite(epoch) || epoch <= 0) throw unconfirmed();
-      const { readContent, readCode, matchesEditor } = bindPageContentReadback(webContents, plan, { pageId, path, pageUrl,
+      const { readContent, readCode, matchesEditor, contentDiagnostic } = bindPageContentReadback(webContents, plan, { pageId, path, pageUrl,
         expectedBlockIds: blockIds, expectedFluidSectionId: sectionId ?? undefined, savedMediaBindings: mediaBindings, signal });
-      const frame = await openPage(webContents, { pageUrl, pageTitle: title }, signal, { boundPageId: pageId, allowUnloadedPreview: true });
+      let content, readInPreview = false;
+      const beforeEdit = sectionId === null ? undefined : async () => {
+        stage = "compare-saved-content";
+        content = await readContent(Math.min(timeoutMs, 30_000));
+        if (!content) throw Object.assign(unconfirmed(), { reasonCode: contentDiagnostic() });
+        readInPreview = true;
+        stage = "open-bound-editor";
+      };
+      const frame = await openPage(webContents, { pageUrl, pageTitle: title }, signal, { boundPageId: pageId, allowUnloadedPreview: true, beforeEdit });
       const cleanEditor = async () => matchesEditor(await previewState(webContents, true), true)
         && await isBoundCollectionFrame(webContents, top, frame, pageUrl, pageId);
       if (!await cleanEditor()) throw unconfirmed();
       stage = "compare-saved-content";
-      const content = await readContent(Math.min(timeoutMs, 30_000));
-      if (!content || !await cleanEditor()) throw unconfirmed();
+      content ??= await readContent(Math.min(timeoutMs, 30_000));
+      if (!content || !await cleanEditor()) throw Object.assign(unconfirmed(), { reasonCode: contentDiagnostic() ?? "saved-editor-state-changed" });
       stage = "compare-saved-code";
       await authorize();
       const codeBlocks = await readCode(content, true);
-      if (!codeBlocks || !await cleanEditor() || !isDeepStrictEqual(await readContent(), content)) throw unconfirmed();
-      stage = "recheck-disabled-page";
+      if (!codeBlocks || !await cleanEditor() || !readInPreview && !isDeepStrictEqual(await readContent(), content)) throw unconfirmed();
+      stage = "exit-checked-editor";
       await authorize();
       await exitSavedPage(webContents, pageUrl, signal, true, pageId);
+      if (readInPreview) {
+        stage = "compare-checked-preview";
+        await waitFor(async () => {
+          const current = await readContent(Math.min(timeoutMs, 2000));
+          if (current && !isDeepStrictEqual(current, content)) throw unconfirmed();
+          return current;
+        }, "Die Vorschau nach der Prüfung des Codes ist noch nicht vollständig geladen.", signal);
+      }
+      stage = "open-saved-settings";
       if (!await openBoundDraftSettings(webContents, { top, pageUrl, title, samePage, authorize, signal,
         message: "Die Einstellungen des gespeicherten Squarespace-Entwurfs sind nicht eindeutig erreichbar." })) throw unconfirmed();
+      stage = "recheck-disabled-page";
       const readSettings = () => inspectIdentifiedDraftSettings(webContents, { path, title }, { signal, includeSettings: true });
       const observed = await waitFor(readSettings, "Die Einstellungen des gespeicherten Squarespace-Entwurfs sind nicht eindeutig lesbar.", signal);
       if (observed.pageId !== pageId || observed.settings.enabled !== false) throw unconfirmed();
@@ -2526,12 +3409,13 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         observationId: randomUUID(), savedTextConfirmed: true, reopened: true, disabledConfirmed: true });
     } catch (error) {
       stopIfAborted(signal);
-      throw error?.code === "SQUARESPACE_PAGE_RECHECK_UNCONFIRMED" ? error : unconfirmed();
+      throw error?.code === "SQUARESPACE_PAGE_RECHECK_UNCONFIRMED" ? error : Object.assign(unconfirmed(), { cause: error });
     }
   }
   /** Continue only from the journal's identified neutral shell with its general settings open. */
   async function completeUnpublishedDraft(webContents, plan, { pageId, dispatchBinding, assertCurrent,
-    checkTargetAvailable, readMedia, uploadLibraryImage, disabledInitialDraft, rememberSaveBinding, signal }) {
+    checkTargetAvailable, readMedia, uploadLibraryImage, disabledInitialDraft, mustBeDisabled, assignedSettings, rememberSaveBinding,
+    readGalleryProgress, recordGalleryProgress, signal }) {
     const unavailable = () => Object.assign(failure("Die angelegte neutrale Squarespace-Seite oder der aktuelle Artseitenauftrag konnte nicht bestätigt werden."),
       { code: "SQUARESPACE_DRAFT_COMPLETION_UNCONFIRMED" });
     stopIfAborted(signal);
@@ -2540,18 +3424,20 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const steps = createCmsContentSteps(plan);
     const gallery = plan.structure.slots[steps.find(step => step.kind === "gallery").slotIndex];
     if ((pageId !== undefined && (typeof pageId !== "string" || !/^[a-f0-9]{24}$/.test(pageId)))
-        || typeof assertCurrent !== "function" || typeof checkTargetAvailable !== "function"
+        || typeof assertCurrent !== "function" || !assignedSettings && typeof checkTargetAvailable !== "function"
         || gallery.items.length && (typeof readMedia !== "function" || typeof uploadLibraryImage !== "function")) throw unavailable();
     const initialProof = disabledNeutralDrafts.get(disabledInitialDraft);
     if (disabledInitialDraft !== undefined && (!initialProof || initialProof.sourcePath !== PERSISTED_BLANK_DRAFT.path
         || initialProof.webContents !== webContents || initialProof.top !== mainFrame(webContents)
         || !isDeepStrictEqual(initialProof.dispatch, dispatch))) throw unavailable();
-    const neutral = initialProof
+    const initial = assignedSettings ? await inspectIdentifiedDraftSettings(webContents,
+      { path: dispatch.targetPath, title: plan.structure.title }, { signal, includeSettings: true }) : initialProof
       ? await inspectIdentifiedDraftSettings(webContents, PERSISTED_BLANK_DRAFT, { signal })
       : await inspectNeutralDraft(webContents, dispatch, { signal });
-    if (!neutral || pageId !== undefined && pageId !== neutral.pageId) throw unavailable();
-    if (initialProof && initialProof.pageId !== neutral.pageId) throw unavailable();
-    pageId = neutral.pageId;
+    if (!initial || pageId !== undefined && pageId !== initial.pageId
+        || initialProof && initialProof.pageId !== initial.pageId
+        || assignedSettings && !isDeepStrictEqual(initial.settings, assignedSettings)) throw unavailable();
+    pageId = initial.pageId;
     const scope = { pageId, path: dispatch.targetPath };
     const assertWritable = async target => {
       stopIfAborted(signal);
@@ -2560,13 +3446,25 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
       return true;
     };
     if (!await assertWritable(scope)) throw unavailable();
-    const options = { pageId, dispatchBinding: dispatch, assertWritable, signal };
-    const disabledNeutralDraft = disabledInitialDraft ?? await disableNeutralDraftSettings(webContents, plan, options);
-    let disabledPage = await assignUnpublishedDraftSettings(webContents, plan, { ...options, disabledNeutralDraft, checkTargetAvailable });
+    const options = { pageId, dispatchBinding: dispatch, assertWritable, mustBeDisabled, signal };
+    let disabledPage;
+    if (assignedSettings) {
+      disabledPage = await confirmAssignedDraftSettings(webContents, plan, options, assignedSettings);
+    } else {
+      const disabledNeutralDraft = disabledInitialDraft ?? await disableNeutralDraftSettings(webContents, plan, options);
+      disabledPage = await assignUnpublishedDraftSettings(webContents, plan, { ...options, disabledNeutralDraft, checkTargetAvailable });
+    }
+    const confirmTargetBeforeEditing = async proof => {
+      const state = assignedDraftSettings.get(proof);
+      if (!state) throw unavailable();
+      await observeSquarespacePublicTarget(scope.path, { fetchImpl: fetchPublicTarget, signal });
+      const refreshed = await confirmAssignedDraftSettings(webContents, plan, options, state.settings);
+      assignedDraftSettings.get(refreshed).publicTargetConfirmed = true;
+      return refreshed;
+    };
     let libraryBindings;
     if (gallery.items.length) {
-      // Keep the saved settings open through the slow media stage. Start the editor
-      // with a fresh disabled proof after the last confirmed file.
+      // Reconfirm the saved disabled settings after the potentially long media upload.
       const draft = bindDraftSettings(webContents, plan, options);
       const state = assignedDraftSettings.get(disabledPage);
       const documentEpoch = () => boundedRead(draft.top, { operation: "document-epoch" });
@@ -2581,22 +3479,39 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
         }
       };
       await assertDraft();
-      try { await observeSquarespacePublicTarget(scope.path, { fetchImpl: fetchPublicTarget, signal }); }
-      catch {
-        stopIfAborted(signal);
-        throw Object.assign(failure("Die öffentliche Nichterreichbarkeit des Entwurfs konnte vor dem Bildupload nicht bestätigt werden."),
-          { code: "SQUARESPACE_ASSET_DRAFT_PUBLIC_CHECK_UNCONFIRMED" });
+      // A continued, already assigned draft was checked publicly immediately
+      // before it was claimed. A newly assigned draft needs its own check.
+      if (!assignedSettings) {
+        try { await observeSquarespacePublicTarget(scope.path, { fetchImpl: fetchPublicTarget, signal }); }
+        catch (error) {
+          stopIfAborted(signal);
+          throw Object.assign(failure("Die öffentliche Nichterreichbarkeit des Entwurfs konnte vor dem Bildupload nicht bestätigt werden."),
+            { code: "SQUARESPACE_ASSET_DRAFT_PUBLIC_CHECK_UNCONFIRMED", reasonCode: error?.reasonCode });
+        }
+        await assertDraft();
       }
-      await assertDraft();
-      libraryBindings = await uploadSquarespaceLibraryImages(gallery.items, { readMedia, assertDraft, signal,
+      let journal;
+      if (readGalleryProgress || recordGalleryProgress) {
+        if (typeof readGalleryProgress !== "function" || typeof recordGalleryProgress !== "function") throw unavailable();
+        journal = { dispatchId: dispatch.dispatchId, read: () => readGalleryProgress(pageId),
+          record: stage => recordGalleryProgress({ pageId, ...stage }) };
+      }
+      libraryBindings = await uploadSquarespaceLibraryImages(gallery.items, { readMedia, assertDraft, signal, journal,
+        fetchLibraryImage: fetchPublicTarget,
         uploadLibraryImage: request => uploadLibraryImage({ ...request, pageId }) });
-      disabledPage = await confirmSquarespaceDisabledPage(webContents,
-        { pageId, expectedTitle: plan.structure.title, dispatchBinding: dispatch, signal });
       await assertDraft();
-      assignedDraftSettings.set(disabledPage, state);
     }
-    const assigned = { ...options, disabledPage };
-    await openAssignedDraftEditor(webContents, plan, assigned);
+    let assigned = { ...options, disabledPage: await confirmTargetBeforeEditing(disabledPage) };
+    try {
+      await openAssignedDraftEditor(webContents, plan, assigned);
+    } catch (error) {
+      stopIfAborted(signal);
+      if (error?.code !== "SQUARESPACE_DRAFT_EDITOR_UNCONFIRMED" || error.stage !== "empty-editor"
+          || !["editor-tools-loading", "preview-still-open"].includes(error.editorDiagnostic)) throw error;
+      const reopened = await reopenEmptyAssignedDraftSettings(webContents, plan, options);
+      assigned = { ...options, disabledPage: await confirmTargetBeforeEditing(reopened) };
+      await openAssignedDraftEditor(webContents, plan, assigned);
+    }
     const saved = await fillPreparedPageContent(webContents, plan, { ...assigned, afterFluidSectionId: null, libraryBindings, rememberSaveBinding,
       reconfirmDisabled: () => reconfirmAssignedDraftSettings(webContents, plan, assigned),
     });
@@ -2605,7 +3520,8 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
   }
 
   async function createUnpublishedPage(webContents, plan, options = {}) {
-    const { dispatchBinding, assertCurrent, signal, contentSteps, checkTargetAvailable, readMedia, uploadLibraryImage, rememberSaveBinding } = options;
+    const { dispatchBinding, assertCurrent, signal, contentSteps, checkTargetAvailable, readMedia, uploadLibraryImage, rememberSaveBinding,
+      readGalleryProgress, recordGalleryProgress } = options;
     stopIfAborted(signal);
     plan = structuredClone(plan);
     const path = cmsTargetPath(plan?.target?.path);
@@ -2621,7 +3537,455 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
     const draft = await createNeutralDraft(webContents, dispatch, { assertCurrent, signal });
     const disabledInitialDraft = disabledNeutralDrafts.has(draft) ? draft : undefined;
     return completeUnpublishedDraft(webContents, plan, { pageId: draft.pageId, dispatchBinding: dispatch, assertCurrent, disabledInitialDraft,
-      checkTargetAvailable, readMedia, uploadLibraryImage, rememberSaveBinding, signal });
+      checkTargetAvailable, readMedia, uploadLibraryImage, rememberSaveBinding, readGalleryProgress, recordGalleryProgress, signal });
+  }
+
+  async function continueUnpublishedPage(webContents, plan, options = {}) {
+    const { signal, beforeContinuation, existingPageId, exactExistingPage = false } = options;
+    const dispatch = validateCmsDispatchBinding(options.dispatchBinding, { planHash: plan.planHash, targetPath: plan.target.path });
+    const bound = existingPageId !== undefined;
+    const candidates = [
+      ...(bound ? [{ assigned: true, path: dispatch.targetPath, title: plan.structure.title }] : []),
+      ...(!exactExistingPage ? [{ assigned: false, path: cmsNeutralDraftPath(dispatch), title: dispatch.placeholderTitle }] : []),
+    ];
+    const message = "Der leere, deaktivierte Squarespace-Entwurf konnte nicht eindeutig diesem Auftrag zugeordnet werden.";
+    let stage = bound ? "select-bound-draft" : "select-neutral-draft";
+    let previewDiagnostic, draftDiagnostic;
+    const changed = () => Object.assign(failure(message), { code: "SQUARESPACE_DRAFT_CONTINUATION_UNCONFIRMED", stage,
+      ...(stage === "confirm-empty-preview" && { previewDiagnostic }),
+      ...(stage === "confirm-disabled-draft" && { draftDiagnostic }) });
+    if (plan.publish !== false || typeof beforeContinuation !== "function" || typeof options.rememberSaveBinding !== "function"
+        || exactExistingPage && !bound
+        || bound && (typeof existingPageId !== "string" || !/^[a-f0-9]{24}$/.test(existingPageId))) throw changed();
+    if (bound && [`${ADMIN}/config`, `${ADMIN}/config/`].includes(webContents.getURL())) {
+      await navigate(webContents, `${ADMIN}/config/pages`, signal);
+    }
+    const top = mainFrame(webContents);
+    function assertDocument() {
+      stopIfAborted(signal);
+      if (mainFrame(webContents) !== top || webContents.getURL() !== `${ADMIN}/config/pages`) throw changed();
+    }
+    const select = async () => {
+      assertDocument();
+      const state = await previewState(webContents);
+      if (state?.mode === "editing" || state?.dialogOpen === true) throw changed();
+      if (state?.mode !== "preview" || state.dialogOpen !== false) return null;
+      for (const candidate of candidates) {
+        const { assigned, path, title } = candidate, pageUrl = new URL(path, "https://www.fnwildlifetravel.de").href;
+        const control = await boundedRead(top, { operation: assigned ? "select-bound-draft-row" : "select-neutral-draft-row", names: [title], pageUrl });
+        if (nativePoint(webContents, control)) return { ...candidate, pageUrl, control };
+      }
+      return null;
+    };
+    try {
+      const row = await waitFor(async () => {
+        const first = await select();
+        if (!first || !hover(webContents, first.control, signal)) return null;
+        await delay(waitMs, undefined, { signal });
+        return isDeepStrictEqual(first, await select()) ? first : null;
+      }, message, signal);
+      assertDocument();
+      if (!click(webContents, row.control, signal)) throw changed();
+      const { assigned, path, title, pageUrl } = row;
+      const blank = async expectedId => {
+        assertDocument();
+        const frame = previewFrame(webContents, pageUrl);
+        previewDiagnostic = "frame-unobserved";
+        if (frame?.parent !== top) return null;
+        const observed = await boundedRead(frame, { operation: "draft-collection-observation", pageUrl });
+        const pageId = observed?.id;
+        previewDiagnostic = "collection-unobserved";
+        if (!/^[a-f0-9]{24}$/.test(pageId || "")) return null;
+        if (expectedId && pageId !== expectedId) {
+          previewDiagnostic = "collection-mismatch";
+          throw changed();
+        }
+        previewDiagnostic = "empty-preview-unobserved";
+        return await boundedRead(frame, { operation: "neutral-draft-empty-preview", pageUrl, pageId }) === true
+          && previewFrame(webContents, pageUrl) === frame ? { frame, pageId, epoch: observed.epoch } : null;
+      };
+      stage = "confirm-empty-preview";
+      const initial = await waitFor(() => blank(existingPageId), message, signal, timeoutMs * 2);
+      const { pageId } = initial;
+      async function sameBlankPage() {
+        const value = await blank(pageId);
+        return value?.frame === initial.frame && value.epoch === initial.epoch;
+      }
+      stage = "open-draft-settings";
+      if (!await openBoundDraftSettings(webContents, { top, pageUrl, title, samePage: sameBlankPage,
+        authorize: assertDocument, signal, message })) throw changed();
+      const readDisabled = async () => {
+        assertDocument();
+        const value = await inspectIdentifiedDraftSettings(webContents, { path, title }, { signal, includeSettings: true });
+        // Opening settings can restyle or reload the empty preview. The
+        // settings probe binds the current frame to the same stored page again.
+        // The editor separately requires an empty article before any changes.
+        draftDiagnostic = "settings-unobserved";
+        if (!value) return null;
+        if (value.pageId !== pageId || value.settings.enabled !== false) {
+          draftDiagnostic = value.pageId !== pageId ? "settings-collection-mismatch" : "settings-page-enabled";
+          throw changed();
+        }
+        return value;
+      };
+      stage = "confirm-disabled-draft";
+      const proof = await waitFor(readDisabled, message, signal, timeoutMs * 2);
+      stage = "check-public-draft";
+      if (assigned) await observeSquarespacePublicTarget(path, { fetchImpl: fetchPublicTarget, signal });
+      else await observeSquarespacePublicNeutralDraft(dispatch, { fetchImpl: fetchPublicTarget, signal });
+      stage = "claim-draft";
+      const reconfirmClaim = () => waitFor(async () => {
+        const current = await readDisabled();
+        if (current && !isDeepStrictEqual(proof, current)) throw changed();
+        return current;
+      }, message, signal);
+      await reconfirmClaim();
+      if (await beforeContinuation(pageId) !== true) throw changed();
+      await reconfirmClaim();
+      stage = "complete-assigned-draft";
+      return await completeUnpublishedDraft(webContents, plan, { ...options, dispatchBinding: dispatch, pageId,
+        mustBeDisabled: true, ...(assigned && { assignedSettings: proof.settings }) });
+    } catch (error) {
+      stopIfAborted(signal);
+      if (error?.code) throw error;
+      throw Object.assign(changed(), { cause: error });
+    }
+  }
+  const existingTextJob = createSquarespaceExistingTextDriver({
+    readBinding: readSquarespaceExistingTextBinding,
+    replaceBlock: replaceSquarespaceExistingTextBlock,
+    async openVerifiedPreview(webContents, { plan, scope, pageTitle, signal, fresh }) {
+      const adminPage = `${ADMIN}/config/pages`, pageUrl = plan.target.url;
+      const message = "Die Einstellungen der bestehenden veröffentlichten Squarespace-Seite sind nicht eindeutig bestätigbar.";
+      const changed = () => failure(message);
+      const title = typeof pageTitle === "string" && pageTitle.trim() ? pageTitle.split(/\s[–—|]\s/u)[0].trim()
+        : scope.path.split("/").at(-1);
+      const navigationTitles = existingSpeciesNavigationTitles(title);
+      stopIfAborted(signal);
+      if (!(await getStatus(webContents)).connected) throw changed();
+      const entry = webContents.getURL();
+      if (entry === adminPage) {
+        const initial = await waitFor(async () => {
+          const state = await previewState(webContents, true);
+          if (webContents.getURL() !== adminPage || state?.dialogOpen === true || state?.iframeCount > 1) throw changed();
+          return state?.dialogOpen === false && state.iframeCount === 1 && ["editing", "preview"].includes(state.mode) ? state : null;
+        }, message, signal);
+        if (initial.mode === "editing") {
+          if (!fresh || initial.saveDisabled !== true) throw changed();
+          await exitSavedPage(webContents, pageUrl, signal, true, scope.pageId);
+        }
+      } else if (![`${ADMIN}/config`, `${ADMIN}/config/`].includes(entry)) throw changed();
+      if (fresh || entry !== adminPage) {
+        const earlier = fresh ? await boundedRead(mainFrame(webContents), { operation: "document-epoch" }) : null;
+        if (fresh && !Number.isFinite(earlier)) throw changed();
+        await navigate(webContents, adminPage, signal);
+        const current = fresh ? await boundedRead(mainFrame(webContents), { operation: "document-epoch" }) : null;
+        if (fresh && (!Number.isFinite(current) || current <= earlier)) throw changed();
+      }
+      const selected = await openPage(webContents, { pageUrl, pageTitle: title }, signal,
+        { boundPageId: scope.pageId, returnBoundPreview: true, boundNavigationTitles: navigationTitles });
+      const selectedTitles = [...new Set([selected.pageTitle, ...navigationTitles])];
+      const top = mainFrame(webContents), samePage = () => isBoundCollectionFrame(webContents, top, selected.frame, pageUrl, scope.pageId);
+      const authorize = async () => { stopIfAborted(signal); if (!await samePage()) throw changed(); };
+      if (!await openBoundDraftSettings(webContents, { top, pageUrl, names: selectedTitles, signal, message, samePage, authorize })) throw changed();
+      const settings = await waitFor(async () => {
+        await authorize();
+        const current = await readDraftSettings(top, { operation: "settings-state", pageUrl });
+        if (!current) return null;
+        if (current.enabled !== true || current.saveAvailable !== false || `/${current.slug}` !== scope.path
+            || !selectedTitles.includes(current.navigationTitle)) throw changed();
+        return current;
+      }, message, signal);
+      const pageStatus = await confirmSquarespaceExistingTextPageStatus(webContents, { plan, signal });
+      const close = () => readDraftSettings(top, { operation: "settings-close", pageUrl, expected: settings });
+      const control = await close();
+      if (!control || !await samePage() || !isDeepStrictEqual(control, await close()) || !click(webContents, control, signal)) throw changed();
+      await waitFor(async () => {
+        const state = await previewState(webContents);
+        return state?.mode === "preview" && state.dialogOpen === false && await samePage();
+      }, message, signal);
+      return { pageStatus, pageTitle: settings.navigationTitle };
+    },
+    openEditor(webContents, { plan, scope, pageTitle, signal }) {
+      return openPage(webContents, { pageUrl: plan.target.url, pageTitle }, signal, { boundPageId: scope.pageId });
+    },
+    async isBoundEditor(webContents, { scope, pageUrl, saveDisabled, signal }) {
+      stopIfAborted(signal);
+      const top = mainFrame(webContents), frame = previewFrame(webContents, pageUrl), state = await previewState(webContents, true);
+      return state?.mode === "editing" && state.iframeCount === 1 && state.dialogOpen === false
+        && (saveDisabled === undefined || state.saveDisabled === saveDisabled)
+        && await isBoundCollectionFrame(webContents, top, frame, pageUrl, scope.pageId);
+    },
+    async activateBlock(webContents, { scope, blockId, assertWritable, signal }) {
+      const changed = () => failure("Der ausgewählte bestehende Textblock ist im Editor nicht eindeutig aktiv.");
+      const assertCurrent = async () => {
+        if (await assertWritable() !== true) throw changed();
+        return true;
+      };
+      await activateEmptyPageText(webContents, { ...scope, blockId, assertCurrent, signal, changed, existing: true });
+      return await assertCurrent();
+    },
+    async dispatchSave(webContents, { plan, scope, signal, assertAfter, markSaveDispatched }) {
+      const pageUrl = plan.target.url, top = mainFrame(webContents), frame = previewFrame(webContents, pageUrl);
+      const request = { operation: "save-page", pageUrl, allowBlockEdit: true };
+      const epoch = await boundedRead(top, { operation: "document-epoch" });
+      const control = await boundedRead(top, request);
+      if (!Number.isFinite(epoch) || !control || await assertAfter() !== true
+          || !isDeepStrictEqual(control, await boundedRead(top, request))
+          || await boundedRead(top, { operation: "document-epoch" }) !== epoch
+          || !await isBoundCollectionFrame(webContents, top, frame, pageUrl, scope.pageId)) return false;
+      stopIfAborted(signal);
+      markSaveDispatched();
+      if (!click(webContents, control, signal)) return false;
+      await waitFor(async () => {
+        const state = await previewState(webContents, true), currentFrame = previewFrame(webContents, pageUrl);
+        return (state?.mode === "preview" || state?.mode === "editing" && state.saveDisabled === true) && state.dialogOpen === false
+          && state.iframeCount === 1 && await isBoundCollectionFrame(webContents, top, currentFrame, pageUrl, scope.pageId);
+      }, "Das Speichern des Textauftrags konnte im selben Editor nicht bestätigt werden.", signal);
+      return true;
+    },
+    exitEditor(webContents, { plan, scope, signal }) {
+      return exitSavedPage(webContents, plan.target.url, signal, true, scope.pageId);
+    },
+  });
+  const galleryUnconfirmed = "Die bestehende Squarespace-Galerie lässt sich nicht eindeutig der öffentlichen Artseite zuordnen.";
+  const galleryChanged = () => Object.assign(failure(galleryUnconfirmed), { code: "SQUARESPACE_EXISTING_GALLERY_UNCONFIRMED" });
+  async function openExistingGallery(webContents, target, { pageTitle, signal }) {
+    const expected = qualifySquarespaceExistingGalleryTarget(target);
+    const changed = galleryChanged;
+    stopIfAborted(signal);
+    if (!expected || !(await getStatus(webContents)).connected) throw changed();
+    const entry = webContents.getURL();
+    if (entry !== `${ADMIN}/config/pages`) {
+      if (![`${ADMIN}/config`, `${ADMIN}/config/`].includes(entry)) throw changed();
+      await navigate(webContents, `${ADMIN}/config/pages`, signal);
+    }
+    const { pageId, path, sectionId } = expected, pageUrl = target.url;
+    const title = typeof pageTitle === "string" && pageTitle.trim() ? pageTitle.split(/\s[–—|]\s/u)[0].trim() : path.split("/").at(-1);
+    const sameTarget = () => isDeepStrictEqual(expected, qualifySquarespaceExistingGalleryTarget(target));
+    const readPreview = async (previewTarget = target, confirmEvidence = () => true) => {
+      const observation = await readSquarespacePageObservation(webContents, { expectedPageId: pageId, expectedPath: path, signal });
+      const source = sameTarget() ? findSquarespaceExistingGalleryPreviewSource(previewTarget, observation) : null;
+      return source && await confirmEvidence(observation) ? source : null;
+    };
+    const frame = await openPage(webContents, { pageUrl, pageTitle: title }, signal, { boundPageId: pageId,
+      beforeEdit: async () => { if (!await readPreview()) throw changed(); } });
+    const top = mainFrame(webContents);
+    const epochs = () => Promise.all([top, frame].map(current => boundedRead(current, { operation: "document-epoch" })));
+    const started = await epochs();
+    if (!started.every(epoch => Number.isFinite(epoch) && epoch > 0)) throw changed();
+    const cleanEditor = async dialogOpen => {
+      stopIfAborted(signal);
+      const state = await previewState(webContents, true);
+      return state?.mode === "editing" && state.iframeCount === 1 && state.saveDisabled === true && state.dialogOpen === dialogOpen
+        && await isBoundCollectionFrame(webContents, top, frame, pageUrl, pageId)
+        && isDeepStrictEqual(await epochs(), started) && sameTarget();
+    };
+    const sourceUrl = await readPreview();
+    if (!sourceUrl || !await cleanEditor(false)) throw changed();
+    const controlRequest = { operation: "gallery-control", hovered: true };
+    const open = await waitFor(async () => {
+      if (!await cleanEditor(false)) throw changed();
+      const anchor = await boundedRead(frame, { operation: "gallery-hover", sourceUrl, sectionId, pageUrl, pageId });
+      if (!anchor) return null;
+      const mapped = await boundedRead(top, { operation: "map-gallery-hover", pageUrl, framePoint: anchor.point, frameViewport: anchor.viewport });
+      if (!await cleanEditor(false) || !hover(webContents, mapped, signal)) throw changed();
+      return boundedRead(top, controlRequest);
+    }, galleryUnconfirmed, signal);
+    if (!await cleanEditor(false) || !isDeepStrictEqual(await boundedRead(top, controlRequest), open) || !click(webContents, open, signal)) throw changed();
+    const readBinding = () => readSquarespaceExistingGalleryBinding(webContents, { target, signal });
+    const binding = await waitFor(async () => await cleanEditor(true) && await readBinding(), galleryUnconfirmed, signal);
+    return { top, binding, readPreview, cleanEditor, readBinding };
+  }
+
+  async function closeExistingGallery(webContents, session, target, confirmOrder, signal, confirmPreview) {
+    const { top, binding, readPreview, cleanEditor } = session;
+    const closeRequest = { operation: "close-gallery", modalId: binding.modalId };
+    const close = await boundedRead(top, closeRequest);
+    if (!nativePoint(webContents, close) || !await confirmOrder() || !await cleanEditor(true)
+        || !isDeepStrictEqual(await boundedRead(top, closeRequest), close) || !click(webContents, close, signal)) throw galleryChanged();
+    await waitFor(async () => await cleanEditor(false) && await readPreview(target, confirmPreview), galleryUnconfirmed, signal);
+    if (!await cleanEditor(false)) throw galleryChanged();
+    await exitSavedPage(webContents, target.url, signal, true, binding.pageId);
+    await waitFor(() => readPreview(target, confirmPreview), galleryUnconfirmed, signal);
+  }
+
+  async function probeExistingGallery(webContents, target, { pageTitle, signal } = {}) {
+    const session = await openExistingGallery(webContents, target, { pageTitle, signal });
+    const { binding, readBinding } = session;
+    await closeExistingGallery(webContents, session, target, async () => isDeepStrictEqual(await readBinding(), binding), signal);
+    return binding;
+  }
+
+  async function reorderExistingGallery(webContents, input, { pageTitle, signal, beforeWrite, assertWritable } = {}) {
+    const plan = validateWebsiteGalleryReorderPlan(input);
+    if (typeof beforeWrite !== "function" || typeof assertWritable !== "function") throw galleryChanged();
+    const before = galleryReorderTarget(plan, "before"), after = galleryReorderTarget(plan, "after");
+    const planFingerprint = plan.planFingerprint, desired = [...plan.order];
+    const session = await openExistingGallery(webContents, before, { pageTitle, signal });
+    const { top, binding, cleanEditor } = session;
+    const { pageId, path, sectionId, modalId } = binding, scope = { pageId, path, sectionId, planFingerprint };
+    let ordered = [...binding.items], authorized = false, lastDrop;
+
+    async function readSort(items, cmsItemId, placeFocus = false) {
+      if (validateWebsiteGalleryReorderPlan(input).planFingerprint !== planFingerprint || !await cleanEditor(true)) throw galleryChanged();
+      const result = await boundedRead(top, { operation: "gallery-sort-state", modalId, cmsItemId, placeFocus,
+        expectedPreviousIds: items.map(item => item.cmsItemId) });
+      if (result?.modalId !== modalId || !matchesGallerySortRows(result.rows, items)) return null;
+      const move = gallerySortAnnouncement(result.announcement);
+      return move && { ...result, move };
+    }
+
+    async function key(itemId, keyCode, previous, expected, nextOrder = ordered) {
+      const authorizedNow = authorized ? await assertWritable({ ...scope }) : await beforeWrite({ ...scope });
+      const fresh = authorizedNow === true && await readSort(ordered, itemId);
+      if (fresh?.focusedId !== itemId || !isDeepStrictEqual(fresh.move, previous)) throw galleryChanged();
+      authorized = true;
+      stopIfAborted(signal);
+      webContents.sendInputEvent({ type: "keyDown", keyCode });
+      webContents.sendInputEvent({ type: "keyUp", keyCode });
+      return waitFor(async () => {
+        const state = await readSort(nextOrder, itemId);
+        if (!state) return null;
+        if (isDeepStrictEqual(state.move, expected)) {
+          if (expected.kind !== "dropped" && state.focusedId !== itemId) throw galleryChanged();
+          return state.move;
+        }
+        if (!isDeepStrictEqual(state.move, previous)) throw galleryChanged();
+        return null;
+      }, galleryUnconfirmed, signal);
+    }
+
+    for (const [to, id] of desired.entries()) {
+      const from = ordered.findIndex(item => item.itemId === id);
+      if (from === to) continue;
+      const item = ordered[from], cmsId = item.cmsItemId;
+      const initial = await readSort(ordered, cmsId);
+      if (!initial || !(lastDrop ? isDeepStrictEqual(initial.move, lastDrop) : initial.move.kind === "idle")) throw galleryChanged();
+      const start = await readSort(ordered, cmsId, true);
+      const keys = start && gallerySortKeyPath(start.rows, from, to);
+      if (!keys?.length || start.focusedId !== cmsId || !isDeepStrictEqual(start.move, initial.move)) throw galleryChanged();
+      let move = await key(cmsId, "Space", start.move, { itemId: cmsId, kind: "moved", overId: cmsId });
+      for (const { keyCode, overId } of keys) move = await key(cmsId, keyCode, move, { itemId: cmsId, kind: "moved", overId });
+      const result = [...ordered];
+      result.splice(from, 1);
+      result.splice(to, 0, item);
+      lastDrop = await key(cmsId, "Space", move, { itemId: cmsId, kind: "dropped", overId: move.overId }, result);
+      ordered = result;
+    }
+    if (!lastDrop || !isDeepStrictEqual(ordered.map(item => item.itemId), desired)) throw galleryChanged();
+    await closeExistingGallery(webContents, session, after, async () => {
+      if (await assertWritable({ ...scope }) !== true) return false;
+      const confirmed = await readSort(ordered, lastDrop.itemId);
+      return isDeepStrictEqual(confirmed?.move, lastDrop);
+    }, signal);
+    return { ...scope, phase: "after", order: desired };
+  }
+
+  async function appendExistingGallery(webContents, input, { pageTitle, signal, readMedia, beforeWrite, assertWritable, rememberUpload } = {}) {
+    const plan = validateWebsiteGalleryAppendPlan(input);
+    if (![readMedia, beforeWrite, assertWritable, rememberUpload].every(callback => typeof callback === "function")) throw galleryChanged();
+    const { target, planFingerprint } = plan, additions = structuredClone(plan.additions);
+    const session = await openExistingGallery(webContents, target, { pageTitle, signal });
+    const { top, binding, cleanEditor } = session;
+    const { pageId, path, sectionId, modalId } = binding, scope = { pageId, path, sectionId, planFingerprint };
+    const captionRequest = { operation: "gallery-caption-state", pageId, pageUrl: target.url, sectionId };
+    const ordered = binding.items.map((item, index) => ({ ...item, source: target.nativeGallery.items[index].source })), uploads = [];
+    let started = false;
+    const captionModeMatches = async () => {
+      const frame = previewFrame(webContents, target.url);
+      return await isBoundCollectionFrame(webContents, top, frame, target.url, pageId)
+        && await boundedRead(frame, captionRequest) === plan.showCaptions
+        && await isBoundCollectionFrame(webContents, top, frame, target.url, pageId);
+    };
+    const assertCurrent = async () => {
+      if (validateWebsiteGalleryAppendPlan(input).planFingerprint !== planFingerprint || !await cleanEditor(true) || !await captionModeMatches()) throw galleryChanged();
+    };
+    async function readOrder() {
+      await assertCurrent();
+      const observation = await boundedRead(top, { operation: "gallery-bound-order", modalId });
+      return observation?.modalId === modalId && Array.isArray(observation.rows) ? observation.rows : null;
+    }
+    const sameOrder = async () => matchesGallerySortRows(await readOrder(), ordered);
+    async function assertWrite() {
+      stopIfAborted(signal);
+      if (await (started ? assertWritable : beforeWrite)({ ...scope }) !== true || !await sameOrder()) throw galleryChanged();
+      started = true;
+      stopIfAborted(signal);
+    }
+
+    async function descriptionFor(addition, stored) {
+      const sourceAliases = [stored.sourceUrl.replace("/content/v1/", "/content/v2/namespaces/website/libraries/")];
+      const photo = { modalId, cmsItemId: stored.cmsItemId, sourceUrl: stored.sourceUrl, sourceAliases };
+      const read = (name, expectedDescription) => boundedRead(top, { ...photo, operation: name, expectedDescription });
+      const point = await waitFor(async () => {
+        if (!await sameOrder()) throw galleryChanged();
+        const control = await read("select-image");
+        return hover(webContents, control, signal) && isDeepStrictEqual(control, await read("select-image")) ? control : null;
+      }, galleryUnconfirmed, signal);
+      await assertWrite();
+      if (!isDeepStrictEqual(await read("select-image"), point) || !click(webContents, point, signal)) throw galleryChanged();
+      const description = await waitFor(async () => {
+        if (!await sameOrder()) throw galleryChanged();
+        return read("description");
+      }, galleryUnconfirmed, signal);
+      const sameAsset = observed => identifySquarespacePageAsset(observed?.sourceUrl).identity?.assetId === stored.cmsAssetId;
+      if (!sameAsset(description) || description.plainText !== true || typeof description.description !== "string") throw galleryChanged();
+      if (description.description === addition.alt) return;
+      if (await read("focus-description", description.description) !== true) throw galleryChanged();
+      await assertWrite();
+      const focused = await read("description", description.description);
+      if (!sameAsset(focused) || focused.focused !== true || focused.selected !== true || focused.plainText !== true) throw galleryChanged();
+      stopIfAborted(signal);
+      await webContents.insertText(addition.alt);
+      await assertWrite();
+      const written = await read("description", addition.alt);
+      if (!sameAsset(written) || written.focused !== true || written.plainText !== true || await read("blur-description", addition.alt) !== true) throw galleryChanged();
+    }
+
+    for (const addition of additions) {
+      if (!await sameOrder()) throw galleryChanged();
+      const inputBytes = await readMedia(addition.assetId);
+      if (!(inputBytes instanceof Uint8Array) || inputBytes.byteLength !== addition.bytes) throw galleryChanged();
+      const bytes = Buffer.from(inputBytes);
+      if (createHash("sha256").update(bytes).digest("hex") !== addition.sha256) throw galleryChanged();
+      let captured = false, ready = false, stored;
+      await submitSquarespaceGalleryFile(webContents, { path, fileName: addition.fileName, bytes, mimeType: addition.mimeType, waitFor, signal,
+        async assertCurrent() {
+          if (captured && !ready) { await assertWrite(); ready = true; }
+          else await assertCurrent();
+        },
+        async captureBeforeUpload(rowIds, observedModalId) {
+          if (captured || observedModalId !== modalId || !isDeepStrictEqual(rowIds, ordered.map(item => item.cmsItemId)) || !await sameOrder()) throw galleryChanged();
+          captured = true;
+        },
+        async confirmUpload(observedModalId) {
+          if (!ready || stored || observedModalId !== modalId) throw galleryChanged();
+          const rows = await readOrder();
+          if (!rows) return false;
+          if (!matchesGallerySortRows(rows.slice(0, ordered.length), ordered)) throw galleryChanged();
+          if (rows.length === ordered.length) return false;
+          const fresh = rows.at(-1), media = qualifyWebsiteGalleryAppendSource(fresh.source);
+          if (rows.length !== ordered.length + 1 || media?.fileName !== addition.fileName || !/^[a-f0-9]{24}$/.test(fresh.cmsItemId || "")
+              || ordered.some(item => item.cmsItemId === fresh.cmsItemId || item.assetId === media.assetId)) throw galleryChanged();
+          stored = { usageId: addition.id, cmsItemId: fresh.cmsItemId, cmsAssetId: media.assetId, sourceUrl: media.source, fileName: addition.fileName };
+          if (await rememberUpload({ ...scope }, { ...stored }) !== true) throw galleryChanged();
+          return true;
+        },
+      });
+      if (!stored) throw galleryChanged();
+      ordered.push({ cmsItemId: stored.cmsItemId, assetId: stored.cmsAssetId, source: stored.sourceUrl });
+      uploads.push(stored);
+      await descriptionFor(addition, stored);
+    }
+    const items = ordered.map(({ cmsItemId, assetId, source }) => ({ cmsItemId, cmsAssetId: assetId, sourceUrl: canonicalWebsiteImageSource(source) }));
+    const expected = { ...target, nativeGallery: { sectionId, items: items.map(item => ({ itemId: item.cmsItemId, source: item.sourceUrl })) } };
+    await closeExistingGallery(webContents, session, expected, async () => { await assertWrite(); return true; }, signal, async observation => {
+      const rendered = observation.galleries[0].previewImages.slice(binding.items.length);
+      return await captionModeMatches() && rendered.every(({ renderedText }, index) => renderedText?.alt === additions[index].alt
+        && (plan.showCaptions ? websiteAltCaptionMatchesText(renderedText.caption, additions[index].caption) : renderedText.caption === null));
+    });
+    return { ...scope, phase: "after", items, uploads };
   }
   async function transfer(webContents, plan, { signal, assertCurrent } = {}) {
     const pageUrl = normalizeWebsitePageUrl(plan.pageUrl);
@@ -2751,8 +4115,10 @@ export function createSquarespaceGalleryDriver({ waitMs = 250, timeoutMs = 20_00
   }
   // The normal desktop advertises this capability after the real CMS qualification.
   return Object.freeze({ getStatus, transfer, checkNewTarget, checkNeutralDraftVacancy, prepareUnpublishedPage, createNeutralDraft, inspectPreview,
-    ...(enablePageAuthoring && { createUnpublishedPage, recheckUnpublishedPage }),
-    inspectAssetLibrary: inspectSquarespaceAssetLibrary, uploadLibraryImage: uploadSquarespaceLibraryImage, inspectPageAuthoring: readSquarespacePageObservation,
+    ...(enablePageAuthoring && { createUnpublishedPage, continueUnpublishedPage, recheckUnpublishedPage, probeExistingGallery, reorderExistingGallery,
+      appendExistingGallery, ...existingTextJob }),
+    inspectAssetLibrary: inspectSquarespaceAssetLibrary, findLibraryImage: findSquarespaceLibraryImage,
+    uploadLibraryImage: uploadSquarespaceLibraryImage, inspectPageAuthoring: readSquarespacePageObservation,
     confirmDisabledPage: confirmSquarespaceDisabledPage, insertPageText: insertSquarespacePageText, insertPageModule, insertPageGallery,
     inspectNeutralDraft, disableNeutralDraftSettings, assignUnpublishedDraftSettings, confirmAssignedDraftSettings, openAssignedDraftEditor, reconfirmAssignedDraftSettings,
     openPageSectionCatalog, createBlankFluidSection, appendFluidEditorBlock, placeFluidEditorBlock,

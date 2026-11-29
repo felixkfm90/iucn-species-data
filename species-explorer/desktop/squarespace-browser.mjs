@@ -4,7 +4,10 @@ import { cmsTargetPath, validateCmsDispatchBinding, validateCmsTargetObservation
 import { createCmsContentSteps } from "../page-authoring/cms-content-steps.mjs";
 import { validateCmsSaveBinding } from "../page-authoring/cms-save-binding.mjs";
 import { fingerprint } from "../page-authoring/contract.mjs";
-import { SQUARESPACE_ASSET_LIBRARY_URL } from "./squarespace-assets-library.mjs";
+import { validateWebsiteGalleryReorderPlan } from "../page-authoring/website-gallery-reorder.mjs";
+import { validateWebsiteGalleryAppendPlan } from "../page-authoring/website-gallery-append.mjs";
+import { createSquarespaceAssetUploadError, SQUARESPACE_ASSET_LIBRARY_URL } from "./squarespace-assets-library.mjs";
+import { assertSquarespaceLibraryGalleryFits } from "./squarespace-page-gallery.mjs";
 import { isProxy } from "node:util/types";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -17,6 +20,7 @@ const ALLOWED_HOSTS = new Set([
 ]);
 const STATUS_TIMEOUT_MS = 5000;
 const LOAD_TIMEOUT_MS = 15000;
+const ASSET_WINDOW_CLOSE_TIMEOUT_MS = 2500;
 const RECAPTCHA_FRAME_HOSTS = new Set(["www.google.com", "recaptcha.google.com", "www.recaptcha.net"]);
 
 export function isAllowedSquarespaceBrowserUrl(value) {
@@ -65,18 +69,40 @@ function validateNewPagePath(path) {
   }
 }
 
+/** Selects one exact test destination when this desktop process starts. */
+export function readSquarespacePilotPath(args) {
+  const flag = "--squarespace-pilot-path";
+  const matches = args.filter(value => value === flag || value.startsWith(`${flag}=`));
+  if (matches.length !== 1 || matches[0] === flag) return null;
+  try { return cmsTargetPath(matches[0].slice(flag.length + 1)); }
+  catch { return null; }
+}
+
 /** A dedicated manual-login browser. Authentication is proved only by the CMS driver. */
-export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = () => null, driver } = {}) {
+export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = () => null, driver, pilotPath = null,
+  selectPilotInExplorer = false } = {}) {
   if (typeof BrowserWindow !== "function" || typeof driver?.getStatus !== "function"
       || typeof driver?.transfer !== "function" || typeof parentWindow !== "function") {
     throw new TypeError("Squarespace-Browser benötigt BrowserWindow, parentWindow und CMS-Driver.");
   }
-  const pageAuthoringAvailable = typeof driver.checkNewTarget === "function"
+  const supportsPageAuthoring = typeof driver.checkNewTarget === "function"
     && typeof driver.prepareUnpublishedPage === "function"
     && typeof driver.createUnpublishedPage === "function";
+  if (pilotPath !== null) validateNewPagePath(pilotPath);
+  function validateAuthoringPath(path) {
+    validateNewPagePath(path);
+    if (selectPilotInExplorer && pilotPath === null) {
+      throw failure("Schalte zuerst den Pilotmodus für die ausgewählte Artseite ein.", "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE");
+    }
+    if (pilotPath !== null && path !== pilotPath) {
+      throw failure("Dieser Explorer-Prüfstart gilt für eine andere Squarespace-Prüfadresse.",
+        "SQUARESPACE_PILOT_TARGET_MISMATCH");
+    }
+  }
   let window = null;
   let generation = 0;
   let activeJob = null;
+  let blockedAssetWindow = null;
   let shutdown = false;
   let closePromise = null;
   let lastError = "";
@@ -88,6 +114,19 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
   let statusReadEpoch = 0;
   let acceptedState = { connected: false, status: "connecting" };
   const guardedSessions = new WeakSet();
+
+  function pilotStatus(path) {
+    return { active: supportsPageAuthoring && !shutdown && pilotPath === path,
+      selectable: supportsPageAuthoring && pilotPath === null && !shutdown && !activeJob };
+  }
+  function selectPilot(path) {
+    validateNewPagePath(path);
+    if (pilotStatus(path).active) return;
+    if (activeJob) throw failure("Squarespace wird gerade verwendet.", "SQUARESPACE_BUSY");
+    if (pilotPath !== null) validateAuthoringPath(path);
+    if (!pilotStatus(path).selectable) throw failure("Der Pilotmodus ist nicht verfügbar.", "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE");
+    pilotPath = path;
+  }
 
   const isLive = (target = window) => Boolean(target && !target.isDestroyed()
     && !target.webContents.isDestroyed());
@@ -269,13 +308,32 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
     });
   }
 
-  async function closeWindow(target) {
-    if (!target || target.isDestroyed()) return;
-    await new Promise((resolve) => {
-      target.once("closed", resolve);
-      target.close();
-      if (target.isDestroyed()) resolve();
-    });
+  async function closeWindow(target, timeoutMs) {
+    if (!target || target.isDestroyed()) return true;
+    let timer, closed;
+    try {
+      return await new Promise(resolve => {
+        closed = () => resolve(true);
+        target.once("closed", closed);
+        if (timeoutMs !== undefined) timer = setTimeout(() => resolve(false), timeoutMs);
+        target.close();
+        if (target.isDestroyed()) closed();
+      });
+    } finally {
+      clearTimeout(timer);
+      target.removeListener("closed", closed);
+    }
+  }
+
+  async function closeAssetWindow(target, contents, allowClose) {
+    const onUnloadBlocked = event => { if (allowClose()) event.preventDefault(); };
+    contents.on("will-prevent-unload", onUnloadBlocked);
+    try {
+      if (await closeWindow(target, ASSET_WINDOW_CLOSE_TIMEOUT_MS)) return;
+      // This window has no editor state. Only an already confirmed operation on
+      // its original, protected document permits a forced disposal.
+      if (allowClose()) target.destroy();
+    } finally { contents.removeListener("will-prevent-unload", onUnloadBlocked); }
   }
 
   async function loadStart(target) {
@@ -316,8 +374,9 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
 
   async function connect() {
     if (shutdown) throw failure("Squarespace-Verbindung wurde beendet.", "SQUARESPACE_CLOSED");
+    if (isLive(blockedAssetWindow)) activate(blockedAssetWindow);
     if (isLive()) {
-      if (!activeJob?.sideTask) activate(window);
+      if (!activeJob?.sideTask && !isLive(blockedAssetWindow)) activate(window);
       if (loadFailed && !activeJob) await loadStart(window);
       return snapshot({ hideAfterLogin: false });
     }
@@ -339,9 +398,16 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
     return snapshot();
   }
 
-  async function runJob(input, options, validate, run, beforeWrite, bindWrite, prepare, { activateOwner = true } = {}) {
+  async function runJob(input, options, validate, run, beforeWrite, bindWrite, prepare, {
+    activateOwner = true, keepOwnerVisibleOnError = false,
+  } = {}) {
     if (shutdown) throw failure("Squarespace-Verbindung wurde beendet.", "SQUARESPACE_CLOSED");
     if (activeJob) throw failure("Eine Squarespace-Übernahme läuft bereits.", "SQUARESPACE_BUSY");
+    if (isLive(blockedAssetWindow)) {
+      activate(blockedAssetWindow);
+      throw failure("Die getrennte Squarespace-Inhaltsbibliothek ist noch geöffnet. Prüfe und schließe sie vor dem nächsten Auftrag.",
+        "SQUARESPACE_ASSET_WINDOW_STILL_OPEN");
+    }
     if (!isLive()) throw failure("Öffne Squarespace und melde dich zuerst an.", "SQUARESPACE_LOGIN_REQUIRED");
     if (loading || loadFailed) throw failure("Squarespace ist noch nicht vollständig geladen. Öffne die Verbindung erneut.", "SQUARESPACE_LOGIN_REQUIRED");
     validate();
@@ -351,7 +417,7 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
     let finish;
     const job = { controller, window: target, done: new Promise((resolve) => { finish = resolve; }) };
     activeJob = job;
-    let raisedForJob = false;
+    let raisedForJob = false, completed = false;
     const externalAbort = () => controller.abort(options.signal.reason);
     options.signal?.addEventListener("abort", externalAbort, { once: true });
     lastError = "";
@@ -402,6 +468,7 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       aborted(controller.signal);
       if (job.sideTask) throw failure("Der Auftrag im getrennten Squarespace-Fenster läuft noch.", "SQUARESPACE_BUSY");
       if (!isLive(target) || target !== window) throw failure("Squarespace-Fenster wurde geschlossen.", "SQUARESPACE_WINDOW_CLOSED");
+      completed = true;
       return result;
     } catch (error) {
       block(visibleError(error, "Squarespace-Übernahme fehlgeschlagen."));
@@ -413,14 +480,15 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
           controller.abort(failure("Der Auftrag im getrennten Squarespace-Fenster wurde beendet.", "SQUARESPACE_ABORTED"));
           await job.sideTask.catch(() => {});
         }
-        if (raisedForJob && !job.closing && !shutdown && isLive(target)) {
+        if (raisedForJob && !job.closing && !shutdown && isLive(target) && !isLive(blockedAssetWindow)) {
           const state = await readStatus(target).catch(() => ({ connected: false, status: "error" }));
           if (!job.closing && !shutdown && isLive(target) && target === window) {
             statusReadEpoch++;
             acceptedState = state;
             if (state?.connected === true && state?.status === "connected") {
               connectionConfirmed = true;
-              hideAndReturn(target);
+              if (keepOwnerVisibleOnError && !completed) activate(target);
+              else hideAndReturn(target);
             }
             else { connectionConfirmed = false; activate(target); }
           }
@@ -453,10 +521,11 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
 
   async function checkNewTarget(path, options = {}) {
     const run = pageAuthoringMethod("checkNewTarget");
-    return runJob(path, options, () => validateNewPagePath(path), run);
+    if (selectPilotInExplorer) validateAuthoringPath(path);
+    return runJob(path, options, () => validateAuthoringPath(path), run);
   }
 
-  async function loadSideWindow(target, url, signal) {
+  async function loadSideWindow(target, url, signal, loadTimeoutMs) {
     aborted(signal);
     let timer, onAbort;
     const interrupted = new Promise((_resolve, reject) => {
@@ -466,8 +535,8 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       };
       onAbort = () => stop(signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
-      timer = setTimeout(() => stop(failure("Das getrennte Squarespace-Fenster lädt nicht rechtzeitig.",
-        "SQUARESPACE_LOAD_TIMEOUT", 504)), LOAD_TIMEOUT_MS);
+      timer = setTimeout(() => stop(Object.assign(failure("Das getrennte Squarespace-Fenster lädt nicht rechtzeitig.",
+        "SQUARESPACE_LOAD_TIMEOUT", 504), { stage: "side-window-load" })), loadTimeoutMs);
       timer.unref?.();
     });
     try {
@@ -481,14 +550,16 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
     }
   }
 
-  function runBesideEditor(job, writer, { title, url, changed, ownerUrl = PAGES_URL, preserveOwnerVisibility = false }, perform) {
+  function runBesideEditor(job, writer, { title, url, changed, ownerUrl = PAGES_URL, preserveOwnerVisibility = false,
+    loadTimeoutMs = LOAD_TIMEOUT_MS }, perform) {
     const { signal } = job.controller, owner = job.window;
+    const assetWindow = url === SQUARESPACE_ASSET_LIBRARY_URL;
     const writerFrame = writer.mainFrame;
     const sameEditor = () => !shutdown && !job.closing && job === activeJob && window === owner && isLive(owner)
       && owner.webContents === writer && writerFrame && writer.mainFrame === writerFrame && writer.getURL() === ownerUrl;
     function assertEditor() {
       aborted(signal);
-      if (!sameEditor()) throw changed();
+      if (!sameEditor()) throw changed("owner-editor-changed");
     }
     assertEditor();
     if (job.sideTask) throw failure("Ein Auftrag im getrennten Squarespace-Fenster läuft bereits.", "SQUARESPACE_BUSY");
@@ -498,46 +569,90 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       const contents = target.webContents;
       const onClose = () => job.controller.abort(failure("Das getrennte Squarespace-Fenster wurde geschlossen.",
         "SQUARESPACE_WINDOW_CLOSED"));
-      const onChange = () => job.controller.abort(changed());
+      const onChange = reason => job.controller.abort(changed(reason));
       target.once("closed", onClose);
-      contents.once("render-process-gone", onChange);
-      let boundFrame, result;
+      const onRendererGone = () => onChange("side-renderer-gone");
+      contents.once("render-process-gone", onRendererGone);
+      let boundFrame, result, completed = false, mainDocumentNavigationStarted = false;
+      const onNavigation = (event, _url, isInPlace, isMainFrame) => {
+        if (boundFrame && (event.isMainFrame ?? isMainFrame) && (event.isSameDocument ?? isInPlace) !== true) {
+          mainDocumentNavigationStarted = true;
+        }
+      };
+      if (assetWindow) contents.on("did-start-navigation", onNavigation);
+      function sideBindingIssue() {
+        if (!isLive(target)) return "side-window-not-live";
+        if (contents.session !== writer.session) return "side-session-mismatch";
+        if (!boundFrame) return "side-main-frame-unbound";
+        if (contents.mainFrame !== boundFrame) return "side-main-frame-replaced";
+        if (contents.getURL() !== url) return "side-url-changed";
+        return null;
+      }
       function assertSideWindow() {
         assertEditor();
-        if (!isLive(target) || !boundFrame || contents.mainFrame !== boundFrame || contents.getURL() !== url) throw changed();
+        const issue = sideBindingIssue();
+        if (issue) throw changed(issue);
       }
       try {
-        if (contents.session !== writer.session) throw changed();
-        protectWindow(target, { fixedMainUrl: url, onNavigationBlocked: onChange });
-        await loadSideWindow(target, url, signal);
+        if (contents.session !== writer.session) throw changed("side-session-mismatch");
+        protectWindow(target, { fixedMainUrl: url, onNavigationBlocked: () => onChange("side-navigation-blocked") });
+        try { await loadSideWindow(target, url, signal, loadTimeoutMs); }
+        catch (error) {
+          aborted(signal);
+          if (assetWindow && error?.stage !== "side-window-load") throw changed("side-load-failed");
+          throw error;
+        }
         boundFrame = contents.mainFrame;
         assertSideWindow();
-        const deadline = performance.now() + STATUS_TIMEOUT_MS;
-        let status = await readStatus(target);
-        assertSideWindow();
-        while (status?.status === "connecting" && performance.now() < deadline) {
-          await delay(Math.min(250, deadline - performance.now()), undefined, { signal });
+        // The asset driver already waits for the checked library document and
+        // its upload controls before writing. The page editor probe cannot
+        // reliably establish readiness on this route.
+        if (!assetWindow) {
+          const deadline = performance.now() + STATUS_TIMEOUT_MS;
+          let status = await readStatus(target);
           assertSideWindow();
-          status = await readStatus(target);
-          assertSideWindow();
-        }
-        if (status?.status === "connecting") {
-          throw failure("Die Squarespace-Verwaltung im getrennten Fenster lädt noch. Bitte die Verbindung prüfen.",
-            "SQUARESPACE_LOAD_TIMEOUT", 504);
-        }
-        if (status?.connected !== true || status?.status !== "connected") {
-          throw failure("Das getrennte Fenster hat keine gültige Squarespace-Anmeldung. Bitte die Verbindung prüfen.",
-            "SQUARESPACE_LOGIN_REQUIRED");
+          while (status?.status === "connecting" && performance.now() < deadline) {
+            await delay(Math.min(250, deadline - performance.now()), undefined, { signal });
+            assertSideWindow();
+            status = await readStatus(target);
+            assertSideWindow();
+          }
+          if (status?.status === "connecting") {
+            throw Object.assign(failure("Die Squarespace-Verwaltung im getrennten Fenster lädt noch. Bitte die Verbindung prüfen.",
+              "SQUARESPACE_LOAD_TIMEOUT", 504), { stage: "side-window-session" });
+          }
+          if (status?.connected !== true || status?.status !== "connected") {
+            throw failure("Das getrennte Fenster hat keine gültige Squarespace-Anmeldung. Bitte die Verbindung prüfen.",
+              "SQUARESPACE_LOGIN_REQUIRED");
+          }
         }
         activate(target);
         result = await perform(contents, { signal, assertSideWindow });
         assertSideWindow();
+        completed = true;
       } finally {
         target.removeListener("closed", onClose);
-        contents.removeListener("render-process-gone", onChange);
-        try { await closeWindow(target); }
+        contents.removeListener("render-process-gone", onRendererGone);
+        try {
+          if (!assetWindow) await closeWindow(target);
+          else {
+            const closeIssue = () => sideBindingIssue() || (mainDocumentNavigationStarted ? "side-document-navigation-started"
+              : contents.isLoadingMainFrame?.() ? "side-document-loading" : null);
+            const allowClose = () => completed && result?.fileName && result?.assetId && result?.sourceUrl
+              && !signal.aborted && sameEditor() && !closeIssue();
+            try { await closeAssetWindow(target, contents, allowClose); }
+            catch { /* Keep the operation error and handle a remaining window below. */ }
+            if (isLive(target)) {
+              blockedAssetWindow = target;
+              target.once("closed", () => { if (blockedAssetWindow === target) blockedAssetWindow = null; });
+              if (completed) throw changed(closeIssue() || "side-window-close-blocked");
+            }
+          }
+        }
         finally {
-          if (!signal.aborted && sameEditor()) {
+          if (assetWindow) contents.removeListener("did-start-navigation", onNavigation);
+          if (!signal.aborted && isLive(blockedAssetWindow)) activate(blockedAssetWindow);
+          else if (!signal.aborted && sameEditor()) {
             if (preserveOwnerVisibility && (owner.isVisible?.() === false || owner.isMinimized?.())) focusParent();
             else activate(owner);
           }
@@ -563,28 +678,34 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
   function bindLibraryUpload(job, writer, items, dispatchBinding) {
     const imageKeys = ["id", "assetId", "order", "mimeType", "bytes", "sha256"];
     const approved = items.map(item => Object.fromEntries(imageKeys.map(key => [key, item[key]])));
-    const changed = () => failure("Die Bilddatei, der Artseitenentwurf oder die Squarespace-Inhaltsbibliothek konnten nicht eindeutig bestätigt werden.",
-      "SQUARESPACE_ASSET_UPLOAD_UNCONFIRMED");
+    const changed = assetDiagnostic => createSquarespaceAssetUploadError("bind-library-window", assetDiagnostic,
+      "Die Bilddatei, der Artseitenentwurf oder die Squarespace-Inhaltsbibliothek konnten nicht eindeutig bestätigt werden.");
     let boundPageId;
-    return async ({ pageId, image, fileName, bytes, assertCurrent } = {}) => {
+    return async ({ pageId, image, fileName, bytes, assertCurrent, findOnly = false, beforeSubmit } = {}) => {
       const expected = Number.isSafeInteger(image?.order) && approved[image.order];
       if (!expected || imageKeys.some(key => image[key] !== expected[key])
           || typeof pageId !== "string" || !/^[a-f0-9]{24}$/.test(pageId) || boundPageId && boundPageId !== pageId
           || typeof assertCurrent !== "function" || !Buffer.isBuffer(bytes) || bytes.length !== expected.bytes
-          || bytes.length < 1 || bytes.length > 32 * 1024 * 1024) throw changed();
-      const original = Buffer.from(bytes);
+          || findOnly && (beforeSubmit !== undefined || typeof driver.findLibraryImage !== "function")
+          || beforeSubmit !== undefined && typeof beforeSubmit !== "function"
+          || bytes.length < 1 || bytes.length > 32 * 1024 * 1024) throw changed("approved-image-unbound");
+      const original = findOnly ? null : Buffer.from(bytes);
       return runBesideEditor(job, writer, {
-        title: "Squarespace · Inhaltsbibliothek", url: SQUARESPACE_ASSET_LIBRARY_URL, changed,
+        title: findOnly ? "Squarespace · Hochgeladenes Bild prüfen" : "Squarespace · Inhaltsbibliothek",
+        url: SQUARESPACE_ASSET_LIBRARY_URL, changed,
+        loadTimeoutMs: 30_000,
       }, async (contents, { signal, assertSideWindow }) => {
         const verifyEditor = async () => {
           assertSideWindow();
-          if (await assertCurrent() === false) throw changed();
+          if (await assertCurrent() === false) throw changed("write-authorization-unconfirmed");
           assertSideWindow();
         };
         await verifyEditor();
         boundPageId ??= pageId;
+        if (findOnly) return driver.findLibraryImage(contents, { fileName, signal, assertWritable: verifyEditor });
         return driver.uploadLibraryImage(contents, {
           pageId, image: expected, fileName, bytes: original, dispatchBinding, signal,
+          ...(beforeSubmit && { beforeSubmit }),
           assertWritable: async scope => {
             if (scope?.pageId !== pageId || scope.path !== dispatchBinding.targetPath
                 || scope.usageId !== expected.id || scope.assetId !== expected.assetId) return false;
@@ -596,13 +717,16 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
     };
   }
 
-  async function createUnpublishedPage(plan, options = {}) {
-    const run = pageAuthoringMethod("createUnpublishedPage");
-    const prepare = pageAuthoringMethod("prepareUnpublishedPage");
-    const { beforeWrite, ...driverOptions } = options;
+  async function writeUnpublishedPage(plan, options, continuing) {
+    const method = continuing ? "continueUnpublishedPage" : "createUnpublishedPage";
+    const run = pageAuthoringMethod(method);
+    if (selectPilotInExplorer) validateAuthoringPath(plan?.target?.path);
+    const { beforeWrite, dispatchBinding, beforeContinuation, existingPageId, exactExistingPage = false, ...driverOptions } = options;
+    const assigned = existingPageId !== undefined;
+    const prepare = assigned ? null : pageAuthoringMethod(continuing ? "checkNewTarget" : "prepareUnpublishedPage");
     const expectedDispatch = { planHash: plan?.planHash, targetPath: plan?.target?.path };
     const planObservationId = plan?.target?.observationId;
-    let targetObservation, preparationStarted, originalPlanFingerprint, contentSteps;
+    let targetObservation, preparationStarted, originalPlanFingerprint, contentSteps, galleryItems;
     function currentTarget(observation) {
       try {
         const now = Date.now(), target = validateCmsTargetObservation(observation, expectedDispatch.targetPath, now);
@@ -612,7 +736,7 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       throw failure("Die freie Zieladresse und ihr Websitebereich konnten für diesen Auftrag nicht erneut bestätigt werden.", "SQUARESPACE_TARGET_NOT_CONFIRMED");
     }
     return runJob(plan, driverOptions, () => {
-      validateNewPagePath(plan?.target?.path);
+      validateAuthoringPath(plan?.target?.path);
       if (plan.target.path !== plan.structure?.path) {
         throw failure("Ziel und Struktur müssen dieselbe lokale FN-Artseite bezeichnen.", "SQUARESPACE_INVALID_PAGE", 400);
       }
@@ -624,20 +748,27 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       if (plan.target.path !== expectedDispatch.targetPath || plan.planHash !== expectedDispatch.planHash || planFingerprint !== originalPlanFingerprint) {
         throw failure("Der Seitenauftrag wurde während der Vorbereitung geändert.", "SQUARESPACE_CMS_DISPATCH_CHANGED");
       }
-      if (["dispatchBinding", "contentSteps", "checkTargetAvailable", "uploadLibraryImage"].some(key => Object.hasOwn(driverOptions, key))
-          || typeof beforeWrite !== "function") {
+      if (["contentSteps", "checkTargetAvailable", "uploadLibraryImage"].some(key => Object.hasOwn(driverOptions, key))
+          || assigned && (!continuing || typeof existingPageId !== "string" || !/^[a-f0-9]{24}$/.test(existingPageId))
+          || exactExistingPage && !assigned
+          || (continuing ? typeof beforeContinuation !== "function" || Object.hasOwn(options, "beforeWrite")
+            : typeof beforeWrite !== "function" || ["dispatchBinding", "beforeContinuation"].some(key => Object.hasOwn(options, key)))) {
         throw failure("Die Seitenanlage benötigt ausschließlich den bestätigten internen Journalstart.", "SQUARESPACE_CMS_DISPATCH_REQUIRED");
       }
-      contentSteps ??= createCmsContentSteps(plan);
-      const galleryItems = plan.structure.slots[contentSteps.find(step => step.kind === "gallery").slotIndex].items;
-      if (galleryItems.length && typeof driver.uploadLibraryImage !== "function") {
-        throw failure("Die Squarespace-Inhaltsbibliothek ist für diesen Artseitenentwurf noch nicht verfügbar.",
-          "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE");
+      if (continuing) validateCmsDispatchBinding(dispatchBinding, expectedDispatch);
+      if (!contentSteps) {
+        contentSteps = createCmsContentSteps(plan);
+        galleryItems = plan.structure.slots[contentSteps.find(step => step.kind === "gallery").slotIndex].items;
+        if (galleryItems.length && typeof driver.uploadLibraryImage !== "function") {
+          throw failure("Die Squarespace-Inhaltsbibliothek ist für diesen Artseitenentwurf noch nicht verfügbar.",
+            "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE");
+        }
+        assertSquarespaceLibraryGalleryFits(galleryItems, plan);
       }
       if (targetObservation) currentTarget(targetObservation);
     }, (contents, input, runOptions) => {
       const job = activeJob;
-      const usedObservations = new Set([planObservationId, targetObservation.observationId]);
+      const usedObservations = new Set([planObservationId, targetObservation?.observationId]);
       async function checkTargetAvailable(path) {
         if (path !== expectedDispatch.targetPath) {
           throw failure("Die getrennte Adressprüfung gehört zu einem anderen Seitenauftrag.", "SQUARESPACE_TARGET_NOT_CONFIRMED");
@@ -650,14 +781,20 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
         usedObservations.add(observation.observationId);
         return observation;
       }
-      const galleryItems = input.structure.slots[contentSteps.find(step => step.kind === "gallery").slotIndex].items;
-      const uploadLibraryImage = galleryItems.length
-        ? bindLibraryUpload(job, contents, galleryItems, Object.freeze(runOptions.dispatchBinding)) : undefined;
-      return run.call(driver, contents, input, { ...runOptions, contentSteps, checkTargetAvailable,
+      const boundDispatch = Object.freeze(continuing ? validateCmsDispatchBinding(dispatchBinding, expectedDispatch) : runOptions.dispatchBinding);
+      const uploadLibraryImage = galleryItems.length ? bindLibraryUpload(job, contents, galleryItems, boundDispatch) : undefined;
+      return run.call(driver, contents, input, { ...runOptions, dispatchBinding: boundDispatch, contentSteps, checkTargetAvailable,
+        ...(assigned && { existingPageId }), ...(exactExistingPage && { exactExistingPage: true }),
+        ...(continuing && { beforeContinuation }),
         ...(uploadLibraryImage && { uploadLibraryImage }) });
     },
-    beforeWrite, value => validateCmsDispatchBinding(value, expectedDispatch), async (contents, input, prepareOptions) => {
+    beforeWrite, continuing ? undefined : value => validateCmsDispatchBinding(value, expectedDispatch), async (contents, input, prepareOptions) => {
       preparationStarted = Date.now();
+      if (assigned) return;
+      if (continuing) {
+        targetObservation = currentTarget(await prepare.call(driver, contents, expectedDispatch.targetPath, prepareOptions));
+        return;
+      }
       const readiness = await prepare.call(driver, contents, input, { ...prepareOptions, contentSteps });
       const keys = ["ready", "planHash", "targetPath"];
       const descriptors = readiness && typeof readiness === "object" && !isProxy(readiness)
@@ -671,9 +808,96 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       targetObservation = currentTarget(target?.enumerable ? target.value : undefined);
     });
   }
+  const createUnpublishedPage = (plan, options = {}) => writeUnpublishedPage(plan, options, false);
+  const continueUnpublishedPage = (plan, options = {}) => writeUnpublishedPage(plan, options, true);
+
+  function runExistingText(method, plan, options) {
+    const run = pageAuthoringMethod(method);
+    const changed = () => failure("Der freigegebene Auftrag für die bestehende Squarespace-Seite ist nicht eindeutig.",
+      "SQUARESPACE_EXISTING_TEXT_TARGET_CHANGED");
+    const { target, operations } = plan ?? {};
+    let path;
+    try {
+      if (normalizeWebsitePageUrl(target?.url) === target.url) path = cmsTargetPath(new URL(target.url).pathname);
+    } catch { /* Checked with the plan below. */ }
+    if (!path || plan.schemaVersion !== 1 || plan.applicable !== true || !/^[a-f0-9]{24}$/.test(target.collectionId)
+        || !/^[a-f0-9]{64}$/.test(target.fingerprint) || !Array.isArray(operations) || !operations.length
+        || plan.planFingerprint !== fingerprint({ schemaVersion: 1, target, operations })) throw changed();
+    const original = fingerprint(plan);
+    function validate() {
+      validateAuthoringPath(path);
+      if (fingerprint(plan) !== original) throw changed();
+    }
+    const verifyScope = scope => scope?.pageId === target.collectionId && scope.path === path && scope.planFingerprint === plan.planFingerprint
+      && fingerprint(scope.blockIds ?? null) === fingerprint(operations.map(operation => operation.blockId));
+    const writing = method === "updateExistingText";
+    if (writing && [options.beforeWrite, options.beforeSave].some(value => typeof value !== "function")) throw changed();
+    return runJob(plan, options, validate, (contents, input, jobOptions) => {
+      const bound = hook => async scope => {
+        aborted(jobOptions.signal);
+        validate();
+        if (!verifyScope(scope) || await hook(scope) !== true) throw changed();
+        aborted(jobOptions.signal);
+        validate();
+        return true;
+      };
+      return run.call(driver, contents, input, {
+        pageTitle: options.pageTitle, signal: jobOptions.signal,
+        ...(writing ? { beforeWrite: bound(options.beforeWrite), beforeSave: bound(options.beforeSave),
+          ...(typeof options.assertWritable === "function" && { assertWritable: bound(options.assertWritable) }) }
+          : { phase: options.phase }),
+      });
+    });
+  }
+  const updateExistingText = (plan, options = {}) => runExistingText("updateExistingText", plan, options);
+  const recheckExistingText = (plan, options = {}) => runExistingText("recheckExistingText", plan, options);
+
+  async function probeExistingGallery(target, { pageTitle, signal } = {}) {
+    const run = pageAuthoringMethod("probeExistingGallery");
+    const changed = () => failure("Die Galerieprüfung benötigt dieselbe veröffentlichte FN-Artseite.", "SQUARESPACE_EXISTING_GALLERY_CHANGED");
+    let path;
+    try {
+      if (normalizeWebsitePageUrl(target?.url) === target.url) path = cmsTargetPath(new URL(target.url).pathname);
+    } catch { /* Invalid targets never open the editor. */ }
+    if (!path || !/^[a-f0-9]{24}$/u.test(target.collectionId) || !/^[a-f0-9]{24}$/u.test(target.nativeGallery?.sectionId ?? "")) throw changed();
+    const original = fingerprint(target);
+    return runJob(target, { pageTitle, signal }, () => {
+      validateAuthoringPath(path);
+      if (fingerprint(target) !== original) throw changed();
+    }, run, undefined, undefined, undefined, { keepOwnerVisibleOnError: true });
+  }
+
+  async function runExistingGalleryChange(method, validatePlan, input, { pageTitle, signal, beforeWrite, assertWritable,
+    readMedia, rememberUpload } = {}) {
+    const run = pageAuthoringMethod(method), plan = validatePlan(input), appending = method === "appendExistingGallery";
+    const changed = () => failure("Die Galerieänderung passt nicht zum bestätigten Auftrag.", "SQUARESPACE_EXISTING_GALLERY_CHANGED");
+    if (typeof beforeWrite !== "function" || typeof assertWritable !== "function"
+      || appending && (typeof rememberUpload !== "function" || typeof readMedia !== "function")) throw changed();
+    const path = new URL(plan.target.url).pathname, original = plan.planFingerprint;
+    const scope = { pageId: plan.target.collectionId, path, sectionId: plan.target.nativeGallery.sectionId, planFingerprint: original };
+    function validate() {
+      validateAuthoringPath(path);
+      if (validatePlan(plan).planFingerprint !== original) throw changed();
+    }
+    return runJob(plan, { pageTitle, signal }, validate, (contents, current, options) => {
+      const bound = hook => async (observed, ...args) => {
+        aborted(options.signal);
+        validate();
+        if (fingerprint(observed) !== fingerprint(scope) || await hook(scope, ...args) !== true) throw changed();
+        aborted(options.signal);
+        validate();
+        return true;
+      };
+      return run.call(driver, contents, current, { ...options, beforeWrite: bound(beforeWrite), assertWritable: bound(assertWritable),
+        ...(appending && { readMedia, rememberUpload: bound(rememberUpload) }) });
+    }, undefined, undefined, undefined, { keepOwnerVisibleOnError: true });
+  }
+  const reorderExistingGallery = (input, options) => runExistingGalleryChange("reorderExistingGallery", validateWebsiteGalleryReorderPlan, input, options);
+  const appendExistingGallery = (input, options) => runExistingGalleryChange("appendExistingGallery", validateWebsiteGalleryAppendPlan, input, options);
 
   async function recheckUnpublishedPage(plan, { saveBinding, assertCurrent, signal } = {}) {
     const run = pageAuthoringMethod("recheckUnpublishedPage");
+    if (selectPilotInExplorer || pilotPath !== null) validateAuthoringPath(plan?.target?.path);
     if (typeof assertCurrent !== "function") throw failure("Die Rückprüfung benötigt den bestätigten persönlichen Speicherversuch.",
       "SQUARESPACE_CMS_DISPATCH_REQUIRED");
     const descriptors = saveBinding && typeof saveBinding === "object" && !isProxy(saveBinding)
@@ -684,6 +908,7 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
       "SQUARESPACE_PAGE_RECHECK_UNCONFIRMED");
     function validate() {
       if (fingerprint(plan) !== originalPlan) throw changed();
+      if (selectPilotInExplorer || pilotPath !== null) validateAuthoringPath(binding.path);
     }
     return runJob(plan, { signal }, validate, (contents, input) => {
       const ownerUrl = contents.getURL();
@@ -715,12 +940,20 @@ export function createSquarespaceBrowserAdapter({ BrowserWindow, parentWindow = 
         job.controller.abort(error);
         await job.done;
       }
+      if (isLive(blockedAssetWindow) && !await closeWindow(blockedAssetWindow, ASSET_WINDOW_CLOSE_TIMEOUT_MS)) return;
       await closeWindow(window);
     })();
     return closePromise;
   }
 
   return Object.defineProperty({ connect, snapshot, transfer, checkNewTarget, createUnpublishedPage, close,
-    ...(typeof driver.recheckUnpublishedPage === "function" && { recheckUnpublishedPage }) },
-    "pageAuthoringAvailable", { value: pageAuthoringAvailable, enumerable: true });
+    ...(selectPilotInExplorer && supportsPageAuthoring && { pilotStatus, selectPilot }),
+    ...(typeof driver.continueUnpublishedPage === "function" && { continueUnpublishedPage }),
+    ...(typeof driver.recheckUnpublishedPage === "function" && { recheckUnpublishedPage }),
+    ...(typeof driver.probeExistingGallery === "function" && { probeExistingGallery }),
+    ...(typeof driver.reorderExistingGallery === "function" && { reorderExistingGallery }),
+    ...(typeof driver.appendExistingGallery === "function" && { appendExistingGallery }),
+    ...(typeof driver.updateExistingText === "function" && typeof driver.recheckExistingText === "function"
+      && { updateExistingText, recheckExistingText }) },
+    "pageAuthoringAvailable", { get: () => supportsPageAuthoring && (!selectPilotInExplorer || pilotPath !== null), enumerable: true });
 }

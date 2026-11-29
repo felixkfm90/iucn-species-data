@@ -73,7 +73,10 @@ test("workspace scope binds person and project; revision additionally binds role
   let current = state(); const objects = [cached()]; let reads = 0;
   const workspace = createSpeciesWorkspace({ withClient: (operation) => operation({ listObjects: async () => { reads++; return objects; } }, current) });
   const initial = await workspace.revision();
-  current.status.user.role = "reader"; current.permissions.canEdit = false; current.permissions.canCreate = false; current.permissions.canApprove = false;
+  assert.deepEqual((await workspace.read()).workspace.user, { role: "admin", version: 1 });
+  current.status.user.role = "reader"; current.status.user.version = 2;
+  current.permissions.canEdit = false; current.permissions.canCreate = false; current.permissions.canApprove = false;
+  assert.deepEqual((await workspace.read()).workspace.user, { role: "reader", version: 2 });
   const reader = await workspace.revision(); assert.notEqual(reader.revision, initial.revision); assert.equal(reader.sourceScope, initial.sourceScope);
   current.status.connection = "offline"; const offline = await workspace.revision(); assert.notEqual(offline.revision, reader.revision);
   current.status.user.id = "second-user"; const person = await workspace.revision(); assert.notEqual(person.sourceScope, offline.sourceScope);

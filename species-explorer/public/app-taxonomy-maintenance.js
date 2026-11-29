@@ -194,8 +194,7 @@
         : null;
     }
 
-    async function refresh() {
-      const result = await readStatus("/api/taxonomy/status");
+    function applyStatusRead(result) {
       if (!result.isCurrent()) return;
       if (!result.error && result.value) {
         statusReadFailures = 0;
@@ -203,6 +202,7 @@
         return;
       }
       const error = result.error || new Error("Kein gültiger Taxonomiestatus verfügbar.");
+      result.error = error;
       (state.taxonomyStatusReadErrors ||= {}).reference = error.message;
       elements.taxonomyMaintenanceSummary.textContent = "Taxonomiestatus nicht aktuell";
       elements.taxonomyMaintenanceDetail.textContent = "Letzter bestätigter Stand; aktuell nicht bestätigt. " + error.message;
@@ -213,6 +213,10 @@
       const delay = statusRetryDelays[Math.min(statusReadFailures++, statusRetryDelays.length - 1)];
       pollTimer = active || statusReadFailures <= statusRetryDelays.length
         ? global.setTimeout(refresh, delay) : null;
+    }
+
+    async function refresh() {
+      applyStatusRead(await readStatus("/api/taxonomy/status"));
     }
 
     async function beginUpdate(options = {}) {
@@ -346,6 +350,7 @@
         (event) => void decideProjectConflict(event),
       );
       state.refreshTaxonomyMaintenanceStatus = refresh;
+      state.applyTaxonomyMaintenanceStatusRead = applyStatusRead;
       startupOfferEnabled = true;
       void refresh();
     }

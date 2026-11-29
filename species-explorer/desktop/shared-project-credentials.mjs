@@ -15,9 +15,9 @@ const unsafe = () => failure("credential_unsafe_path", "Die geschützte Anmeldea
 const invalid = () => failure("credential_invalid_value", "Die Anmeldedaten haben kein gültiges Speicherformat.");
 const hash = value => createHash("sha256").update(value).digest("hex");
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino;
-function keyHash(key) {
+function keyHash(key, namespace) {
   if (typeof key !== "string" || !key.trim() || Buffer.byteLength(key) > 2048 || /[\u0000-\u001f]/.test(key)) throw invalid();
-  return hash(key);
+  return hash(namespace ? `${namespace}\0${key}` : key);
 }
 function plainObject(value) {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -51,6 +51,19 @@ function copyCredentials(input) {
 
 /** Inject Electron safeStorage after app.whenReady; use a dedicated directory below app.getPath('userData'). */
 export function createSharedProjectCredentialStore({ directory, safeStorage } = {}) {
+  return { supportsDesktopRenewal: process.platform === "win32",
+    ...createProtectedStore({ directory, safeStorage }, { field: "credentials", copyValue: copyCredentials }) };
+}
+
+/** Separate, OS-protected namespace for assignment proofs that outlive an account session. */
+export function createLightroomRecoveryStore({ directory, safeStorage } = {}) {
+  return createProtectedStore({ directory, safeStorage }, { field: "recoveryProof", namespace: "fn-lightroom-recovery", copyValue(proof) {
+    if (typeof proof !== "string" || !/^[a-f0-9]{64}$/u.test(proof)) throw invalid();
+    return proof;
+  } });
+}
+
+function createProtectedStore({ directory, safeStorage }, { field, namespace, copyValue }) {
   if (typeof directory !== "string" || directory.length > 4096 || /[\u0000-\u001f]/.test(directory) || !path.isAbsolute(directory)
       || /^[\\/]{2}/.test(directory) || path.resolve(directory) === path.parse(path.resolve(directory)).root) throw unsafe();
   const root = path.resolve(directory);
@@ -162,7 +175,7 @@ export function createSharedProjectCredentialStore({ directory, safeStorage } = 
   }
   return {
     async get(key) {
-      const digest = keyHash(key);
+      const digest = keyHash(key, namespace);
       return run(async () => {
         await encryptionAvailable();
         const identity = await checkedDirectory();
@@ -175,19 +188,20 @@ export function createSharedProjectCredentialStore({ directory, safeStorage } = 
         if (!decrypted || typeof decrypted.result !== "string" || Buffer.byteLength(decrypted.result) > MAX_PLAINTEXT || typeof decrypted.shouldReEncrypt !== "boolean") throw invalid();
         let payload;
         try { payload = JSON.parse(decrypted.result); } catch { throw invalid(); }
-        if (!plainObject(payload) || Object.keys(payload).sort().join(",") !== "credentials,keyHash,schemaVersion"
+        if (!plainObject(payload) || Object.keys(payload).length !== 3
+            || !["schemaVersion", "keyHash", field].every(name => Object.hasOwn(payload, name))
             || payload.schemaVersion !== 1 || payload.keyHash !== digest) throw invalid();
-        const value = copyCredentials(payload.credentials);
+        const value = copyValue(payload[field]);
         if (decrypted.shouldReEncrypt) await writeCiphertext(digest, await encrypt(decrypted.result));
         return value;
       });
     },
     async set(key, input) {
-      const digest = keyHash(key);
+      const digest = keyHash(key, namespace);
       let value;
-      try { value = copyCredentials(input); }
+      try { value = copyValue(input); }
       catch { throw invalid(); }
-      const plaintext = JSON.stringify({ schemaVersion: 1, keyHash: digest, credentials: value });
+      const plaintext = JSON.stringify({ schemaVersion: 1, keyHash: digest, [field]: value });
       if (Buffer.byteLength(plaintext) > MAX_PLAINTEXT) throw invalid();
       return run(async () => {
         await encryptionAvailable();
@@ -196,7 +210,7 @@ export function createSharedProjectCredentialStore({ directory, safeStorage } = 
       });
     },
     async delete(key) {
-      const digest = keyHash(key);
+      const digest = keyHash(key, namespace);
       return run(async () => {
         // Deletion needs no decryption and remains possible when an OS key is unavailable.
         const identity = await checkedDirectory();

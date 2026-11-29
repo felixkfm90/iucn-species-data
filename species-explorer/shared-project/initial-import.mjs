@@ -4,9 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { buildCatalog } from "./catalog.mjs";
 import { canonicalJson, objectJson } from "./security.mjs";
-import { validateSpeciesRecord, sharedSpeciesScientificIdentity as scientificIdentity } from "./species-record.mjs";
+import { validateSpeciesRecord, sharedSpeciesCollisionKeys, sharedSpeciesScientificIdentity as scientificIdentity } from "./species-record.mjs";
 import { validateWorkingImportEvidence } from "../species-content/working-import-source.mjs";
 import { workingEditorialProvenance } from "../species-content/working-editorial-catalog.mjs";
+import { compareSpeciesWorkingRecords } from "../species-content/working-comparison.mjs";
 import { assertImportItemIntegrity } from "./initial-import-integrity.mjs";
 import { NORMAL_MEDIA_SLOTS } from "./normal-media.mjs";
 import { check, ProjectError } from "./errors.mjs";
@@ -44,9 +45,26 @@ function checkSchema(db, version) {
   check(db.prepare("PRAGMA quick_check").all().every((row) => row.quick_check === "ok") && db.prepare("PRAGMA foreign_key_check").all().length === 0,
     409, "unsupported_schema", "Das vorhandene Importjournal ist nicht konsistent und bleibt erhalten.");
 }
+
+function comparisonBinding(state, { allowPending = false } = {}) {
+  const { status } = state;
+  check(status?.connection === "online" && status.user?.role === "admin" && !status.readOnlySession
+    && status.baseUrl && status.projectId && status.user.id && state.permissions?.canManageUsers === true,
+  403, "comparison_admin_required", "Der Bestandsvergleich benötigt eine volle Online-Anmeldung als Admin.");
+  check(!state.busy && Array.isArray(state.objects) && [state.queuedChanges, state.conflictCount].every(count => Number.isSafeInteger(count) && count >= 0),
+    409, "comparison_busy", "Der aktuelle Projektstand wird noch geprüft. Bitte den Vergleich danach erneut öffnen.");
+  check(allowPending || state.queuedChanges === 0 && state.conflictCount === 0,
+    409, "comparison_pending_work", "Bitte wartende Projektänderungen und Konflikte vor der Übernahme abschließen.");
+  return JSON.stringify([status.baseUrl, status.projectId, status.user.id, status.user.version]);
+}
+
+function comparisonRevision(state) {
+  return JSON.stringify([state.queuedChanges, state.conflictCount, state.status.otherProjectPending ?? 0, state.objects.filter(({ kind }) => kind === "species")
+    .map(({ id, revision, localPending, localConflict }) => [id, revision, Boolean(localPending), Boolean(localConflict)]).sort()]);
+}
 /** Explicit source-bound import. No automatic execution, source discovery or external publication. */
 export function createInitialProjectImport({ service, filename, localStorageConfirmed = false, readCatalog,
-  expectedSha256, expectedSpeciesCount, sourceAdapter = null, clock = Date.now } = {}) {
+  expectedSha256, expectedSpeciesCount, sourceAdapter = null, readTransitionStatus, clock = Date.now } = {}) {
   const workingSource = sourceAdapter !== null, sourceKind = workingSource ? workingKind : publicKind;
   check(service && ["refresh", "create", "approve"].every((key) => typeof service[key] === "function")
     && (workingSource ? sourceAdapter.kind === workingKind && sourceAdapter.version === 1 && typeof sourceAdapter.read === "function" && typeof sourceAdapter.verifySpecies === "function"
@@ -89,6 +107,7 @@ export function createInitialProjectImport({ service, filename, localStorageConf
   const owner = randomUUID();
   const mediaAbort = new AbortController();
   let mediaRun = null;
+  let comparisonReview = null;
   let running = false, runningPromise = null, preparing = false, preparationPromise = null, closing = false, closed = false, lastClosedStatus = null;
   const now = () => new Date(clock()).toISOString();
   function open() { check(!closed && !closing, 409, "import_closed", "Das Importjournal wird geschlossen."); }
@@ -156,6 +175,174 @@ export function createInitialProjectImport({ service, filename, localStorageConf
       409, "species_record_server_required", "Die Unterstützung vollständiger Artdatensätze und die aktuelle Administration müssen am Projektdienst bestätigt sein.");
     }
     return { state, capabilities, objects: new Map(state.objects.filter((item) => item.kind === "species").map((item) => [item.id, item])) };
+  }
+  async function compareWork() {
+    check(workingSource && typeof service.comparisonSnapshot === "function" && typeof sourceAdapter.readForComparison === "function",
+      503, "comparison_source_unavailable", "Der Vergleich ist auf diesem Gerät noch nicht verfügbar.");
+    const readBinding = state => comparisonBinding(state, { allowPending: true });
+    const binding = readBinding(await service.comparisonSnapshot());
+    const observed = await service.comparisonSnapshot({ refresh: true });
+    check(readBinding(observed) === binding, 409, "comparison_project_changed", "Projekt oder Anmeldung wurde beim Vergleich gewechselt.");
+    const revision = comparisonRevision(observed);
+    const [local, transitionWork] = await Promise.all([
+      Promise.resolve().then(() => sourceAdapter.readForComparison()).catch(error => {
+        if (["working_source_incomplete", "working_source_unavailable", "local_working_sources_unavailable"].includes(error?.code)) return null;
+        throw error;
+      }),
+      readTransitionStatus?.(),
+    ]);
+    const pending = observed.queuedChanges > 0 || observed.conflictCount > 0;
+    const exactLocalSource = local !== null && !pending && typeof sourceAdapter.readSpeciesForAdoption === "function";
+    const mediaReplacement = exactLocalSource && service.speciesEnrichment && typeof service.capabilities === "function"
+      && (await service.capabilities()).speciesLocalMediaReplacement === 1;
+    open();
+    const current = await service.comparisonSnapshot();
+    check(readBinding(current) === binding && comparisonRevision(current) === revision,
+      409, "comparison_project_changed", "Der geladene Projektstand wurde beim Vergleich geändert. Bitte erneut prüfen.");
+    const otherProjectQueued = current.status.otherProjectPending ?? 0;
+    const work = { ...(pending && { projectWork: { queued: current.queuedChanges, conflicts: current.conflictCount } }),
+      ...(otherProjectQueued > 0 && { otherProjectQueued }),
+      ...(transitionWork && { transitionWork }) };
+    if (local === null) return { localComparisonIncomplete: true, ...work };
+    const result = compareSpeciesWorkingRecords(local.species, observed.objects, {
+      offerManualReview: exactLocalSource && Boolean(service.speciesEditor),
+      offerMediaReview: exactLocalSource && Boolean(service.speciesEnrichment),
+      offerMediaReplacement: Boolean(mediaReplacement),
+    });
+    if (exactLocalSource && current.permissions.canCreate === true) {
+      for (const row of result.differences) if (row.category === "localOnly") row.newDraftReview = true;
+    }
+    return { ...result, ...work };
+  }
+  async function inspectComparisonReview({ id, localId, revision, mediaGroup, replaceExisting }) {
+    check(workingSource && typeof sourceAdapter.readSpeciesForAdoption === "function" && service.speciesEditor,
+      503, "comparison_source_unavailable", "Die gezielte Übernahme ist auf diesem Gerät nicht verfügbar.");
+    const binding = comparisonBinding(await service.snapshot()), observed = await service.refresh();
+    check(comparisonBinding(observed) === binding, 409, "comparison_project_changed", "Projekt oder Anmeldung wurde gewechselt.");
+    const shared = observed.objects.find(object => object.kind === "species" && object.id === id);
+    check(shared?.revision === revision, 409, "comparison_species_changed",
+      "Die gemeinsame Art wurde inzwischen geändert. Bitte die Bestände erneut vergleichen.");
+    const { record: local } = await sourceAdapter.readSpeciesForAdoption(localId);
+    const comparison = compareSpeciesWorkingRecords([local], observed.objects, {
+      offerManualReview: !mediaGroup, offerMediaReview: Boolean(mediaGroup), offerMediaReplacement: replaceExisting === true,
+    });
+    const match = comparison.differences.find(row => row.id === id && (row.localId ?? row.id) === localId);
+    const data = mediaGroup ? match?.mediaReview : match?.manualReview;
+    const group = data?.groups?.find(({ key, replacesExisting }) => key === mediaGroup && Boolean(replacesExisting) === Boolean(replaceExisting));
+    check(data?.revision === revision && (!mediaGroup || group), 409, "comparison_manual_review_unavailable",
+      "Die Art oder ihre ausgewählten Abweichungen konnten nicht mehr eindeutig zugeordnet werden. Bitte erneut vergleichen.");
+    open();
+    const current = await service.speciesEditor.get(id);
+    check(current.revision === revision && !current.localPending && !current.localConflict
+      && comparisonBinding(await service.snapshot()) === binding, 409, "comparison_species_changed",
+    "Die gemeinsame Art oder Projektanmeldung wurde inzwischen geändert. Bitte die Bestände erneut vergleichen.");
+    return { binding, localHash: dataHash(mediaGroup ? local : local.input), current, fields: data.fields, group };
+  }
+  async function inspectNewLocalDraft(id) {
+    check(workingSource && typeof sourceAdapter.readSpeciesForAdoption === "function", 503,
+      "comparison_source_unavailable", "Die gezielte Übernahme ist auf diesem Gerät nicht verfügbar.");
+    const scope = comparisonBinding(await service.snapshot()), { objects, state } = await inspect();
+    check(comparisonBinding(state) === scope && state.permissions.canCreate === true, 403,
+      "comparison_project_changed", "Die aktuelle Projektanmeldung erlaubt diese Artübernahme nicht.");
+    const { record: local } = await sourceAdapter.readSpeciesForAdoption(id);
+    const record = validateSpeciesRecord(local, id);
+    check(record.schemaVersion === 1 && record.id === id, 409, "comparison_local_creation_invalid", "Der lokale Datensatz passt nicht zur gewählten Art.");
+    const target = sharedSpeciesCollisionKeys(record);
+    for (const object of objects.values()) {
+      const existing = sharedSpeciesCollisionKeys({ ...object.data, id: object.id });
+      check(!existing.slugs.some(slug => target.slugs.includes(slug)) && existing.scientific !== target.scientific
+        && (!existing.german || existing.german !== target.german) && (!existing.asset || existing.asset !== target.asset), 409,
+      "comparison_local_creation_exists", "Im gemeinsamen Projekt ist diese Art, ihr Name oder ihr Medienordner schon gebunden.");
+    }
+    open();
+    const current = await service.snapshot();
+    check(comparisonBinding(current) === scope && comparisonRevision(current) === comparisonRevision(state), 409,
+      "comparison_project_changed", "Der gemeinsame Stand wurde beim Prüfen geändert. Bitte erneut vergleichen.");
+    const normalFiles = NORMAL_MEDIA_SLOTS.filter(slot => record.assets.files[slot]?.bytes > 0);
+    return { scope, localHash: dataHash(record), record, normalFiles, status: current.status };
+  }
+  async function createLocalDraft(review) {
+    const { scope, localHash, record, normalFiles, status } = await inspectNewLocalDraft(review.id);
+    check(scope === review.binding && localHash === review.localHash, 409, "comparison_manual_values_changed",
+      "Der lokale Datensatz oder die Projektanmeldung wurde geändert. Bitte erneut vergleichen.");
+    const requiredBinding = { baseUrl: status.baseUrl, projectId: status.projectId, userId: status.user.id };
+    const matches = value => Boolean(value?.id === record.id && value.revision && value.ordinal === 1
+      && value.authorId === status.user.id && !value.approvedRevision && !value.localPending && dataHash(value.data) === localHash);
+    comparisonReview = null; // Any retry must begin with a new comparison and fresh server read.
+    let recovered = false, object;
+    try {
+      object = await service.create({ kind: "species", id: record.id, data: record, requireAdmin: true, requiredBinding });
+    } catch (failure) {
+      const current = await service.refresh().catch(() => null);
+      if (current && comparisonBinding(current) === scope) object = current.objects.find(entry => entry.kind === "species" && entry.id === record.id);
+      if (!matches(object)) throw failure;
+      recovered = true;
+    }
+    check(matches(object), 502, "comparison_local_creation_unconfirmed",
+      "Die Anlage wurde nicht eindeutig bestätigt. Bitte den gemeinsamen Stand lesen, bevor erneut geprüft wird.");
+    return { created: true, recovered, normalFiles: normalFiles.length, externalPublication: "not-performed" };
+  }
+  async function previewComparisonWork(input) {
+    comparisonReview = null;
+    const { id, localId, revision, selected, mediaGroup, replaceExisting } = input ?? {};
+    const validId = value => typeof value === "string" && value.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+    if (input?.newDraft === true) {
+      check(validId(id) && id === localId && Object.keys(input).length === 3, 400,
+        "comparison_manual_selection", "Bitte genau eine beim Vergleich gefundene lokale Art auswählen.");
+      const { scope, localHash, record, normalFiles } = await inspectNewLocalDraft(id);
+      const confirmation = randomUUID();
+      comparisonReview = { confirmation, binding: scope, localHash, id, newDraft: true, expiresAt: clock() + 15 * 60 * 1000 };
+      return { confirmation, newDraft: { germanName: record.input.german, scientificName: `${record.input.genus} ${record.input.species}`,
+        normalFiles: normalFiles.length } };
+    }
+    const validFields = Array.isArray(selected) && selected.length >= 1 && selected.length <= 4 && new Set(selected).size === selected.length
+      && selected.every(key => typeof key === "string");
+    const validMedia = selected === undefined && ["portrait", "map", "sound"].includes(mediaGroup) && Boolean(service.speciesEnrichment)
+      && (replaceExisting === undefined || replaceExisting === true);
+    check(validId(id) && validId(localId) && typeof revision === "string" && /^[a-f0-9-]{36}$/.test(revision)
+      && (validMedia || mediaGroup === undefined && replaceExisting === undefined && validFields), 400, "comparison_manual_selection",
+    "Bitte die gewünschte Art und die zu übernehmenden Angaben auswählen.");
+    const { binding, localHash, current, fields, group } = await inspectComparisonReview({ id, localId, revision, mediaGroup, replaceExisting });
+    const base = { confirmation: randomUUID(), binding, localHash, editRevision: current.editRevision, id, localId, revision };
+    if (group) {
+      const prepared = await service.speciesEnrichment.prepareLocal(id, { sourceScope: current.sourceScope,
+        expectedRevision: revision, expectedEditRevision: current.editRevision, mediaGroup, expectedLocalSourceHash: localHash,
+        ...(replaceExisting && { replaceExisting }) });
+      check(prepared?.complete && prepared.candidateId && prepared.targetDataHash, 409, "comparison_media_prepare_failed",
+        "Die ausgewählten lokalen Dateien konnten nicht eindeutig vorbereitet werden.");
+      const { candidateId, targetDataHash } = prepared;
+      comparisonReview = { ...base, mediaGroup, replaceExisting, expiresAt: clock() + 15 * 60 * 1000, candidateId, targetDataHash };
+      return { confirmation: base.confirmation, media: group, changes: prepared.changes };
+    }
+    const chosen = fields.filter(({ key }) => selected.includes(key));
+    check(chosen.length === selected.length, 409, "comparison_manual_selection",
+      "Mindestens ein ausgewählter Wert hat sich geändert. Bitte die Bestände erneut vergleichen.");
+    const values = { germanName: current.germanName, englishName: current.englishName, scientificName: current.scientificName,
+      ...current.manual, ...Object.fromEntries(chosen.map(({ key, local }) => [key, local])) };
+    const review = await service.speciesEditor.preview(id, { mode: "manual", sourceScope: current.sourceScope,
+      expectedEditRevision: current.editRevision, values });
+    check(review.changes.length === chosen.length && chosen.every(({ key, local }) =>
+      review.changes.some(change => change.key === key && change.after === local)), 409, "comparison_manual_values_changed",
+    "Mindestens ein lokaler Wert passt nicht in das aktuelle Eingabeformat. Bitte den Wert im Arteditor prüfen.");
+    comparisonReview = { ...base, expiresAt: Date.parse(review.expiresAt), token: review.token };
+    return { confirmation: base.confirmation, changes: review.changes, expiresAt: review.expiresAt };
+  }
+  async function stageComparisonWork(input) {
+    const review = comparisonReview;
+    check(review && input?.confirmed === true && input.confirmation === review.confirmation && review.expiresAt > clock(),
+      409, "comparison_manual_review_required", "Bitte die ausgewählten Werte erneut prüfen und ausdrücklich bestätigen.");
+    if (review.newDraft) return createLocalDraft(review);
+    const { binding, localHash, current } = await inspectComparisonReview(review);
+    check(binding === review.binding && localHash === review.localHash && current.editRevision === review.editRevision,
+      409, "comparison_manual_values_changed", "Die lokalen Werte oder der gemeinsame Stand wurden geändert. Bitte erneut vergleichen.");
+    const queued = review.mediaGroup
+      ? (await service.speciesEnrichment.stage(review.id, { sourceScope: current.sourceScope, candidateId: review.candidateId,
+        targetDataHash: review.targetDataHash }))?.state === "queued"
+      : (await service.speciesEditor.save(review.id, { mode: "manual", token: review.token }))?.queued === true;
+    check(queued, 502, "comparison_manual_unconfirmed",
+      "Die Vormerkung ist nicht bestätigt. Bitte die vorhandenen Projektänderungen prüfen.");
+    comparisonReview = null;
+    return { queued: true, externalPublication: "not-performed" };
   }
   function planRow(id) { const row = db.prepare("SELECT * FROM plans WHERE id=?").get(id); check(row, 404, "import_plan_missing", "Der Importplan ist nicht vorhanden."); return row; }
   function items(id) { return db.prepare("SELECT * FROM items WHERE plan_id=? ORDER BY id").all(id); }
@@ -440,10 +627,14 @@ export function createInitialProjectImport({ service, filename, localStorageConf
     runningPromise.catch(() => {});
     return status();
   }
-  return { prepare(input) {
-      open(); check(!running && !preparing, 409, "import_running", "Der Import oder die Planprüfung läuft bereits.");
-      preparing = true; preparationPromise = prepareWork(input).finally(() => { preparing = false; }); return preparationPromise;
-    }, apply, startMedia,
+  function prepareOperation(operation) {
+      open(); check(!running && !preparing, 409, "import_running", "Ein Vergleich oder eine Übernahmeprüfung läuft bereits.");
+      preparing = true; preparationPromise = operation().finally(() => { preparing = false; }); return preparationPromise;
+  }
+  return { compare: () => prepareOperation(compareWork),
+    comparePreview: input => prepareOperation(() => previewComparisonWork(input)),
+    compareStage: input => prepareOperation(() => stageComparisonWork(input)),
+    prepare: input => prepareOperation(() => prepareWork(input)), apply, startMedia,
     start(input) { const task = apply(input); task.catch(() => {}); return status(); }, status,
     backupProjectIds() { open(); return db.prepare("SELECT DISTINCT project_id AS id FROM plans ORDER BY id").all().map((row) => row.id); },
     receipts(planId) { open(); return db.prepare("SELECT sequence,object_id AS objectId,operation,phase,revision,actor_id AS actorId,created_at AS createdAt FROM receipts WHERE plan_id=? ORDER BY sequence").all(planId); },
@@ -451,7 +642,7 @@ export function createInitialProjectImport({ service, filename, localStorageConf
       if (closed) return; closing = true; mediaAbort.abort();
       if (preparationPromise) await preparationPromise.catch(() => {});
       if (runningPromise) await runningPromise.catch(() => {});
-      lastClosedStatus = status(); release(); db.close(); closed = true;
+      comparisonReview = null; lastClosedStatus = status(); release(); db.close(); closed = true;
     }
   };
 }

@@ -107,7 +107,11 @@ async function flush() { for (let index = 0; index < 16; index += 1) await new P
 const writes = (f) => f.calls.filter((entry) => entry.payload?.method === "POST" && !entry.url.endsWith("/preview"));
 const success = (f) => f.messages.filter((entry) => entry.type === "success" && /gemeinsam aktuell/.test(entry.text));
 async function start(f, entry) {
-  if (entry === "startup") { f.maintenance.setup(); await flush(); }
+  if (entry === "startup") {
+    f.maintenance.setup();
+    f.database.setup();
+    await flush();
+  }
   else if (entry === "maintenance") {
     f.maintenance.setup(); await flush();
     f.elements.taxonomyUpdateButton.click(); await flush();

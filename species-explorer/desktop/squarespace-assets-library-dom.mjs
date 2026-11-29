@@ -1,5 +1,5 @@
 /** Serialized into the Squarespace Assets document. Submit only to the confirmed empty search. */
-export function squarespaceAssetsLibraryDom({ operation = "observe", fileName, epoch: expectedEpoch, previousQuery, file } = {}) {
+export function squarespaceAssetsLibraryDom({ operation = "observe", fileName, epoch: expectedEpoch, previousQuery, file, diagnoseStart = false } = {}) {
   const action = ["focus-search", "search-ready", "submit-file"].includes(operation);
   const unqualified = action ? false : null;
   if (!action && operation !== "observe" && operation !== "start") return null;
@@ -24,14 +24,21 @@ export function squarespaceAssetsLibraryDom({ operation = "observe", fileName, e
     return true;
   }
   const blockers = '[role="dialog"],[role="alertdialog"],dialog[open],[aria-modal="true"],[role="alert"],[aria-busy="true"]';
+  let scopeDiagnostic;
+  function rejectScope(reason) {
+    scopeDiagnostic = reason;
+    return null;
+  }
+  const unavailableStart = reason => operation === "start" && diagnoseStart === true ? { diagnostic: reason } : unqualified;
   function readScope() {
     if (document.URL !== "https://vanilla-gerbil-jwnp.squarespace.com/config/asset-library"
-        || performance.timeOrigin !== epoch || all(document, blockers).some(visible)) return null;
+        || performance.timeOrigin !== epoch) return rejectScope("document-unbound");
+    if (all(document, blockers).some(visible)) return rejectScope("visible-blocker");
     const main = unique(all(document, "main").filter(visible));
-    if (!main || !unique(all(main, "h1").filter(node => visible(node) && text(node) === "Inhaltsbibliothek"))) return null;
+    if (!main || !unique(all(main, "h1").filter(node => visible(node) && text(node) === "Inhaltsbibliothek"))) return rejectScope("library-heading-unconfirmed");
     const search = unique(all(document, '[data-test="asset-search-field"]').filter(visible));
     if (!enabled(search) || !main.contains(search) || search.tagName !== "INPUT" || search.getAttribute("type") !== "text"
-        || search.getAttribute("role") !== "combobox" || search.getAttribute("aria-label") !== "asset-search-field") return null;
+        || search.getAttribute("role") !== "combobox" || search.getAttribute("aria-label") !== "asset-search-field") return rejectScope("library-search-unconfirmed");
     return { main, search };
   }
 
@@ -71,12 +78,13 @@ export function squarespaceAssetsLibraryDom({ operation = "observe", fileName, e
   }
 
   const scope = readScope();
-  if (!scope) return unqualified;
+  if (!scope) return unavailableStart(scopeDiagnostic);
   const { main, search } = scope;
   if (operation === "start") {
     const allFiles = unique(all(main, "p").filter(node => visible(node) && text(node) === "Alle Dateien"));
-    return queryIs(search, "") && search.getAttribute("aria-expanded") === "false" && allFiles
-      && !emptyNotices(main).length && !hintVisible(main) && readUploadField(main) ? { epoch } : null;
+    if (!queryIs(search, "") || search.getAttribute("aria-expanded") !== "false") return unavailableStart("library-search-active");
+    if (!allFiles || emptyNotices(main).length || hintVisible(main)) return unavailableStart("library-root-unconfirmed");
+    return readUploadField(main) ? { epoch } : unavailableStart("library-upload-field-unconfirmed");
   }
   if (operation === "focus-search") {
     if ((previousQuery !== "" && previousQuery !== fileName) || !queryIs(search, previousQuery) || !editable(search)) return false;

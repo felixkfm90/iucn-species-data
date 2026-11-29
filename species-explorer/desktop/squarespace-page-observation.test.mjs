@@ -35,16 +35,24 @@ function dom(url, bodyId = "") {
     const node = { nodeType: 1, tagName: name.toUpperCase(), attrs, id: attrs.id || "", parentElement: null, childNodes: [],
       css: { display: "block", visibility: "visible", opacity: "1", contentVisibility: "visible" },
       getAttribute(key) { return Object.hasOwn(this.attrs, key) ? this.attrs[key] : null; }, getClientRects() { return this.css.display === "none" ? [] : [{}]; },
-      getBoundingClientRect() { return this.rect; },
+      getBoundingClientRect() { return this.rect && { ...this.rect, width: this.rect.right - this.rect.left }; },
       getAttributeNames() { return Object.keys(this.attrs); },
       get textContent() { return this.childNodes.map(child => child.nodeType === 3 ? child.nodeValue : child.textContent).join(""); },
       get children() { return this.childNodes.filter(child => child.nodeType === 1); },
+      contains(target) { return node === target || node.children.some(child => child.contains(target)); },
       querySelectorAll(selector) { return this.children.flatMap(child => [...(selector.split(",").some(part => matches(child, part)) ? [child] : []), ...child.querySelectorAll(selector)]); },
       querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
+      closest(selector) {
+        for (let element = node; element; element = element.parentElement) {
+          if (matches(element, selector)) return element;
+        }
+        return null;
+      },
       append(...added) { for (const value of added) { const child = typeof value === "string" ? text(value) : value; child.parentElement = this; this.childNodes.push(child); } },
       click() { calls++; throw new Error("Reader must never click"); }, focus() { calls++; throw new Error("Reader must never focus"); },
       scrollIntoView() { calls++; throw new Error("Reader must never scroll"); }, dispatchEvent() { calls++; throw new Error("Reader must never dispatch input"); },
     };
+    if (name === "img") Object.assign(node, { complete: true, naturalWidth: 192 });
     Object.defineProperty(node, "src", { get() { return this.attrs.src ? new URL(this.attrs.src, url).href : ""; } });
     Object.defineProperty(node, "currentSrc", { get() { return this.attrs.currentSrc || this.src; } });
     node.append(...children); return node;
@@ -120,6 +128,7 @@ function fluidSectionFixture() {
   for (const heading of f.editor.querySelectorAll("h3,h4")) {
     heading.lineRects = [{ left: 30, top: 115, right: 310, bottom: 140 }];
   }
+  f.editor.querySelector("p").lineRects = [{ left: 30, top: 145, right: 280, bottom: 166 }];
   f.article.append(section);
   return { ...f, grid, section, wrappers, blocks, options, ids: [BLOCK_ID, codeId] };
 }
@@ -180,6 +189,47 @@ test("Fluid Engine rejects an obscured wrapped heading even when its block ends 
   assert.deepEqual(clear.reasonCodes, []);
 });
 
+test("Fluid Engine rejects an overlapping paragraph and clipped text in a list", async () => {
+  const f = fluidSectionFixture(), paragraph = f.editor.querySelector("p"), { element } = f.frameDom;
+  const read = async () => readSquarespacePageObservation(f.contents, f.options);
+  const assertRejected = async () => assert.deepEqual((await read()).reasonCodes, ["fluid-visual-order-unqualified"]);
+
+  paragraph.lineRects = [{ left: 30, top: 185, right: 310, bottom: 209 }];
+  await assertRejected();
+  paragraph.lineRects[0].bottom = 198;
+  assert.deepEqual((await read()).fluidVisualOrder, f.ids);
+
+  const item = element("li", {}, ["Eine längere Liste mit Beobachtungshinweisen"]);
+  const list = element("ul", {}, [item]);
+  f.editor.append(list);
+  f.wrappers[1].rect.top = 270;
+  item.lineRects = [{ left: 50, top: 207, right: 270, bottom: 220 }, { left: 50, top: 221, right: 270, bottom: 246 }];
+  assert.deepEqual((await read()).fluidVisualOrder, f.ids);
+  list.css.overflowY = "hidden";
+  list.rect = { left: 30, top: 207, right: 350, bottom: 229 };
+  list.clientTop = 0;
+  list.clientHeight = 22;
+  await assertRejected();
+});
+
+test("Fluid Engine checks rendered map images against the next block", async () => {
+  const f = fluidSectionFixture(), { element } = f.frameDom;
+  const code = f.blocks[1].querySelector(".sqs-code-container");
+  code.innerHTML = FN_MAP_CODE;
+  const map = element("div", { id: "map-output" }, [element("img", { src: "https://example.invalid/map.png" })]);
+  code.append(map);
+  const image = map.children[0];
+  image.rect = { left: 45, top: 215, right: 400, bottom: 386 };
+  const next = f.frameDom.element("div", { class: "fe-block" }, []);
+  const nextId = "block-" + "a".repeat(24);
+  next.append(element("div", { id: nextId }));
+  next.rect = { left: 30, top: 360, right: 710, bottom: 435 };
+  f.grid.append(next);
+  assert.deepEqual((await readSquarespacePageObservation(f.contents, f.options)).reasonCodes, ["fluid-visual-order-unqualified"]);
+  next.rect.top = 390;
+  assert.deepEqual((await readSquarespacePageObservation(f.contents, f.options)).fluidVisualOrder, [...f.ids, nextId]);
+});
+
 test("the map section reads the actually rendered heading and list from the same bound map block", async () => {
   const f = fixture(), { element } = f.frameDom;
   const blockId = "block-abcdeabcdeabcdeabcde";
@@ -197,6 +247,63 @@ test("the map section reads the actually rendered heading and list from the same
     mapElements: [{ type: "heading", level: 4, text: "Karte & Verbreitung" }, { type: "bullet-list", items: ["Sommer", "Winter"] }] });
   group.append(element("div", { id: "map-wrapper" }));
   assert.equal((await read()).contentOrder.at(-1).kind, "unqualified");
+});
+
+test("the reopened species block is identified after the FN scripts populate its exact containers", async () => {
+  const f = fixture(), { element } = f.frameDom;
+  const blockId = "block-abcdeabcdeabcdeabcde";
+  const wrapper = addFnModule(f, { id: blockId, markup: "populated".repeat(200) });
+  const slots = ["species-info", "species-taxonomy", "species-status", "species-sound"].map(id =>
+    element("div", { id }, [element("p", {}, ["Dynamisch gerenderter Inhalt"])]));
+  const portrait = element("div", { id: "species-portrait", hidden: "" });
+  const output = element("div", { id: "species-output", class: "species-output--has-sound" }, [...slots, portrait]);
+  wrapper.append(output);
+  const read = () => readSquarespacePageObservation(f.contents, { expectedPageId: PAGE_ID, expectedPath: new URL(PAGE).pathname });
+  assert.deepEqual((await read()).contentOrder.at(-1), { kind: "species", id: blockId });
+  output.attrs.class = "unexpected-module";
+  assert.equal((await read()).contentOrder.at(-1).kind, "unqualified");
+  output.attrs.class = "species-output--has-sound";
+  f.article.append(element("div", { id: "species-info" }));
+  assert.equal((await read()).contentOrder.at(-1).kind, "unqualified");
+});
+
+test("a saved native Rich Text block is read after its bound editor finishes loading", async () => {
+  const f = fixture(), { element } = f.frameDom;
+  const id = "block-yui_3_17_2_1_1765559140871_2894";
+  f.article.childNodes = [];
+  const rte = element("div", { class: "tiptap ProseMirror", role: "textbox" }, [element("h3", {}, ["Gespeicherte Überschrift"])]);
+  const input = element("div", { "data-test": "rte-input" }, [element("div", {}, [rte])]);
+  const layout = element("div", { class: "sqs-html-content" }, [element("div", { "data-id": "text", "data-rte-id": "native-rte" }, [input])]);
+  const block = element("div", { id, class: "sqs-block-html", "data-definition-name": "website.components.html", "data-sqsp-block": "text" }, [
+    element("div", { class: "sqs-block-content" }, [element("div", { class: "sqs-text-block-container" }, [layout])]),
+  ]);
+  f.article.append(element("div", { role: "gridcell", "data-block-id": id.slice(6) }, [block]));
+  const binding = { expectedPageId: PAGE_ID, expectedPath: new URL(PAGE).pathname };
+  assert.deepEqual((await readSquarespacePageObservation(f.contents, binding)).reasonCodes, ["native-richtext-loading"]);
+  let reads = 0;
+  f.hooks.frame = () => { if (++reads === 3) rte.attrs.contenteditable = "true"; };
+  const result = await readSquarespacePageObservation(f.contents, { ...binding, waitForContentMs: 2000 });
+  assert.deepEqual(result.reasonCodes, []);
+  assert.deepEqual(result.contentOrder, [{ kind: "text", id }]);
+  assert.equal(result.textBlocks[0].blocks[0].text, "Gespeicherte Überschrift");
+});
+
+test("saved Fluid preview binds the native text ID through its verified section without editor controls", async () => {
+  const f = fluidSectionFixture(), { element } = f.frameDom;
+  const block = f.blocks[0], id = "block-yui_3_17_2_1_1765559140871_2893";
+  Object.assign(block.attrs, { id, class: "sqs-block-html", "data-block-type": "1337",
+    "data-definition-name": "website.components.html", "data-sqsp-block": "text" });
+  delete f.editor.attrs.contenteditable;
+  delete f.editor.attrs.role;
+  Object.assign(f.editor.attrs, { class: "sqs-html-content", "data-sqsp-text-block-content": "" });
+  block.childNodes = [];
+  block.append(element("div", { class: "sqs-block-content" }, [element("div", { class: "sqs-text-block-container" }, [f.editor])]));
+  const saved = await readSquarespacePageObservation(f.contents, f.options);
+  assert.deepEqual(saved.reasonCodes, []);
+  assert.deepEqual(saved.fluidVisualOrder, [id, f.ids[1]]);
+  assert.equal(saved.textBlocks[0].cmsBlockId, id);
+  const unchanged = await readSquarespacePageObservation(f.contents, { expectedPageId: PAGE_ID, expectedPath: f.options.expectedPath });
+  assert.ok(unchanged.reasonCodes.includes("block-identity-unqualified"));
 });
 
 test("Fluid Engine rejects missing, foreign, duplicate or ambiguous section, block and wrapper bindings", async () => {
@@ -261,6 +368,7 @@ test("Fluid Engine reads the observed YUI text block with its exact nearest grid
   for (const heading of block.querySelectorAll("h3,h4")) {
     heading.lineRects = [{ left: 30, top: 115, right: 310, bottom: 140 }];
   }
+  block.querySelector("p").lineRects = [{ left: 30, top: 145, right: 280, bottom: 166 }];
   delete block.attrs["data-block-type"];
   assert.deepEqual((await read("editor-layout")).editorBlocks[0], { kind: "text", id, empty: false });
   assert.deepEqual((await read("content")).textBlocks.map(({ cmsBlockId, source }) => ({ cmsBlockId, source })),
@@ -445,6 +553,27 @@ test("the rendered HTML gallery reads separate caption, credit and explicit empt
   }
 });
 
+test("the region card is read independently of the gallery photos from the same code block", async () => {
+  const f = fixture();
+  const { root } = addFiguresWithMarkers(f, [FIGURE_ID_A, FIGURE_ID_B]);
+  const overview = {
+    region: "/wildlife/costarica", path: "/wildlife/costarica/test-art", title: "Testart",
+    imageIndex: 1, x: 0.73, y: 0.2, text: "Kurztext & Test",
+  };
+  const marker = f.frameDom.element("div", {
+    hidden: "", "data-fn-region-card": "1", "data-region": overview.region, "data-species-path": overview.path,
+    "data-title": overview.title, "data-image-index": "1", "data-focus-x": "0.73", "data-focus-y": "0.2",
+  }, [overview.text]);
+  root.parentElement.append(marker);
+  const saved = await readSquarespacePageObservation(f.contents);
+  assert.deepEqual(saved.galleries[0].overview, overview);
+  assert.equal(saved.galleries[0].previewImages.length, 2);
+  marker.attrs["data-image-index"] = "2";
+  const invalid = await readSquarespacePageObservation(f.contents);
+  assert.deepEqual(invalid.galleries, []);
+  assert.ok(invalid.reasonCodes.includes("gallery-figure-markup-unqualified"));
+});
+
 const FIGURE_ID_A = "fn-figure-111111111111111111111111", FIGURE_ID_B = "fn-figure-222222222222222222222222";
 
 function addFiguresWithMarkers(f, itemIds) {
@@ -454,6 +583,137 @@ function addFiguresWithMarkers(f, itemIds) {
   }, [element("img", { src: imageUrl(ASSET_A), alt: "Am Fluss", style: FN_FIGURE_STYLES.image })]));
   return { ...addRenderedGalleryBlock(f, figures), figures };
 }
+
+test("a Fluid Engine gallery visibly uses two columns where the section has room for them", async () => {
+  const f = fluidSectionFixture();
+  const { root, blockId, figures } = addFiguresWithMarkers(f, [FIGURE_ID_A, FIGURE_ID_B]);
+  const block = f.article.childNodes.pop();
+  const wrapper = f.frameDom.element("div", { class: "fe-block" }, [block]);
+  f.grid.append(wrapper);
+  f.frameDom.document.body.css.fontSize = "16px";
+  f.frameDom.document.documentElement = f.frameDom.document.body;
+  wrapper.rect = { left: 30, top: 335, right: 254, bottom: 430 };
+  root.rect = { ...wrapper.rect };
+  figures[0].rect = { left: 30, top: 335, right: 254, bottom: 375 };
+  figures[1].rect = { left: 30, top: 391, right: 254, bottom: 430 };
+  for (const figure of figures) figure.children[0].rect = { ...figure.rect };
+
+  const narrow = await readSquarespacePageObservation(f.contents, f.options);
+  assert.ok(narrow.reasonCodes.includes("gallery-figure-width-unqualified"));
+  assert.deepEqual(narrow.galleries, []);
+
+  const savedId = "block-yui_3_17_2_1_1765559140871_2895";
+  block.attrs.id = savedId;
+  const saved = await readSquarespacePageObservation(f.contents, f.options);
+  assert.deepEqual(saved.reasonCodes, []);
+  assert.equal(saved.galleries[0].blockId, savedId);
+  assert.deepEqual(saved.galleries[0].previewImages.map(image => image.renderedText.position), [1, 2]);
+  block.attrs.id = blockId;
+
+  wrapper.rect.right = root.rect.right = 630;
+  const stacked = await readSquarespacePageObservation(f.contents, f.options);
+  assert.ok(stacked.reasonCodes.includes("gallery-figure-columns-unqualified"));
+  assert.deepEqual(stacked.galleries, []);
+
+  figures[0].rect.right = 322;
+  figures[1].rect = { left: 338, top: 335, right: 630, bottom: 375 };
+  for (const figure of figures) figure.children[0].rect = { ...figure.rect };
+  const wide = await readSquarespacePageObservation(f.contents, f.options);
+  assert.equal(wide.galleries[0].blockId, blockId);
+  assert.deepEqual(wide.reasonCodes, []);
+
+  const third = f.frameDom.element("figure", { "data-fn-position": "3", "data-fn-item-id": "fn-figure-333333333333333333333333",
+    style: FN_FIGURE_STYLES.figure }, [f.frameDom.element("img", { src: imageUrl(ASSET_B), alt: "Drittes Prüfbild", style: FN_FIGURE_STYLES.image })]);
+  root.append(third);
+  third.rect = { left: 30, top: 391, right: 322, bottom: 430 };
+  third.children[0].rect = { left: 30, top: 391, right: 322, bottom: 419 };
+  assert.equal((await readSquarespacePageObservation(f.contents, f.options)).galleries[0].previewImages.length, 3);
+  const caption = f.frameDom.element("span", { "data-fn-caption": "", style: FN_FIGURE_STYLES.text }, ["Letzter Bildtext"]);
+  caption.rect = { left: 30, top: 420, right: 322, bottom: 430 };
+  caption.lineRects = [{ left: 30, top: 421, right: 150, bottom: 429, width: 120 }];
+  third.append(f.frameDom.element("figcaption", {}, [caption]));
+  const viewport = await readSquarespacePageObservation(f.contents, f.options);
+  assert.equal(viewport.galleries[0].previewImages[2].renderedText.caption, "Letzter Bildtext");
+
+  third.children[0].naturalWidth = 0;
+  assert.ok((await readSquarespacePageObservation(f.contents, f.options)).reasonCodes.includes("gallery-figure-image-unavailable"));
+  third.children[0].naturalWidth = 192;
+
+  third.children[0].complete = false;
+  const loading = await readSquarespacePageObservation(f.contents, f.options);
+  assert.deepEqual(loading.reasonCodes, ["gallery-figure-image-loading"]);
+  let imageReads = 0;
+  f.hooks.frame = () => { if (++imageReads === 3) third.children[0].complete = true; };
+  const loaded = await readSquarespacePageObservation(f.contents, { ...f.options, waitForContentMs: 900 });
+  assert.equal(loaded.galleries[0].previewImages.length, 3);
+  f.hooks.frame = undefined;
+
+  let reads = 0;
+  f.hooks.frame = () => { if (++reads === 2) caption.rect.top++; };
+  assert.deepEqual((await readSquarespacePageObservation(f.contents, f.options)).reasonCodes, ["preview-observation-changed"]);
+  f.hooks.frame = undefined;
+
+  root.css.overflowY = "hidden";
+  root.clientHeight = 88;
+  root.clientTop = 0;
+  for (const [target, change] of [[third, { bottom: 460 }], [caption, { top: 430, bottom: 451 }]]) {
+    const saved = target.rect;
+    target.rect = { ...saved, ...change };
+    const cropped = await readSquarespacePageObservation(f.contents, f.options);
+    assert.ok(cropped.reasonCodes.includes("gallery-figure-content-clipped"));
+    assert.deepEqual(cropped.galleries, []);
+    target.rect = saved;
+  }
+  caption.lineRects[0].bottom = 448;
+  assert.ok((await readSquarespacePageObservation(f.contents, f.options)).reasonCodes.includes("gallery-figure-content-clipped"));
+  caption.lineRects[0].bottom = 429;
+  root.css.overflowY = "visible";
+  third.rect.top = 353;
+  assert.ok((await readSquarespacePageObservation(f.contents, f.options)).reasonCodes.includes("gallery-figure-order-unqualified"));
+  root.childNodes.pop();
+
+  f.grid.rect.right = 370;
+  f.wrappers.forEach(item => { item.rect.right = 360; });
+  wrapper.rect.right = root.rect.right = 360;
+  figures[0].rect.right = 360;
+  figures[1].rect = { left: 30, top: 391, right: 360, bottom: 430 };
+  for (const figure of figures) figure.children[0].rect = { ...figure.rect };
+  const mobile = await readSquarespacePageObservation(f.contents, f.options);
+  assert.equal(mobile.galleries[0].blockId, blockId);
+  assert.deepEqual(mobile.reasonCodes, []);
+});
+
+test("Fluid Engine checks whether the rendered gallery itself runs into a later block", async () => {
+  const f = fluidSectionFixture(), { element } = f.frameDom;
+  const { root, figures, blockId } = addFiguresWithMarkers(f, [FIGURE_ID_A, FIGURE_ID_B]);
+  const galleryBlock = f.article.childNodes.pop();
+  const galleryWrapper = element("div", { class: "fe-block" }, [galleryBlock]);
+  const laterId = "block-" + "e".repeat(24);
+  const laterWrapper = element("div", { class: "fe-block" }, [element("div", { id: laterId })]);
+  f.grid.append(galleryWrapper);
+  f.grid.append(laterWrapper);
+  f.frameDom.document.body.css.fontSize = "16px";
+  f.frameDom.document.documentElement = f.frameDom.document.body;
+  f.grid.rect.bottom = 600;
+  galleryWrapper.rect = { left: 30, top: 335, right: 630, bottom: 425 };
+  root.rect = { ...galleryWrapper.rect, bottom: 529 };
+  figures[0].rect = { left: 30, top: 335, right: 322, bottom: 529 };
+  figures[1].rect = { left: 338, top: 335, right: 630, bottom: 529 };
+  for (const figure of figures) figure.children[0].rect = { ...figure.rect };
+  laterWrapper.rect = { left: 30, top: 460, right: 630, bottom: 570 };
+
+  const read = () => readSquarespacePageObservation(f.contents, f.options);
+  assert.ok((await read()).reasonCodes.includes("fluid-visual-order-unqualified"));
+
+  laterWrapper.rect.top = 540;
+  const clear = await read();
+  assert.equal(clear.galleries[0].blockId, blockId);
+  assert.deepEqual(clear.fluidVisualOrder, [...f.ids, blockId, laterId]);
+
+  f.grid.childNodes.pop();
+  f.grid.rect.bottom = 510;
+  assert.ok((await read()).reasonCodes.includes("fluid-visual-order-unqualified"));
+});
 
 test("the rendered gallery retains distinct observed figure IDs when the same asset is used twice", async () => {
   const f = fixture(), { blockId, figures } = addFiguresWithMarkers(f, [FIGURE_ID_A, FIGURE_ID_B]);
@@ -469,6 +729,17 @@ test("the rendered gallery retains distinct observed figure IDs when the same as
   const changed = await readSquarespacePageObservation(f.contents);
   assert.deepEqual(changed.reasonCodes, ["preview-observation-changed"]);
   assert.deepEqual(changed.galleries, []);
+});
+
+test("a modern figure distinguishes a missing description from explicitly decorative alt", async () => {
+  const f = fixture(), { figures } = addFiguresWithMarkers(f, [FIGURE_ID_A, FIGURE_ID_B]);
+  delete figures[0].children[0].attrs.alt;
+  figures[1].children[0].attrs.alt = "";
+  const observed = await readSquarespacePageObservation(f.contents);
+  assert.deepEqual(observed.galleries[0].previewImages.map(image => image.renderedText), [
+    { alt: "", caption: null, attribution: null, position: 1, missingAlt: true, cmsItemId: FIGURE_ID_A },
+    { alt: "", caption: null, attribution: null, position: 2, cmsItemId: FIGURE_ID_B },
+  ]);
 });
 
 test("the rendered gallery rejects mixed, duplicated or invalid figure IDs and unobserved attributes", async () => {

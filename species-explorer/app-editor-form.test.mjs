@@ -94,6 +94,17 @@ test("Vollständige Bearbeitungseingaben erzeugen keine Feldfehler", () => {
   assert.equal(Object.keys(fixture.model.validateEditableFields()).length, 0);
 });
 
+test("Lebenserwartung unterscheidet unabhängig beide Geschlechter im Bearbeitungsdialog", () => {
+  const fixture = createModel({ lifeExpectancy: "99", lifeExpectancyUnit: "Jahre", lifeExpectancySexed: "on",
+    lifeExpectancyMale: "1", lifeExpectancyMaleUnit: "Monate", lifeExpectancyFemale: "10-12", lifeExpectancyFemaleUnit: "Jahre" });
+  assert.equal(fixture.model.editableValues().lifeExpectancy, "sexed:1|Monate|10-12|Jahre");
+  assert.equal(fixture.calls.sexed[0][4].age, true);
+  assert.equal(fixture.model.validateEditableFields().lifeExpectancy, undefined);
+  const errors = createModel({ lifeExpectancySexed: "on", lifeExpectancy: "99" }).model.validateEditableFields();
+  assert.equal(errors.lifeExpectancyMale[0], "Lebenserwartung Männchen darf nicht leer sein");
+  assert.equal(errors.lifeExpectancyFemale[0], "Lebenserwartung Weibchen darf nicht leer sein");
+});
+
 test("Leere gemeinsame Bearbeitungsfelder werden feldgenau erklärt", () => {
   const errors = createModel().model.validateEditableFields();
   assert.equal(errors.englishName[0], "Englischer Name darf nicht leer sein");

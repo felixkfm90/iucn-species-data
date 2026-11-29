@@ -4,13 +4,13 @@
 .app-header { flex: 0 0 auto; grid-template-columns: minmax(240px, 1fr) auto minmax(400px, 1fr); gap: 20px; }
 .header-logo { width: min(300px, 24vw); }
 .header-workspace { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-top: 7px; font-size: .76rem; }
-.header-workspace label { color: #c7d4ce; }
-.header-workspace select { width: auto; max-width: 100%; min-height: 30px; padding: 3px 22px 3px 7px; font-size: inherit; }
+.header-workspace-label { color: #c7d4ce; }
 .header-species-count { white-space: nowrap; color: #e1eae5; }
 .header-status { grid-template-columns: minmax(150px, 196px) auto 36px 36px; gap: 7px; }
 .header-status .database-status { width: auto; min-height: 34px; padding: 6px 9px; border: 1px solid #668173; border-radius: 4px; font-size: .76rem; font-weight: 700; }
+.header-status #database-status { display: grid; align-content: center; }
 .database-transfer-button { text-align: left; }
-.database-transfer-button > span { margin-inline-start: 4px; }
+.database-transfer-button > [aria-hidden="true"] { margin-inline-start: 4px; }
 .header-status .database-transfer-button:hover { border-color: #fff; }
 .header-status .mode-toggle, .header-status .app-menu-button { width: 36px; height: 36px; padding: 4px; font-size: 1.1rem; }
 .header-report { grid-column: 1 / -1; display: grid; justify-items: end; gap: 3px; font-size: .72rem; color: #c7d4ce; }

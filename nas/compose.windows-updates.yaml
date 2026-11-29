@@ -1,0 +1,11 @@
+services:
+  project:
+    environment:
+      FN_PROJECT_WINDOWS_UPDATE_ROOT: /windows-updates
+    volumes:
+      - type: bind
+        source: ${FN_WINDOWS_UPDATE_DIRECTORY:?Vorgeprüfter privater Windows-Updateordner erforderlich}
+        target: /windows-updates
+        read_only: true
+        bind:
+          create_host_path: false

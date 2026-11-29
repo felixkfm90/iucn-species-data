@@ -112,6 +112,40 @@ test("die Abbruchbestätigung bleibt in der aktiven Sitzung sichtbar und erschei
   } finally { completion.stop(); }
 });
 
+test("der Desktop-Anschluss zeigt Downloadfortschritt und die nächsten Schritte im Programmupdate-Banner", async () => {
+  const { documentRef, scope, selectionContainer, statusContainer } = await controller();
+  const label = element("strong");
+  const progress = { value: null, removeAttribute(name) { assert.equal(name, "value"); this.value = null; } };
+  const notice = { hidden: true, querySelector: (selector) => ({ strong: label, progress })[selector] };
+  documentRef.querySelector = (selector) => ({ "#program-update-notice": notice,
+    "#update-completion-selection": selectionContainer, "#update-completion-notice": statusContainer })[selector];
+  let report;
+  scope.speciesExplorerDesktop = { onProgramUpdateProgress(callback) { report = callback; } };
+  scope.setTimeout = () => 1;
+  scope.clearTimeout = () => {};
+  const completion = scope.SpeciesExplorerDesktopCompletion.setupDesktopCompletion({
+    fetchJson: async () => ({ available: false }), documentRef,
+  });
+  try {
+    report({ phase: "download", percent: 23 });
+    assert.equal(notice.hidden, false);
+    assert.match(label.textContent, /23 %/);
+    assert.equal(progress.value, 23);
+    report({ phase: "verify" });
+    assert.match(label.textContent, /Paket wird geprüft/);
+    assert.equal(progress.value, null);
+    report({ phase: "handoff" });
+    assert.match(label.textContent, /Übergabe wird vorbereitet/);
+    report({ phase: "closing" });
+    assert.match(label.textContent, /Arten-Explorer wird geschlossen/);
+    report({ phase: "idle" });
+    assert.equal(notice.hidden, true);
+    await new Promise(setImmediate);
+    assert.equal(selectionContainer.hidden, true);
+    assert.equal(statusContainer.hidden, true);
+  } finally { completion.stop(); }
+});
+
 test("der echte Datenbankdialog verdeckt den äußeren Banner: kein Countdown bis Abbrechen tatsächlich erreichbar ist", async () => {
   const html = await fs.readFile(new URL("../public/index.html", import.meta.url), "utf8");
   const pipelineStart = html.indexOf('<dialog id="pipeline-dialog"');
@@ -165,7 +199,9 @@ test("Desktop behält unbekannte Drafts und die Auftragsbindung bei; ein fehlend
   f.statusContainer.dataset = { selectionId: "selection-1", updateRunId: "run-1" };
   const create = (value) => f.scope.SpeciesExplorerDesktopCompletion.createDesktopCompletionPresentation({
     documentRef: f.documentRef, statusContainer: f.statusContainer, draftProviders: [() => value] });
+  f.documentRef.body = { dataset: { workspace: "shared-project" } };
   assert.equal(create(false)(awaiting()).uiDrafts, false);
+  assert.equal(create(false)(awaiting()).workspace, "shared-project");
   assert.equal(create(true)(awaiting()).uiDrafts, true);
   assert.equal(create(undefined)(awaiting()).uiDrafts, undefined);
   assert.equal(create(false)({ ...awaiting(), updateRunId: "different-run" }).countdownVisible, false);

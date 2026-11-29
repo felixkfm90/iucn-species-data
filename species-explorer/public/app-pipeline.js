@@ -258,10 +258,10 @@
         <li><strong>${escapeHtml(entry.germanName)}</strong> · wird aus der Pipeline-Ausgabe entfernt</li>
       `).join("");
       const pendingFiles = Array.isArray(result.pendingFiles) ? result.pendingFiles : [];
-      const pendingFileRows = pendingFiles.slice(0, 12).map((entry) => `
+      const pendingFileRows = (result.reviewedWebsiteRelease ? pendingFiles : pendingFiles.slice(0, 12)).map((entry) => `
         <li><strong>${escapeHtml(formatPendingFileStatus(entry.status))}</strong> · ${escapeHtml(entry.path)}</li>
       `).join("");
-      const pendingMoreRows = pendingFiles.length > 12
+      const pendingMoreRows = !result.reviewedWebsiteRelease && pendingFiles.length > 12
         ? `<li>${pendingFiles.length - 12} weitere Datei(en)</li>`
         : "";
       const affectedSpeciesCount = Number.isFinite(result.affectedSpeciesCount)

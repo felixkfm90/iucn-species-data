@@ -30,6 +30,31 @@ test("Gleichzeitiges Speichern verschiedener NAS-Pfade erhält lesbare vollstän
   assert.ok(paths.includes(reopened.publicSettingsPayload().backupRoot));
 });
 
+test("lokale Bestandsauswahl bleibt je Geräteprofil erhalten und teilt den vorhandenen Einstellungsspeicher", async (t) => {
+  const repoRoot = await mkdtemp(join(tmpdir(), "workspace-settings-"));
+  t.after(() => rm(repoRoot, { recursive: true, force: true }));
+  const localSettingsPath = join(repoRoot, "settings.json");
+  const options = { repoRoot, defaultBackupRoot: "W:\\Sicherungen", localSettingsPath,
+    localSettingsFile: "settings.json", backupLogLineLimit: 10,
+    isPipelineActive: () => false, isAssetWriteActive: () => false };
+  const open = (workspaceProfileId) => createBackupService({ ...options, workspaceProfileId });
+  await writeFile(localSettingsPath, JSON.stringify({ preferredView: "gallery" }));
+  const first = await open("first-profile"), second = await open("other-profile");
+  assert.equal(first.publicSettingsPayload().localWorkspaceHidden, false);
+  await assert.rejects(first.saveWorkspaceSettings({ hidden: true, workspaceProfileId: "other-profile" }), { statusCode: 400 });
+  await Promise.all([first.saveWorkspaceSettings({ hidden: true }), second.saveBackupSettings({ backupRoot: "W:\\Eigene Sicherung" })]);
+  const restarted = await open("first-profile");
+  assert.equal(restarted.publicSettingsPayload().localWorkspaceHidden, true);
+  assert.equal(restarted.publicSettingsPayload().backupRoot, "W:\\Eigene Sicherung");
+  assert.equal((await open("other-profile")).publicSettingsPayload().localWorkspaceHidden, false);
+  await assert.rejects((await open()).saveWorkspaceSettings({ hidden: true }), { statusCode: 409 });
+  assert.equal((await restarted.saveWorkspaceSettings({ hidden: false })).localWorkspaceHidden, false);
+  const saved = JSON.parse(await readFile(localSettingsPath, "utf8"));
+  assert.equal(saved.preferredView, "gallery");
+  assert.equal(saved.nasBackupRoot, "W:\\Eigene Sicherung");
+  assert.equal(saved.hiddenLocalWorkspaceProfiles, undefined);
+});
+
 test("NAS-Dienst bindet drei Stände, geschützten Kontrollstand und sichere Rotationsvorschau", async (t) => {
   const repoRoot = await mkdtemp(join(tmpdir(), "nas-service-retention-"));
   t.after(() => rm(repoRoot, { recursive: true, force: true }));

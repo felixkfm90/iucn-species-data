@@ -3,6 +3,8 @@ import { createSharedProjectClient } from "./client.mjs";
 import { canonicalJson, digest, objectJson, transportJson } from "./security.mjs";
 import { check, ProjectError } from "./errors.mjs";
 import { createExplorerSpeciesEditor } from "./explorer-species-editor.mjs";
+import { createExplorerSpeciesLifecycle } from "./explorer-species-lifecycle.mjs";
+import { createExplorerSpeciesMediaMaintenance } from "./explorer-species-media-maintenance.mjs";
 import { createSpeciesWorkspace } from "./species-workspace.mjs";
 import { createExplorerSpeciesConflicts } from "./explorer-species-conflicts.mjs";
 import { createExplorerSpeciesApproval } from "./explorer-species-approval.mjs";
@@ -11,8 +13,11 @@ import { normalMediaBinding } from "./normal-media.mjs";
 import { createExplorerNormalOffline } from "./explorer-normal-offline.mjs";
 import { createExplorerSpeciesCreation } from "./explorer-species-creation.mjs";
 import { createExplorerSpeciesEnrichment } from "./explorer-species-enrichment.mjs";
+import { createExplorerLightroomWorkflow } from "./explorer-lightroom-workflow.mjs";
 import { importPageAuthoringAsDraft, PAGE_AUTHORING_TYPE } from "../page-authoring/shared.mjs";
 import { fingerprint } from "../page-authoring/contract.mjs";
+import { createSharedSpeciesPublicTransfer, sharedWebsiteProjectBinding } from "../species-content/shared-public-transfer.mjs";
+import { explorerStoragePaths } from "../storage-paths.mjs";
 
 function stamp(object) {
   return createHash("sha256").update(transportJson({ kind: object.kind, id: object.id, revision: object.revision, data: object.data })).digest("hex");
@@ -45,19 +50,21 @@ export function createExplorerSharedProjectService(options = {}) {
     const status = await client.status(), online = status.connection === "online";
     const signedIn = !["disconnected", "authentication-required", "closed"].includes(status.connection) && Boolean(status.user);
     const full = signedIn && !status.readOnlySession && status.connection !== "forbidden", writer = ["admin", "publisher", "contributor"].includes(status.user?.role);
-    return { status, permissions: { canRead: signedIn, canEdit: full && writer, canCreate: full && writer && online,
-      canApprove: full && ["admin", "publisher"].includes(status.user?.role) && online,
-      canManageUsers: full && status.user?.role === "admin" && online, canManageDevices: full && online,
+    const editableStock = full && !status.editorUpdateRequired;
+    return { status, permissions: { canRead: signedIn, canEdit: editableStock && writer, canCreate: editableStock && writer && online,
+      canApprove: editableStock && ["admin", "publisher"].includes(status.user?.role) && online,
+      canManageUsers: editableStock && status.user?.role === "admin" && online, canManageDevices: full && online,
       canChangePassword: full && online } };
   }
-  async function snapshot() {
-    const state = await permissions(), objects = (await client.listObjects()).map((object) => editable(object, { localView: state.permissions.canEdit }));
+  async function snapshot({ serverOnly = false } = {}) {
+    const state = await permissions(), objects = (await client.listObjects({ serverOnly })).map((object) => editable(object,
+      { localView: !serverOnly && (state.permissions.canEdit || state.status.editorUpdateRequired) }));
     let conflicts = [];
-    if (state.permissions.canEdit) conflicts = await localConflicts();
+    if (!serverOnly && state.permissions.canEdit) conflicts = await localConflicts();
     const result = { schemaVersion: 1, ...state, objects, conflicts, busy: working > 1 || speciesEnrichment.busy,
       queuedChanges: state.status.pending, conflictCount: state.status.conflicts,
       users: state.permissions.canManageUsers ? users : [], devices: state.permissions.canRead ? devices : [], externalPublication: "not-performed" };
-    lastSnapshot = structuredClone(result);
+    if (!serverOnly) lastSnapshot = structuredClone(result);
     return result;
   }
   async function localConflicts() {
@@ -70,21 +77,58 @@ export function createExplorerSharedProjectService(options = {}) {
     }));
   }
   const withClient = (operation) => run(async () => operation(client, await permissions()));
+  function issueBinding({ status, permissions }, review = false) {
+    check(status.connection === "online" && (review ? permissions.canEdit : permissions.canRead), 403,
+      "forbidden", review ? "Für Fehlermeldungen ist ein angemeldetes Redaktionskonto erforderlich." : "Bitte beim gemeinsamen Projekt anmelden und die Verbindung prüfen.");
+    return { baseUrl: status.baseUrl, projectId: status.projectId, userId: status.user.id, role: status.user.role };
+  }
   let speciesCreationSource = options.prepareSpeciesCreation ?? null;
   const speciesCreation = createExplorerSpeciesCreation({ withClient, isSourceReady: () => typeof speciesCreationSource === "function", prepareLocalCreation: async payload => {
     check(typeof speciesCreationSource === "function", 503, "species_creation_source_unavailable", "Die gemeinsame Artanlage ist auf diesem Gerät noch nicht vollständig eingerichtet.");
     return speciesCreationSource(payload);
   } });
   const speciesEditor = createExplorerSpeciesEditor({ withClient });
+  const speciesLifecycle = createExplorerSpeciesLifecycle({ withClient });
   const speciesWorkspace = createSpeciesWorkspace({ withClient });
   const speciesConflicts = createExplorerSpeciesConflicts({ withClient });
-  const normalMediaReader = options.normalMediaReader ?? (options.repoRoot ? createLocalNormalMediaReader({ repoRoot: options.repoRoot }) : null);
+  const normalMediaReader = options.normalMediaReader ?? (options.repoRoot && !options.retireLocalWorkspace
+    ? createLocalNormalMediaReader({ repoRoot: options.repoRoot }) : null);
+  const speciesMediaMaintenance = createExplorerSpeciesMediaMaintenance({ withClient });
   const speciesEnrichment = createExplorerSpeciesEnrichment({ withClient, repoRoot: options.repoRoot, normalMediaReader,
+    localMediaArchiveRoot: options.localMediaArchiveRoot, localMediaArchiveIdentitySha256: options.localMediaArchiveIdentitySha256,
+    retireLocalWorkspace: options.retireLocalWorkspace,
     providerOptions: options.speciesEnrichmentProviders });
   const speciesApproval = createExplorerSpeciesApproval({ withClient, normalMediaReader });
   const normalOffline = createExplorerNormalOffline({ withClient });
+  const lightroomDefaults = options.lightroomDefaults;
+  const lightroomWorkflow = options.lightroomStateFile ? createExplorerLightroomWorkflow({ stateFile: options.lightroomStateFile,
+    readHandoff: () => client.readLightroomHandoff(), applyHandoff: payload => client.applyLightroomHandoff(payload),
+    defaultFolders: lightroomDefaults ? async binding => {
+      if (binding.projectId !== lightroomDefaults.projectId) return null;
+      const status = await client.status();
+      if (status.connection !== "online" || status.baseUrl !== lightroomDefaults.origin || status.projectId !== binding.projectId
+        || status.user?.id !== binding.userId || status.user?.version !== binding.userVersion
+        || status.user?.role !== "admin" || status.readOnlySession) return null;
+      return { archiveRoot: lightroomDefaults.archiveRoot, workRoot: lightroomDefaults.workRoot };
+    } : null,
+    transfer: options.lightroomTransfer, recoveryStore: options.lightroomRecoveryStore }) : null;
+  const websiteTransfer = options.repoRoot ? createSharedSpeciesPublicTransfer({ withClient, repoRoot: options.repoRoot,
+    storageRoot: explorerStoragePaths({ repoRoot: options.repoRoot }).dataRoot, releaseBindings: options.websiteReleaseBindings }) : null;
   return {
-    speciesEditor, speciesWorkspace, speciesConflicts, speciesApproval, normalOffline, speciesCreation, speciesEnrichment,
+    // Native main process only. The local HTTP route dispatcher has no entry for this method.
+    getWindowsUpdateAccess: (origin, options) => client.getWindowsUpdateAccess(origin, options),
+    speciesEditor, speciesLifecycle, speciesMediaMaintenance, speciesWorkspace, speciesConflicts, speciesApproval,
+    normalOffline, speciesCreation, speciesEnrichment, websiteTransfer, lightroomWorkflow,
+    readLightroomHandoff: () => run(() => client.readLightroomHandoff()),
+    applyLightroomHandoff: payload => run(() => client.applyLightroomHandoff(payload)),
+    submitSpeciesIssue: (speciesId, input) => withClient((client, state) => {
+      const requiredBinding = issueBinding(state);
+      const { sourceScope, ...report } = input ?? {};
+      check(sourceScope === digest(transportJson([requiredBinding.baseUrl, requiredBinding.projectId, requiredBinding.userId])),
+        409, "species_issue_source_changed", "Bitte die Art im aktuellen Projekt erneut öffnen.");
+      return client.submitSpeciesIssue(speciesId, report, { requiredBinding });
+    }),
+    listSpeciesIssues: options => withClient((client, state) => client.listSpeciesIssues(options, { requiredBinding: issueBinding(state, true) })),
     // Node-only. The initial import supplies this revision and slot from its own journal.
     initialImportMedia: normalMediaReader ? (input, { signal } = {}) => withClient(async (activeClient, state) => {
       const { requiredBinding, speciesId, slot, expectedRevision, expectedDataHash } = input;
@@ -113,6 +157,30 @@ export function createExplorerSharedProjectService(options = {}) {
       speciesCreationSource = source; return true;
     },
     capabilities: () => run(() => client.capabilities()),
+    websiteReleaseAuthority: (expectedScope, bindings = [], verifyRevisions = true) => run(async () => {
+      await client.refresh();
+      const { status, permissions: access } = await permissions();
+      const user = status.user;
+      check(access.canApprove && digest(transportJson([status.baseUrl, status.projectId, user.id])) === expectedScope,
+        403, "forbidden", "Die öffentliche Übertragung benötigt die aktuelle Anmeldung mit Freigaberecht.");
+      const projectBinding = sharedWebsiteProjectBinding(status);
+      check(bindings.every(binding => binding.projectBinding === projectBinding), 409, "public_transfer_project_changed",
+        "Die übernommenen FN-Daten gehören zu einem anderen gemeinsamen Projekt. Bitte mit dem ursprünglichen Projekt verbinden.");
+      const authority = digest(transportJson([expectedScope, user.role, user.version]));
+      if (!verifyRevisions) return authority;
+      const requiredBinding = { baseUrl: status.baseUrl, projectId: status.projectId, userId: user.id, role: user.role, userVersion: user.version };
+      for (const binding of bindings) {
+        const object = await client.getObject("species", binding.speciesId, { requiredBinding }).catch(error => {
+          if (error.statusCode === 404) return null;
+          throw error;
+        });
+        const name = object?.data?.input?.german || binding.speciesId;
+        check(object?.revision === binding.revision && object.approval === "approved" && object.approvedRevision === binding.revision
+          && !object.localPending && !object.localConflict && digest(objectJson(object.data)) === binding.sourceDataHash,
+        409, "public_transfer_approval_changed", `Die gemeinsame Freigabe für ${name} hat sich geändert. Bitte die aktuelle Artfassung intern freigeben und die Website-Daten erneut vorbereiten.`);
+      }
+      return authority;
+    }),
     snapshot: async () => {
       if (working || speciesEnrichment.busy || closing || closed) {
         const cached = lastSnapshot ? structuredClone(lastSnapshot) : { schemaVersion: 1, status: { connection: "checking" },
@@ -123,10 +191,15 @@ export function createExplorerSharedProjectService(options = {}) {
       }
       return snapshot();
     },
+    comparisonSnapshot: ({ refresh = false } = {}) => run(async () => {
+      if (refresh) await client.refresh();
+      return snapshot({ serverOnly: true });
+    }),
     connect: (input) => run(async () => {
       // The client can accept the new account before its first catalog read finishes.
       users = []; devices = []; lastSnapshot = null;
       await client.connect(input);
+      if (lightroomDefaults) void lightroomWorkflow?.read().catch(() => {});
       return snapshot();
     }),
     disconnect: () => run(async () => { const result = await client.disconnect(); users = []; devices = []; return { ...await snapshot(), remoteLogoutConfirmed: result.remoteLogoutConfirmed }; }),
@@ -137,8 +210,10 @@ export function createExplorerSharedProjectService(options = {}) {
       return snapshot();
     }),
     sync: () => run(async () => { await client.sync(); return snapshot(); }),
-    list: () => run(async () => { const state = await permissions(); return (await client.listObjects()).map((object) => editable(object, { localView: state.permissions.canEdit })); }),
-    get: (kind, id) => run(async () => { const state = await permissions(); return editable(await client.getObject(kind, id), { localView: state.permissions.canEdit }); }),
+    list: () => run(async () => { const state = await permissions(); return (await client.listObjects()).map((object) => editable(object,
+      { localView: state.permissions.canEdit || state.status.editorUpdateRequired })); }),
+    get: (kind, id) => run(async () => { const state = await permissions(); return editable(await client.getObject(kind, id),
+      { localView: state.permissions.canEdit || state.status.editorUpdateRequired }); }),
     editExisting: (kind, id, input) => run(async () => {
       const current = await client.getObject(kind, id);
       check(input?.expectedEditRevision === stamp(current), 409, "local_object_changed", "Die angezeigte Fassung wurde inzwischen geändert. Bitte neu laden; deine Eingabe bleibt erhalten.");
@@ -191,6 +266,21 @@ export function createExplorerSharedProjectService(options = {}) {
     // Node-only capability for the typed website bridge; never serialized by snapshot or a route.
     createWebsiteAltSyncAdapter() {
       return Object.freeze({ status: () => client.status(), getObject: (...args) => client.getObject(...args),
+        readConfirmedPages: ({ objectId, sourceScope } = {}) => withClient(async (activeClient, state) => {
+          const { status, permissions } = state;
+          check(permissions.canEdit && ["online", "offline"].includes(status.connection) && status.projectId && status.user?.id,
+            403, "forbidden", "Gemeinsame Bildtexte benötigen eine redaktionelle Projektanmeldung.");
+          const binding = value => digest(canonicalJson([value.baseUrl, value.projectId, value.user?.id, value.user?.role,
+            value.user?.version ?? null, value.readOnlySession === true]));
+          const currentScope = binding(status);
+          check(!objectId || currentScope === sourceScope, 409, "website_alt_binding_changed", "Die Projektanmeldung wurde gewechselt. Bitte den gemeinsamen Stand neu lesen.");
+          const objects = objectId ? [await activeClient.getObject("page", objectId, { serverOnly: true })]
+            : (await activeClient.listObjects({ serverOnly: true })).filter(object => object.kind === "page" && object.data?.type === "website-alt-page");
+          const fresh = await activeClient.status();
+          check(!closing && binding(fresh) === currentScope && ["online", "offline"].includes(fresh.connection) && !fresh.editorUpdateRequired,
+            409, "website_alt_binding_changed", "Die Projektanmeldung wurde gewechselt. Bitte den gemeinsamen Stand neu lesen.");
+          return { sourceScope: currentScope, connection: fresh.connection, objects };
+        }),
         editExistingObject: (...args) => client.editExistingObject(...args), refresh: () => client.refresh(),
         sync: (...args) => client.sync(...args), createObject: (...args) => client.createObject(...args),
         listConflicts: (...args) => client.listConflicts(...args), resolveConflict: (...args) => client.resolveConflict(...args) });
@@ -199,6 +289,7 @@ export function createExplorerSharedProjectService(options = {}) {
       if (closed) return;
       closing = true;
       speciesEditor.close();
+      speciesLifecycle.close();
       speciesCreation.close();
       speciesConflicts.close();
       speciesApproval.close();

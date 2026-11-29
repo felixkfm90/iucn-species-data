@@ -21,7 +21,7 @@
     const removers = [], refreshers = new Set();
     const make = (tag, text, className) => { const node = documentRef.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node; };
     function listen(node, event, handler) { node.addEventListener(event, handler); removers.push(() => node.removeEventListener?.(event, handler)); }
-    function button(label) { const node = make("button", label); node.type = "button"; return node; }
+    function button(label) { const node = make("button", label, "edit-control"); node.type = "button"; return node; }
     function validateContext(context, getter, callback, key) {
       if (!context || !ID.test(context[key] || "") || typeof context.getBinding !== "function" || typeof context.isCurrent !== "function"
         || typeof context[getter] !== "function" || typeof context[callback] !== "function") throw new TypeError("Die Hilfe benötigt einen konkreten aktuellen Redaktionsanschluss.");

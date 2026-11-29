@@ -308,6 +308,16 @@ export function createWebsiteAltTextsService({ repoRoot, dataRoot, store,
   }
 
   return Object.freeze({ snapshot, discover, scan,
+    async readLocalDraftStatus() {
+      requireOpen();
+      if (currentJob || pendingOperations.size || keepingExisting) return { busy: true };
+      const { summary, pages } = await state.snapshot();
+      requireOpen();
+      if (currentJob || pendingOperations.size || keepingExisting) return { busy: true };
+      const review = pages.reduce((count, { images }) => count + images.filter(image =>
+        ["changed", "removed"].includes(image.status) && (image.draftSavedAt || image.approval)).length, 0);
+      return { known: true, drafts: summary.draft, approved: summary.approved, review };
+    },
     // Node-only capability for the page bridge. Never expose store methods as HTTP actions.
     createSharedSyncStoreAdapter() {
       const idle = () => {

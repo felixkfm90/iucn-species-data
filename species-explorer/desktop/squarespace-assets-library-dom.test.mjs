@@ -187,6 +187,24 @@ test("Uploadvorbereitung akzeptiert nur die saubere Mediathekwurzel mit eigenem 
   }
 });
 
+test("unqualifizierte Bibliotheksstarts liefern ausschließlich feste Diagnosewerte ohne Seitendaten", () => {
+  for (const [mutate, diagnostic] of [
+    [f => { f.document.URL += "?private=value"; }, "document-unbound"],
+    [f => { f.main.append(f.element("div", { role: "alert" }, "privater Inhalt")); }, "visible-blocker"],
+    [f => { f.main.children[0].ownText = "Anmelden"; }, "library-heading-unconfirmed"],
+    [f => { f.search.attrs.role = "textbox"; }, "library-search-unconfirmed"],
+    [f => { f.search.attrs["aria-expanded"] = "true"; }, "library-search-active"],
+    [f => { f.allFiles.ownText = "Private Gruppe"; }, "library-root-unconfirmed"],
+    [f => { f.field.form = {}; }, "library-upload-field-unconfirmed"],
+  ]) {
+    const f = fixture("root");
+    mutate(f);
+    assert.deepEqual(f.run({ operation: "start", diagnoseStart: true }), { diagnostic });
+    assert.deepEqual(f.assignments, []);
+    assert.deepEqual(f.searchActions, []);
+  }
+});
+
 test("Native Suche fokussiert und markiert nur das bestätigte Feld desselben Dokuments", () => {
   const root = fixture("root"), focus = { operation: "focus-search", epoch: EPOCH, previousQuery: "" };
   assert.equal(root.run({ ...focus, epoch: EPOCH + 1 }), false);

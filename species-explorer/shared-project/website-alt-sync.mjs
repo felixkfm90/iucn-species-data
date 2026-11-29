@@ -283,7 +283,13 @@ export function createWebsiteAltSync({ localStore, client, filename, localStorag
     link: (input = {}) => run(async () => {
       check(input.confirmed === true, 400, "website_alt_link_confirmation", "Die gemeinsame Seitenverknüpfung muss ausdrücklich bestätigt werden.");
       check(typeof input.expectedPageRevision === "string", 400, "website_alt_review_required", "Die angezeigte lokale Seitenfassung fehlt.");
-      const binding = await context({ write: true, recheck: true }), exported = await local(input.pageUrl, input.expectedPageRevision), id = websiteAltObjectId(exported.pageUrl), key = keyFor(binding, exported.pageUrl);
+      const binding = await context({ write: true, recheck: true });
+      if (input.expectedBinding !== undefined) {
+        const expected = input.expectedBinding;
+        check(expected && ["origin", "projectId", "userId", "role", "userVersion"].every(key => expected[key] === binding[key]),
+          409, "website_alt_binding_changed", "Projekt, Person oder Freigaberecht hat sich seit der angezeigten Auswahl geändert.");
+      }
+      const exported = await local(input.pageUrl, input.expectedPageRevision), id = websiteAltObjectId(exported.pageUrl), key = keyFor(binding, exported.pageUrl);
       const frame = encodeWebsiteAltPage(exported.page, { adoptUnlinkedApprovals: input.adoptUnlinkedApprovals === true });
       let link = db.prepare("SELECT * FROM links WHERE key=?").get(key);
       if (!link) { db.prepare("INSERT INTO links VALUES (?,?,?,?,?,?,?,NULL,NULL,'creating')").run(key, binding.origin, binding.projectId, binding.userId, exported.pageUrl, id, exported.pageRevision); link = linked(binding, exported.pageUrl); }

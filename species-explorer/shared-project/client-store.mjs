@@ -9,6 +9,7 @@ import { validateSealedEditorialRequest } from "./client-editorial-queue.mjs";
 import { CLIENT_NORMAL_SCHEMA,createClientNormalStore,assertClientNormalSchema } from './client-normal-media-store.mjs';
 import { normalMediaBinding } from './normal-media.mjs';
 import { CLIENT_ENRICHMENT_SCHEMA, createClientEnrichmentStore, readQueuedSpeciesEnrichment } from "./client-enrichment-store.mjs";
+import { EDITOR_PROTOCOL_STATE_PREFIX, isEditorProtocol, LEGACY_EDITOR_PROTOCOL } from "./editor-protocol.mjs";
 
 const pendingStates = "('queued','uncertain','conflict')";
 const cacheColumns={bindings:'id,base_url,project_id,user_id,user_json',state:'key,value',cache:'binding_id,kind,id,server_json,local_json,visible',
@@ -162,6 +163,18 @@ export function createSharedProjectClientStore({ filename, localStorageConfirmed
     }}),
     projectIds() { open(); return db.prepare("SELECT DISTINCT project_id FROM bindings ORDER BY project_id").all().map(row => row.project_id); },
     active() { open(); return binding(db.prepare("SELECT value FROM state WHERE key='active'").get()?.value ?? ""); },
+    readSpeciesCreation(id) {
+      open();
+      const row = db.prepare("SELECT value FROM state WHERE key=?").get(`guided-species:${id}`);
+      return row ? JSON.parse(row.value) : null;
+    },
+    writeSpeciesCreation(id, expected, next) { return tx(() => {
+      const key = `guided-species:${id}`, row = db.prepare("SELECT value FROM state WHERE key=?").get(key);
+      check((row?.value ?? null) === (expected === null ? null : canonicalJson(expected)),
+        409, "species_creation_journal_changed", "Dieser gespeicherte Artanlagestand wurde in einem anderen Fenster geändert.");
+      if (next) db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)").run(key, canonicalJson(next));
+      else db.prepare("DELETE FROM state WHERE key=?").run(key);
+    }); },
     bind({ baseUrl, projectId, user }) {
       check(typeof projectId === "string" && projectId.length <= 100 && user && typeof user.id === "string", 502, "invalid_response", "Die Projektidentität fehlt.");
       const id = digest(`${baseUrl}\n${projectId}\n${user.id}`);
@@ -180,6 +193,17 @@ export function createSharedProjectClientStore({ filename, localStorageConfirmed
           ...(Number.isSafeInteger(user.version) && user.version > 0 ? { version: user.version } : {}) };
         db.prepare("UPDATE bindings SET user_json=? WHERE id=?").run(canonicalJson(safeUser), id);
       });
+    },
+    minimumEditorProtocol(id) {
+      const value = db.prepare("SELECT value FROM state WHERE key=?").get(EDITOR_PROTOCOL_STATE_PREFIX + id)?.value;
+      const protocol = Number(value);
+      return isEditorProtocol(protocol) ? protocol : LEGACY_EDITOR_PROTOCOL;
+    },
+    saveMinimumEditorProtocol(id, protocol) {
+      check(binding(id) && isEditorProtocol(protocol), 502, "invalid_response", "Die Kompatibilität des Projektdiensts ist nicht eindeutig bestätigt.");
+      const key = EDITOR_PROTOCOL_STATE_PREFIX + id;
+      if (protocol === LEGACY_EDITOR_PROTOCOL) db.prepare("DELETE FROM state WHERE key=?").run(key);
+      else db.prepare("INSERT OR REPLACE INTO state VALUES (?,?)").run(key, String(protocol));
     },
     saveObjects(id, objects) { return tx(() => {
       db.prepare("UPDATE cache SET visible=0 WHERE binding_id=?").run(id);

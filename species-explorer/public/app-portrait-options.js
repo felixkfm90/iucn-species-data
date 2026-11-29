@@ -366,6 +366,28 @@
       for (const control of host.querySelectorAll("select, input")) control.disabled = busy;
     };
 
+    const captureDraft = () => ({
+      ...getValue(),
+      detailSubject: host.querySelector("[data-portrait-detail-subject]")?.value || "",
+      expanded: panel.open,
+    });
+    const restoreDraft = (draft) => {
+      for (const group of GENERAL_GROUPS) {
+        for (const [key, , options] of group.fields) {
+          const select = getSelect(key);
+          if (select && options.some(([value]) => value === draft[key])) select.value = draft[key];
+        }
+      }
+      for (const select of host.querySelectorAll("[data-portrait-class-option]")) {
+        const value = draft.classOptions[select.dataset.portraitOption];
+        if (Array.from(select.options).some(option => option.value === value)) select.value = value;
+      }
+      const detailInput = host.querySelector("[data-portrait-detail-subject]");
+      if (detailInput) detailInput.value = draft.detailSubject;
+      panel.open = draft.expanded;
+      changedLabels();
+    };
+
     host.addEventListener("change", (event) => {
       if (!event.target.matches("select, input")) return;
       changedLabels();
@@ -379,7 +401,7 @@
 
     updateDetailField();
     renderClassOptions();
-    return Object.freeze({ getValue, validate, reset, setClassName, setBusy });
+    return Object.freeze({ getValue, validate, reset, setClassName, setBusy, captureDraft, restoreDraft });
   }
 
   global.SpeciesExplorerPortraitOptions = Object.freeze({

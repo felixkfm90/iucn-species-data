@@ -106,8 +106,14 @@ export function squarespacePageSettingsControlsDom({ operation, pageUrl, expecte
   if (!matches(state, expected)) return unqualified;
   if (operation === "settings-close") return state.saveAvailable ? null : clickPoint(bound.close);
   if (operation === "settings-disable") {
-    return state.enabled && !state.saveAvailable
-      ? clickPoint(bound.activation, hit => hit === bound.activation || hit === bound.toggleLabel) : null;
+    const { activation, toggleLabel } = bound;
+    if (!state.enabled || state.saveAvailable || !enabled(activation)) return null;
+    // Squarespace overlays the one-pixel native checkbox with its visible label.
+    return clickPoint(toggleLabel, hit => {
+      if (!toggleLabel.contains(hit)) return false;
+      const control = hit.closest('button,input,select,textarea,a,label,[role="button"],[role="switch"]');
+      return control === activation || control === toggleLabel;
+    });
   }
   if (operation === "settings-save") {
     const errors = all(bound.dialog, '[role="alert"],[aria-invalid="true"]').some(visible)

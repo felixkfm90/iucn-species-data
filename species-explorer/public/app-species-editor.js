@@ -38,6 +38,7 @@
 
     function setupSpeciesEditor(species) {
       const source = species.source === "shared-project" ? "shared-project" : "local", sourceEpoch = state.workspaceEpoch || 0;
+      const localMediaAction = (selector) => source === "local" ? elements.detailPanel.querySelector(selector) : null;
       const fetchJson = (url, options) => {
         if ((state.workspace || "local") !== source || (state.workspaceEpoch || 0) !== sourceEpoch) {
           return Promise.reject(new Error("Der Artbestand oder die Projektanmeldung wurde gewechselt. Bitte die Art erneut öffnen."));
@@ -47,6 +48,8 @@
         }
         return fetchJsonImpl(url, options);
       };
+      global.SpeciesExplorerRubricsEditor?.setupRubricsEditor({ detailPanel: elements.detailPanel, species, state, fetchJson, loadData,
+        createDialogController, createMessageSetter, hasOpenDialog });
       const dialog = elements.detailPanel.querySelector(".edit-dialog");
       const openButtons = [...elements.detailPanel.querySelectorAll(".edit-species-open")];
       const closeButtons = [...elements.detailPanel.querySelectorAll(".edit-cancel")];
@@ -73,8 +76,8 @@
       const mapSaveButton = elements.detailPanel.querySelector(".map-save-button");
       const mapAutoSearchButton = elements.detailPanel.querySelector(".map-auto-search-button");
       const mapBrowserLink = elements.detailPanel.querySelector(".map-browser-link");
-      const mapDeleteButton = elements.detailPanel.querySelector(".map-delete-button");
-      const mapRestoreButton = elements.detailPanel.querySelector(".map-restore-button");
+      const mapDeleteButton = localMediaAction(".map-delete-button");
+      const mapRestoreButton = localMediaAction(".map-restore-button");
       const soundFileInput = elements.detailPanel.querySelector(".sound-file-input");
       const soundReasonInput = elements.detailPanel.querySelector(".sound-reason-input");
       const soundMessage = elements.detailPanel.querySelector(".sound-edit-message");
@@ -92,8 +95,8 @@
       const soundSaveButton = elements.detailPanel.querySelector(".sound-save-button");
       const soundRejectCurrentButton = elements.detailPanel.querySelector(".sound-reject-current-button");
       const soundAutoSearchButton = elements.detailPanel.querySelector(".sound-auto-search-button");
-      const soundDeleteButton = elements.detailPanel.querySelector(".sound-delete-button");
-      const soundRestoreButton = elements.detailPanel.querySelector(".sound-restore-button");
+      const soundDeleteButton = localMediaAction(".sound-delete-button");
+      const soundRestoreButton = localMediaAction(".sound-restore-button");
       const soundSegmentEditor = elements.detailPanel.querySelector(".sound-segment-editor");
       const soundSegmentList = elements.detailPanel.querySelector(".sound-segment-list");
       const soundSegmentAddButton = elements.detailPanel.querySelector(".sound-segment-add");
@@ -114,8 +117,8 @@
       const portraitPreviewButton = elements.detailPanel.querySelector(".portrait-preview-button");
       const portraitKeepButton = elements.detailPanel.querySelector(".portrait-keep-button");
       const portraitSaveButton = elements.detailPanel.querySelector(".portrait-save-button");
-      const portraitDeleteButton = elements.detailPanel.querySelector(".portrait-delete-button");
-      const portraitRestoreButton = elements.detailPanel.querySelector(".portrait-restore-button");
+      const portraitDeleteButton = localMediaAction(".portrait-delete-button");
+      const portraitRestoreButton = localMediaAction(".portrait-restore-button");
       const taxonomyFields = [...elements.detailPanel.querySelectorAll("[data-taxonomy-field]")];
       const taxonomyReasonInput = elements.detailPanel.querySelector(".taxonomy-reason-input");
       const taxonomyMessage = elements.detailPanel.querySelector(".taxonomy-edit-message");
@@ -401,9 +404,10 @@
           return;
         }
         if (event.target.closest(".sound-edit-section")) {
-          resetSoundPreview();
+          const editingSegment = Boolean(event.target.closest(".sound-segment-editor"));
+          resetSoundPreview({ keepCurrentPosition: editingSegment });
           setSoundMessage(
-            event.target.closest(".sound-segment-editor")
+            editingSegment
               ? "Schnittmarken geändert. Bitte die Schnittvorschau erneut erstellen."
               : "Sound oder Credits geändert. Bitte die Vorschau erneut erstellen.",
             "info",

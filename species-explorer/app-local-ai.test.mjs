@@ -23,12 +23,14 @@ function element(tag) {
   };
 }
 function harness(options = {}) {
+  const page = element("window");
   const body = element("body"), nodes = [], timers = new Map(), calls = [], confirmations = [], jobs = new Map(), applied = [];
   let clock = 0, sequence = 0, nextTimer = 0, dialogOptions, controller, current = true, confirm = options.confirm ?? true;
   let backend = { available: true, cache: { status: options.installed === false ? "not-installed" : "ready", totalBytes: 3_400_000_000, downloadedBytes: 0 },
     installing: false, installError: "", busy: false, worker: { state: "idle", busy: false, ownWorkerActive: false, errorCode: "" }, jobs: [] };
   const documentRef = { body, createElement(tag) { const node = element(tag); nodes.push(node); return node; } };
   const context = vm.createContext({ document: documentRef, URL, AbortController,
+    addEventListener: page.addEventListener, removeEventListener: page.removeEventListener,
     setTimeout(fn, delay) { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; }, clearTimeout(id) { timers.delete(id); } });
   new vm.Script(existingPreviewPolicy).runInContext(context); new vm.Script(source).runInContext(context);
   const api = context.SpeciesExplorerLocalAi;
@@ -59,7 +61,7 @@ function harness(options = {}) {
     context: { title: "Athen", pageType: "travel-detail" }, isCurrent: async () => current,
     async applyProposal(text, caption) { applied.push({ text, caption }); return options.apply ? options.apply(text, caption) : undefined; } };
   let pageInput, languageInput;
-  return { api, controller, body, nodes, timers, calls, confirmations, jobs, applied, find, input,
+  return { api, controller, page, body, nodes, timers, calls, confirmations, jobs, applied, find, input,
     async open(overrides) { return controller.openForImage({ ...input, ...overrides }); },
     async openPage(kind = "alt-text", overrides = {}) {
       const scope = "1".repeat(64), sourceId = `source-${"3".repeat(64)}`;
@@ -123,6 +125,19 @@ test("opening is status-only, shows the existing safe preview, and never starts 
   assert.equal(h.find("img").src, PREVIEW); assert.equal(h.find("button", "Vorschlag erstellen").disabled, true);
   assert.match(h.find("p", "Optional:").textContent, /3,4 GB/); assert.equal(h.controller.hasUnsavedChanges(), false);
   await h.controller.dispose(); assert.equal(h.body.children.length, 0); assert.equal(h.timers.size, 0);
+});
+
+test("beim Verlassen der Seite räumt die Bildtexthilfe den eigenen Auftrag und Dialog auf", async () => {
+  const h = harness();
+  await h.open();
+  await h.click("Vorschlag erstellen");
+  assert.equal(h.jobs.get("job-1")?.status, "running");
+  h.page.emit("pagehide");
+  await flush();
+  assert.equal(h.jobs.get("job-1").status, "cancelled");
+  assert.equal(h.body.children.length, 0);
+  assert.equal(h.confirmations.length, 0);
+  assert.equal(h.timers.size, 0);
 });
 
 test("Einrichtungsfehler zeigt die konkrete sichere Cachemeldung und bleibt für einen bewussten neuen Versuch offen", async () => {

@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = await readFile(new URL("./public/app-species-actions.js", import.meta.url), "utf8");
-const context = vm.createContext({});
+const context = vm.createContext({ crypto: globalThis.crypto });
 new vm.Script(source, { filename: "app-species-actions.js" }).runInContext(context);
 const actionsModule = context.SpeciesExplorerSpeciesActions;
 
@@ -14,6 +14,8 @@ class ApprovalElement {
   get textContent() { return this._text + this.children.map(child => child.textContent).join(""); }
   set innerHTML(_value) { throw new Error("Approval content must use safe DOM nodes."); }
   append(...children) { this.children.push(...children); }
+  appendChild(child) { this.append(child); }
+  get childElementCount() { return this.children.length; }
   replaceChildren(...children) { this._text = ""; this.children = [...children]; }
   addEventListener(type, listener) { const values = this.listeners.get(type) || []; values.push(listener); this.listeners.set(type, values); }
   querySelectorAll(selector) { return approvalNodes(this).filter(node => selector.startsWith(".") ? node.className.split(/\s+/).includes(selector.slice(1)) : node.tagName.toLowerCase() === selector); }
@@ -24,6 +26,104 @@ const approvalNodes = root => root.children.flatMap(child => [child, ...approval
 const cloneApproval = value => JSON.parse(JSON.stringify(value));
 const approvalDeferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; };
 async function settleApproval() { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); }
+
+function createIssueFixture(fetchJson, { editor = true } = {}) {
+  const panel = new ApprovalElement();
+  const child = (parent, className, tag) => {
+    const node = new ApprovalElement(tag);
+    node.className = className;
+    parent.append(node);
+    return node;
+  };
+  const list = child(panel, "species-issue-list-dialog");
+  const items = child(list, "species-issue-list-items");
+  const more = child(list, "species-issue-list-next", "button");
+  const close = child(list, "species-issue-list-close", "button");
+  child(list, "species-issue-list-message");
+  const open = child(panel, "species-issue-list-open", "button");
+  const report = child(panel, "species-issue-dialog");
+  const form = child(report, "species-issue-form");
+  const submit = child(form, "", "button");
+  form.querySelector = () => submit;
+  form.elements = { contactEmail: { value: "test@example.org" }, message: { value: "Falsche Bildunterschrift" } };
+  let resets = 0;
+  form.reset = () => { resets++; };
+  const message = child(report, "species-issue-message");
+  const reportOpen = child(panel, "species-issue-open", "button");
+  const state = { workspace: "shared-project", selectedId: "testkauz", workspaceEpoch: 1, editMode: editor,
+    workspaceStatus: { sourceScope: "issue-scope", connection: "online", readOnlySession: !editor, permissions: { canRead: true, canEdit: editor } } };
+  const actions = actionsModule.createSpeciesActionsController({ state, elements: { detailPanel: panel }, fetchJson,
+    showQuickConfirm: async () => false, escapeHtml: String, backupRetentionText: () => "", releaseDetailMedia() {},
+    loadData: async () => {}, documentRef: { createElement: tag => new ApprovalElement(tag) },
+    createDialogController({ dialog, closeButtons, afterClose }) {
+      const controller = { open() { dialog.open = true; }, close() { if (dialog.open) { dialog.open = false; afterClose?.(); } },
+        isOpen: () => dialog.open };
+      for (const button of closeButtons) button.addEventListener("click", () => controller.close());
+      return controller;
+    } });
+  actions.setupSpeciesApproval({ id: "testkauz", source: "shared-project", revision: "confirmed-revision", sourceScope: "issue-scope" });
+  return { actions, state, list, items, more, open, close, reportOpen, form, message, get resets() { return resets; } };
+}
+
+const issuePage = { reports: [{ speciesId: "testkauz", message: "Falsche Bildunterschrift", contactEmail: "test@example.org" }], next: "next-page" };
+
+test("Fehlermeldungen der Redaktion bleiben nach dem Schließen einer laufenden Abfrage verborgen", async () => {
+  const pending = approvalDeferred();
+  const fixture = createIssueFixture(() => pending.promise);
+  await fixture.open.emit("click");
+  await fixture.close.emit("click");
+  pending.resolve(issuePage);
+  await settleApproval();
+  assert.equal(fixture.list.open, false);
+  assert.equal(fixture.items.childElementCount, 0);
+  assert.equal(fixture.more.hidden, true);
+});
+
+test("Lesemodus und eine nur lesende Sitzung schließen die Redaktion und entfernen geladene Kontakte", async () => {
+  for (const downgrade of [state => { state.editMode = false; }, state => { state.workspaceStatus.readOnlySession = true; }]) {
+    const fixture = createIssueFixture(async () => issuePage);
+    await fixture.open.emit("click");
+    await settleApproval();
+    assert.match(fixture.items.textContent, /test@example.org/);
+    downgrade(fixture.state);
+    fixture.actions.renderSpeciesActions();
+    assert.equal(fixture.list.open, false);
+    assert.equal(fixture.items.childElementCount, 0);
+    assert.equal(fixture.open.disabled, true);
+  }
+});
+
+test("ein Leser kann eine Fehlermeldung senden und nach einer unpassenden Bestätigung mit derselben Kennung wiederholen", async () => {
+  const requestIds = [];
+  const fixture = createIssueFixture(async (_url, { body }) => {
+    const { requestId, expectedRevision } = JSON.parse(body);
+    requestIds.push(requestId);
+    return { id: requestIds.length === 1 ? "different-report" : requestId, speciesId: "testkauz", reportedRevision: expectedRevision };
+  }, { editor: false });
+  await fixture.reportOpen.emit("click");
+  await fixture.form.emit("submit");
+  assert.equal(fixture.resets, 0);
+  assert.match(fixture.message.textContent, /nicht eindeutig bestätigt/);
+  await fixture.form.emit("submit");
+  assert.deepEqual(requestIds, [requestIds[0], requestIds[0]]);
+  assert.equal(fixture.resets, 1);
+});
+
+test("der Meldetext bleibt bei einem Verbindungswechsel während des Sendens erhalten", async () => {
+  const fixture = createIssueFixture(async () => {
+    fixture.state.workspaceStatus.connection = "offline";
+    throw new Error("Projektverbindung unterbrochen.");
+  }, { editor: false });
+  await fixture.reportOpen.emit("click");
+  await fixture.form.emit("submit");
+  assert.equal(fixture.resets, 0);
+  assert.equal(fixture.reportOpen.disabled, true);
+  assert.equal(fixture.form.querySelector().disabled, true);
+  assert.match(fixture.message.textContent, /Projektverbindung unterbrochen/);
+  fixture.state.workspaceStatus.connection = "online";
+  fixture.actions.renderSpeciesActions();
+  assert.equal(fixture.form.querySelector().disabled, false);
+});
 const approvalFiles = [{ slot: "portrait.webp", label: "Artporträt", bytes: 123 }, { slot: "map.jpg", label: "Verbreitungskarte", bytes: 456 }];
 function approvalPreview({ modern = false, missing = false, preparation = false, alreadyApproved = false } = {}, serial = 1) {
   const species = { id: "fixture-owl", revision: "server-revision", ordinal: 3, germanName: "Testkauz", scientificName: "Strix fixture", englishName: "Fixture owl",
@@ -81,7 +181,8 @@ function createApprovalFixture(options = {}) {
       for (const item of approvalNodes(node)) if (["IMG", "AUDIO"].includes(item.tagName)) item.src = "";
     }, loadData: async () => { loaded++; }, delay: async () => {} });
   fixture.controller = controller;
-  fixture.approval = controller.setupSpeciesApproval({ id: "fixture-owl", source: "shared-project", canApprove: true, sourceScope: "approval-scope", revision: "server-revision", editRevision: "edit-revision" });
+  fixture.approval = controller.setupSpeciesApproval({ id: "fixture-owl", source: "shared-project", canApprove: true, sourceScope: "approval-scope",
+    revision: "server-revision", editRevision: "edit-revision", ...(options.projectFiles ? { assets: { portrait: { projectFileBound: true } } } : {}) });
   fixture.provide = () => approvalNodes(content).find(node => node.tagName === "BUTTON" && node.textContent === "Artdateien bereitstellen");
   fixture.click = async node => { assert.ok(node); await node.emit("click"); await settleApproval(); };
   return fixture;
@@ -94,9 +195,41 @@ test("legacy approval rendering and its token payload remain unchanged", async (
   await f.click(f.apply); assert.deepEqual(f.calls[1].body, { token: "approval-token-1" }); assert.equal(f.loaded, 1);
 });
 
+test("legacy draft with bound originals reaches the verified file path from a fresh or reopened preview", async () => {
+  const f = createApprovalFixture({ projectFiles: true, request(call) {
+    if (call.url.endsWith("/preview") && call.body.readerCatalogVersion === 2) {
+      const result = approvalPreview({ modern: true, missing: true, preparation: true });
+      result.readerSpecies.content = { kind: "legacy-sections", sections: approvalPreview().readerSpecies.sections };
+      return result;
+    }
+  } });
+  const files = () => approvalNodes(f.content).find(node => node.tagName === "BUTTON" && node.textContent === "Gebundene Artdateien prüfen");
+  await f.click(f.open);
+  assert.equal(f.apply.disabled, true);
+  await f.approval.approve();
+  assert.equal(f.calls.some(call => call.url.endsWith("/approve")), false);
+  assert.match(f.message.textContent, /vor der Freigabe prüfen/);
+  const discarded = files();
+  await f.click(f.close);
+  await discarded.emit("click", { force: true });
+  assert.equal(f.calls.length, 1);
+  await f.click(f.open);
+  await f.click(files());
+  assert.equal(f.calls.at(-1).body.readerCatalogVersion, 2);
+  assert.ok(f.provide());
+  assert.equal(f.apply.disabled, true);
+  assert.equal(f.calls.some(call => call.url.endsWith("/provide-media") || call.url.endsWith("/approve")), false);
+});
+
 test("Reader2 approval presents rich text, sources, image usage order and private availability without raw source data or invented media urls", async () => {
-  const f = createApprovalFixture({ modern: true }); await f.click(f.open);
+  const overviewText = "Erster Absatz der Regionsübersicht.\n\nZweiter Absatz der Regionsübersicht.";
+  const f = createApprovalFixture({ modern: true, request(call) {
+    if (call.url.endsWith("/preview")) {
+      const result = approvalPreview({ modern: true }); result.readerSpecies.overviewText = overviewText; return result;
+    }
+  } }); await f.click(f.open);
   assert.equal(f.apply.disabled, false);
+  assert.ok(f.content.textContent.includes(overviewText));
   for (const text of ["Redaktioneller Titel", "Erhaltene Einleitung", "Kräftiger Schnabel", "Erster Punkt", "Zweiter Punkt", "Abschnittsquelle", "Seitenquelle", "Bewusst leer gelassen", "Exakter Alternativtext ohne Punkt", "Bewusst dekorativ"]) assert.ok(f.content.textContent.includes(text), text);
   assert.ok(f.content.textContent.indexOf("Erste sichtbare Beschriftung") < f.content.textContent.indexOf("Zweite sichtbare Beschriftung"));
   assert.doesNotMatch(f.content.textContent, /PRIVATE_|[a-f0-9]{64}|sourceBindings|schemaVersion|normal-|image-11111111/);
@@ -109,7 +242,7 @@ test("Reader2 also preserves a legacy-section species while showing the extended
   const f = createApprovalFixture({ modern: true, request(call) {
     if (call.url.endsWith("/preview")) { const result = approvalPreview({ modern: true }); result.readerSpecies.content = { kind: "legacy-sections", sections: approvalPreview().readerSpecies.sections }; return result; }
   } });
-  await f.click(f.open); assert.match(f.content.textContent, /Vorhandener öffentlicher Text/); assert.match(f.content.textContent, /Datei im gemeinsamen Projekt bereitgestellt/);
+  await f.click(f.open); assert.match(f.content.textContent, /Vorhandener öffentlicher Text/); assert.match(f.content.textContent, /Datei im Projekt bereitgestellt/);
   assert.equal(f.apply.disabled, false); assert.doesNotMatch(f.content.textContent, /PRIVATE_|[a-f0-9]{64}/);
 });
 

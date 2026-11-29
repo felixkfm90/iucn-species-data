@@ -84,14 +84,15 @@ export function resolveFfprobePath(ffmpegPath = "ffmpeg") {
   return "ffprobe";
 }
 
-export async function probeSoundDuration({ inputPath, ffmpegPath = "ffmpeg" }) {
+export async function probeSoundDuration({ inputPath, ffmpegPath = "ffmpeg", signal }) {
   const ffprobePath = resolveFfprobePath(ffmpegPath);
   const run = await runProcess(ffprobePath, [
     "-v", "error",
     "-show_entries", "format=duration",
     "-of", "default=noprint_wrappers=1:nokey=1",
     inputPath,
-  ]);
+  ], signal);
+  signal?.throwIfAborted();
   const duration = Number(String(run.stdout).trim());
   if (run.status !== 0 || !Number.isFinite(duration) || duration <= 0) {
     const details = String(run.stderr || run.stdout).trim();
@@ -106,7 +107,9 @@ export async function renderSoundSegments({
   segments,
   durationSeconds,
   ffmpegPath = "ffmpeg",
+  signal,
 }) {
+  signal?.throwIfAborted();
   const normalized = normalizeSoundSegments(segments, durationSeconds);
   await mkdir(dirname(outputPath), { recursive: true });
   const filter = buildSoundSegmentFilter(normalized.segments);
@@ -120,7 +123,8 @@ export async function renderSoundSegments({
     "-b:a", "192k",
     outputPath,
   ];
-  const run = await runProcess(ffmpegPath, args);
+  const run = await runProcess(ffmpegPath, args, signal);
+  signal?.throwIfAborted();
   if (run.status !== 0) {
     const details = String(run.stderr || run.stdout).trim();
     throw new Error(`Schnittvorschau konnte nicht erzeugt werden${details ? `: ${details}` : ""}`);
@@ -133,19 +137,18 @@ export async function renderSoundSegments({
   };
 }
 
-function runProcess(command, args) {
+function runProcess(command, args, signal) {
   return new Promise((resolveRun) => {
     const child = spawn(command, args, {
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
+      signal,
     });
     let stdout = "";
     let stderr = "";
     child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
     child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
-    child.on("error", (error) => {
-      resolveRun({ status: 1, stdout, stderr: `${stderr}${error.message}` });
-    });
+    child.on("error", (error) => { stderr += error.message; });
     child.on("close", (status) => {
       resolveRun({ status: Number.isInteger(status) ? status : 1, stdout, stderr });
     });

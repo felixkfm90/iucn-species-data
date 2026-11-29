@@ -74,7 +74,7 @@ export function createSpeciesCreateOperations({
     return await assertTaxonomyAssignable(id);
   }
 
-  async function inspectNewSpecies(payload) {
+  async function inspectSpeciesInput(payload) {
     const { values, errors, fieldErrors } = validateNewSpeciesValues(payload?.values);
     if (errors.length) {
       const error = new Error("Eingaben sind ungültig");
@@ -87,6 +87,13 @@ export function createSpeciesCreateOperations({
     const masterTaxonId = selectedMasterId(payload);
     const taxonomyReference = selectedTaxonomyReference(payload);
     const selectedTaxon = await assertSelectedTaxon(taxonomyReference);
+    return { values, ...buildNewSpeciesEntry(values), masterTaxonId, taxonomyReference,
+      taxonomyBinding: selectedTaxon?.assignmentBinding || null };
+  }
+
+  async function inspectNewSpecies(payload) {
+    const inspected = await inspectSpeciesInput(payload);
+    const { entry, derived } = inspected;
     const sourceText = await readFile(speciesListPath, "utf8");
     const inputList = JSON.parse(sourceText);
     if (!Array.isArray(inputList)) {
@@ -95,11 +102,9 @@ export function createSpeciesCreateOperations({
       throw error;
     }
 
-    const { entry, derived } = buildNewSpeciesEntry(values);
-    const currentModel = getModel();
     const collisions = findNewSpeciesCollisions({
       inputList,
-      model: currentModel,
+      model: getModel(),
       entry,
       derived,
       repoRoot,
@@ -123,19 +128,15 @@ export function createSpeciesCreateOperations({
       throw error;
     }
 
-    return { values, entry, derived, masterTaxonId, taxonomyReference, taxonomyBinding: selectedTaxon?.assignmentBinding || null,
-      sourceRevision: hashText(sourceText), sourceHash: hashText(JSON.stringify({ sourceRevision: hashText(sourceText),
-        taxonomyReference, taxonomyBinding: selectedTaxon?.assignmentBinding || null,
-        model: currentModel.species.map(item => [item.id, item.slug, item.germanName, item.scientificName, item.safeName]).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))) })) };
+    return { ...inspected, sourceRevision: hashText(sourceText) };
   }
 
   async function prepareSharedNewSpecies(payload) {
-    const inspected = await inspectNewSpecies(payload);
-    // Keep the selected reference and its actual local provenance on the working
-    // input. No generated taxonomy, media, or public URL is invented here.
-    return { values: inspected.values, derived: inspected.derived, sourceHash: inspected.sourceHash,
-      entry: { ...inspected.entry, ...(inspected.taxonomyReference ? { taxonomyReference: inspected.taxonomyReference,
-        taxonomyBinding: inspected.taxonomyBinding, ...(inspected.masterTaxonId ? { masterTaxonId: inspected.masterTaxonId } : {}) } : {}) } };
+    const { values, derived, entry, taxonomyReference, taxonomyBinding, masterTaxonId } = await inspectSpeciesInput(payload);
+    // Duplicate names and identities are checked against the shared project during review and creation.
+    const input = { ...entry, ...(taxonomyReference && { taxonomyReference, taxonomyBinding,
+      ...(masterTaxonId && { masterTaxonId }) }) };
+    return { values, derived, entry: input, sourceHash: hashText(JSON.stringify({ entry: input, derived })) };
   }
 
   async function previewNewSpecies(payload) {

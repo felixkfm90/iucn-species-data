@@ -1,3 +1,5 @@
+import { verifyRegionalWebsiteSpecies, websiteSpeciesSlug } from "./website-regional-species.mjs";
+
 const ORIGIN = "https://www.fnwildlifetravel.de";
 export const FN_SITEMAP_URL = `${ORIGIN}/sitemap.xml`;
 const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
@@ -84,6 +86,7 @@ export function parseWebsiteSitemap(xml) {
 export function createWebsiteSpeciesPagesService({ fetchImpl = globalThis.fetch, now = Date.now,
   ttlMs = 5 * 60 * 1000, timeoutMs = 8000, retryMs = 30000 } = {}) {
   let latest = null, inflight = null, nextAttempt = -Infinity, requestSequence = 0;
+  let regionalCheck;
   const copy = (value) => ({ ...value, pages: value.pages.map((page) => ({ ...page })) });
 
   async function discover() {
@@ -159,15 +162,47 @@ export function createWebsiteSpeciesPagesService({ fetchImpl = globalThis.fetch,
         pages: latest?.pages || [], cached: Boolean(latest?.checkedAt),
         error: `FN-Website derzeit nicht prüfbar. ${error.message}` };
       nextAttempt = now() + retryMs;
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); regionalCheck = undefined; }
     return latest;
   }
 
-  return Object.freeze({ async snapshot({ refresh = false } = {}) {
+  async function sitemapSnapshot(refresh) {
     if (inflight) return copy(await inflight);
     if (latest && !refresh && now() < nextAttempt) return { ...copy(latest), cached: true };
     inflight = discover();
     try { return copy(await inflight); }
     finally { inflight = null; }
+  }
+
+  async function regionalPages(pages, pending) {
+    const deadline = new AbortController();
+    const unchecked = new Set();
+    let timer;
+    const elapsed = new Promise(resolve => {
+      timer = setTimeout(() => { deadline.abort(); resolve(null); }, timeoutMs);
+    });
+    try {
+      const result = await Promise.race([elapsed, verifyRegionalWebsiteSpecies(pages, pending, { timeoutMs,
+        onUnavailable: slugs => { for (const slug of slugs) unchecked.add(slug); },
+        fetchImpl: (url, options) => fetchImpl(url, { ...options, signal: AbortSignal.any([options.signal, deadline.signal]) }),
+      })]);
+      return result ? { resolved: result, uncheckedSlugs: [...unchecked].sort() } : { resolved: new Map(), uncheckedSlugs: pending };
+    } catch { return { resolved: new Map(), uncheckedSlugs: pending }; }
+    finally { clearTimeout(timer); }
+  }
+
+  return Object.freeze({ async snapshot({ refresh = false, knownSlugs = [] } = {}) {
+    const sitemap = await sitemapSnapshot(refresh);
+    if (sitemap.status !== "ready" || !knownSlugs.length) return sitemap;
+    const indexed = new Set(sitemap.pages.map(page => page.slug));
+    const pending = [...new Set(knownSlugs)].filter(slug => typeof slug === "string" && slug.length <= 120
+      && websiteSpeciesSlug.test(slug) && !indexed.has(slug)).sort();
+    if (!pending.length) return sitemap;
+    if (pending.length > 24) return { ...sitemap, uncheckedSlugs: pending };
+    const key = JSON.stringify(pending);
+    if (regionalCheck?.key !== key) regionalCheck = { key, promise: regionalPages(sitemap.pages, pending) };
+    const { resolved, uncheckedSlugs } = await regionalCheck.promise;
+    return { ...sitemap, pages: [...sitemap.pages, ...[...resolved].map(([slug, { url }]) => ({ slug, url }))]
+      .sort((a, b) => a.url.localeCompare(b.url)), ...(uncheckedSlugs.length ? { uncheckedSlugs: [...uncheckedSlugs] } : {}) };
   } });
 }

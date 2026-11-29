@@ -9,9 +9,12 @@ import { buildSpeciesContent, readSpeciesMedia, exportSpeciesCatalog, createSpec
 import { captureSpeciesPages } from "./capture.mjs";
 import { validateSpeciesSnapshot } from "./validate.mjs";
 import { buildCatalog } from "../shared-project/catalog.mjs";
-import { buildPublicCatalogRelease, discoverPublicCatalogSources, fetchPublicCatalogSource, readPublicCatalogBaseline, selectPublicCatalogSpecies,
-  readPublicCatalogOverviewTexts, verifyPublicCatalogCandidate, verifyRegionalCatalogAdditions } from "../../mobile/tool/stage-public-catalog.mjs";
+import { buildPublicCatalogRelease, discoverPublicCatalogSources, fetchPublicCatalogSource, readPublicCatalogBaseline,
+  readPublicCatalogOverviewTexts, selectPublicCatalogSpecies, verifyPublicCatalogCandidate } from "../../mobile/tool/stage-public-catalog.mjs";
+import { verifyRegionalWebsiteSpecies } from "../website-regional-species.mjs";
+import { validatePublicAppCatalog } from "./public-app-catalog.mjs";
 import { BUNDLED_SPECIES_SOURCE } from "./bundled.mjs";
+import { validatePublicSpeciesAliases, verifyWebsiteSpeciesAlias } from "./public-identity.mjs";
 
 const fixtures = new URL("./fixtures/", import.meta.url);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -24,11 +27,74 @@ const html = '<main><div class="sqs-block-html" id="heading"><h3>Testkauz</h3><h
 const pageUrl = "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/fixtureowl";
 const baselineFor = (catalog, source = "published") => ({ source, sha256: digest(`${JSON.stringify(catalog)}\n`), catalog });
 
+test("eine umbenannte Art behält ihre installierte Katalogkennung und lädt den neuen Medienpfad", async () => {
+  const slug = "strixcorrecta", newUrl = pageUrl.replace("fixtureowl", slug);
+  const source = { ...record(slug), Species: "correcta", "Wissenschaftlicher Name": "Strix correcta", "Deutscher Name": "Waldkauz" };
+  const media = localMedia();
+  for (const [role, contents] of [["portrait", "portrait"], ["map", "map"]]) {
+    const asset = media.media[role];
+    asset.id = `${slug}:${role}`;
+    asset.url = asset.url.replace("Testkauz", "Waldkauz");
+    Object.assign(asset, { sha256: digest(contents), bytes: contents.length, mimeType: role === "map" ? "image/jpeg" : "image/webp" });
+  }
+  const withCanonical = url => `<!doctype html><html><head><title>Waldkauz</title><link rel="canonical" href="${url}"></head><body>${html}</body></html>`;
+  const canonical = withCanonical(newUrl);
+  const result = buildSpeciesContent({ record: source, pageUrl: newUrl, html: canonical, localMedia: media });
+  const catalog = buildCatalog({ revision: "candidate", generatedAt: "2026-11-19T18:00:00.000Z", species: [result.data] });
+  const old = { ...result.data, id: "fixtureowl", commonName: "Testkauz", websiteUrl: pageUrl };
+  const baseline = baselineFor({ ...catalog, generatedAt: "2026-11-18T18:00:00.000Z", species: [old] });
+  const aliases = validatePublicSpeciesAliases({ version: 1, species: {
+    fixtureowl: { slug, aliases: ["strixformer"], url: newUrl, catalogUrl: pageUrl },
+  } });
+  assert.equal(selectPublicCatalogSpecies([source], [{ url: newUrl }], baseline.catalog, aliases).selected.get(slug), newUrl);
+  assert.throws(() => selectPublicCatalogSpecies([source], [{ url: newUrl }], baseline.catalog), /previous-public-species-missing-from-data/);
+  assert.throws(() => selectPublicCatalogSpecies([source, record()], [{ url: newUrl }, { url: pageUrl }], baseline.catalog, aliases),
+    /public-species-alias-source-mismatch/);
+  const checks = [];
+  const options = { snapshot: { complete: true, catalog, results: [{ slug, evidence: result.evidence }] },
+    speciesData: [source], mediaRegistry: {}, baseline, publicAliases: aliases, verifyMedia: item => { checks.push(item.url); } };
+  const wrongCanonical = withCanonical(pageUrl);
+  const unbound = buildSpeciesContent({ record: source, pageUrl: newUrl, html: wrongCanonical, localMedia: media });
+  await assert.rejects(buildPublicCatalogRelease({ ...options,
+    snapshot: { ...options.snapshot, results: [{ slug, evidence: unbound.evidence }] }, pages: new Map([[slug, { url: newUrl, html: wrongCanonical }]]) }),
+    /bestätigt ihre öffentliche Adresse nicht/);
+  const release = await buildPublicCatalogRelease({ ...options, pages: new Map([[slug, { url: newUrl, html: canonical }]]) });
+  const [published] = JSON.parse(release.bytes).species;
+  assert.deepEqual(release.decision.addedSpecies, []);
+  assert.deepEqual(release.decision.changedSpecies, ["fixtureowl"]);
+  assert.equal(published.id, "fixtureowl");
+  assert.equal(published.websiteUrl, pageUrl);
+  assert.equal(published.media.map.id, "fixtureowl:map");
+  assert.match(published.media.map.url, /Waldkauz/);
+  assert.equal(checks.length, 2);
+});
+
+test("das Artadressenregister verweigert fremde Ziele, Namenskollisionen und indirekte Weiterleitungen", async () => {
+  const url = pageUrl.replace("fixtureowl", "strixcorrecta");
+  const entry = { slug: "strixcorrecta", aliases: [], url, catalogUrl: pageUrl };
+  const aliases = species => validatePublicSpeciesAliases({ version: 1, species });
+  assert.deepEqual(aliases({ fixtureowl: entry }).species.fixtureowl, entry);
+  assert.throws(() => aliases({ fixtureowl: { ...entry, url: url.replace("www.fnwildlifetravel.de", "example.invalid") } }), /FN-Art/);
+  assert.throws(() => aliases({ fixtureowl: { ...entry, aliases: ["strixcorrecta"] } }), /Kennungen/);
+  assert.throws(() => aliases({ fixtureowl: { ...entry, aliases: ["another"] },
+    another: { ...entry, catalogUrl: pageUrl.replace("fixtureowl", "another") } }), /mehreren Arten/);
+  const result = (status, location) => verifyWebsiteSpeciesAlias(entry, { fetchImpl: async (address, options) => {
+    assert.equal(address, pageUrl);
+    assert.equal(options.redirect, "manual");
+    assert.equal(options.credentials, "omit");
+    return new Response(null, { status, headers: { location } });
+  } });
+  assert.equal(await result(301, new URL(url).pathname), true);
+  assert.equal(await result(302, url), false);
+  assert.equal(await result(308, pageUrl.replace("fixtureowl", "intermediate")), false);
+  assert.equal(await result(301, url.replace("www.fnwildlifetravel.de", "example.invalid")), false);
+});
+
 const publicWebsite = "https://www.fnwildlifetravel.de";
 const africa = `${publicWebsite}/wildlife/afrika`;
-const rappe = "https://www.fnwildlifetravel.de/wildlife/afrika/hippotragusniger";
 const lion = `${africa}/pantheraleo`;
-const regionalSitemap = [{ url: pageUrl }, { url: `${africa}/hippotragusniger` }];
+const sable = `${africa}/hippotragusniger`;
+const regionalSitemap = [{ url: pageUrl }, { url: sable }];
 const pageHtml = (canonical, body, head = "") => `<!doctype html><html><head><title>Öffentliche Seite</title>
   <link rel="canonical" href="${canonical}">${head}</head><body>${body}</body></html>`;
 const regionalCard = (target, cardAttributes = "") => `<li class="list-item" ${cardAttributes}>
@@ -44,6 +110,8 @@ function regionalWebsite(overrides = {}) {
     [`${publicWebsite}/robots.txt`]: () => new Response("User-agent: *\nDisallow: /*?format=json\n"),
     [local]: () => htmlResponse(regionHtml(local, "")),
     [africa]: () => htmlResponse(regionHtml(africa, regionalCard("/wildlife/afrika/pantheraleo"))),
+    [pageUrl]: () => htmlResponse(pageHtml(pageUrl, html)),
+    [sable]: () => htmlResponse(pageHtml(sable, html)),
     [lion]: () => htmlResponse(pageHtml(lion, html)),
     ...overrides,
   };
@@ -65,9 +133,9 @@ test("Öffentliche Katalogübersicht bindet sichtbare Absätze und erzeugte Kach
       data-title="Erzeugte Art" data-image-index="0" data-focus-x="0.5" data-focus-y="0.3">Neue Art &amp; Ort.\n\nZweiter Absatz.</div></main>`);
   const summary = "<p>Sichtbarer <strong>Satz</strong>.</p><p hidden>Entwurf</p><p>Weitere <span aria-hidden=\"true\">geheime </span>Angaben &amp; Text.</p>";
   const native = regionalCard(lion).replace("<p>Die Art vorgestellt.</p>", summary);
-  const wrong = regionalCard(rappe).replace("<p>Die Art vorgestellt.</p>", "");
+  const wrong = regionalCard(sable).replace("<p>Die Art vorgestellt.</p>", "");
   const site = regionalWebsite({ [africa]: () => htmlResponse(regionHtml(africa, native + wrong)) });
-  const pages = new Map([["pantheraleo", { url: lion }], ["hippotragusniger", { url: rappe }],
+  const pages = new Map([["pantheraleo", { url: lion }], ["hippotragusniger", { url: sable }],
     [newSlug, { url: generated, html: generatedHtml(generated) }], ["falscheart", { url: invalid, html: generatedHtml(invalid) }]]);
   assert.deepEqual(await readPublicCatalogOverviewTexts(pages, site), new Map([
     ["pantheraleo", "Sichtbarer Satz.\n\nWeitere Angaben & Text."], ["hippotragusniger", ""], [newSlug, "Neue Art & Ort.\n\nZweiter Absatz."],
@@ -85,22 +153,73 @@ test("öffentliche Artkachel bestätigt einen neuen Steckbrief und erhält seine
   const site = regionalWebsite();
   const primary = selectPublicCatalogSpecies(speciesData, regionalSitemap, previous);
   assert.deepEqual(primary.pending, ["entwurf", "pantheraleo"]);
-  const result = await discoverPublicCatalogSources(speciesData, regionalSitemap, previous, site);
-  assert.deepEqual([...result.selected], [["fixtureowl", pageUrl], ["hippotragusniger", `${africa}/hippotragusniger`], ["pantheraleo", lion]]);
+  const result = await discoverPublicCatalogSources(speciesData, regionalSitemap, previous, undefined, site);
+  assert.deepEqual([...result.selected], [["fixtureowl", pageUrl], ["hippotragusniger", sable], ["pantheraleo", lion]]);
   assert.deepEqual(result.pending, ["entwurf"]);
   assert.equal(result.regional.get("pantheraleo").overviewUrl, africa);
   assert.equal(result.regional.get("pantheraleo").sha256, digest(pageHtml(lion, html)));
-  assert.deepEqual(new Set(site.requests), new Set([`${publicWebsite}/robots.txt`, new URL(".", pageUrl).href.slice(0, -1), africa, lion]));
+  assert.deepEqual(new Set(site.requests), new Set([`${publicWebsite}/robots.txt`, new URL(".", pageUrl).href.slice(0, -1), africa, lion, pageUrl, sable]));
 
   const nowKnown = { species: [...previous.species, { id: "pantheraleo", websiteUrl: lion }] };
-  const followup = await discoverPublicCatalogSources(speciesData, regionalSitemap, nowKnown, site);
+  const followup = await discoverPublicCatalogSources(speciesData, regionalSitemap, nowKnown, undefined, site);
   assert.equal(followup.selected.get("pantheraleo"), lion);
   const differentAddress = { species: [...previous.species, { id: "pantheraleo", websiteUrl: lion.replace("afrika", "europa") }] };
-  await assert.rejects(discoverPublicCatalogSources(speciesData, regionalSitemap, differentAddress, site), /missing-species-page/);
+  await assert.rejects(discoverPublicCatalogSources(speciesData, regionalSitemap, differentAddress, undefined, site), /missing-species-page/);
   const removed = regionalWebsite({ [africa]: () => htmlResponse(regionHtml(africa, "")) });
-  await assert.rejects(discoverPublicCatalogSources(speciesData, regionalSitemap, nowKnown, removed), /missing-species-page/);
+  await assert.rejects(discoverPublicCatalogSources(speciesData, regionalSitemap, nowKnown, undefined, removed), /missing-species-page/);
   const removedFromData = speciesData.filter(row => row.URLSlug !== "pantheraleo");
-  await assert.rejects(discoverPublicCatalogSources(removedFromData, regionalSitemap, nowKnown, site), /previous-public-species-missing-from-data/);
+  await assert.rejects(discoverPublicCatalogSources(removedFromData, regionalSitemap, nowKnown, undefined, site), /previous-public-species-missing-from-data/);
+});
+
+test("Ein Sitemap-Eintrag kommt erst mit bestätigter öffentlicher Artseite in den Katalog", async () => {
+  const speciesData = [record(), record("hippotragusniger"), record("pantheraleo")];
+  const sitemap = [...regionalSitemap, { url: lion }];
+  const previous = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }] };
+  const changedHtml = pageHtml(pageUrl, html.replace("Erster Absatz.", "Aktualisierter Absatz."));
+  const unconfirmed = [
+    () => new Response(null, { status: 302, headers: { location: lion } }),
+    () => new Response(null, { status: 401 }),
+    () => htmlResponse(pageHtml(lion, html), { "www-authenticate": 'Basic realm="Privat"' }),
+    () => htmlResponse(pageHtml(lion, '<main><form action="/login"><input type="password"></form></main>')),
+    () => htmlResponse(pageHtml(sable, html)),
+    () => htmlResponse(pageHtml(lion, html, '<meta name="robots" content="noindex,follow">')),
+    () => htmlResponse(pageHtml(lion, html), { "x-robots-tag": "googlebot: noindex" }),
+    () => htmlResponse(pageHtml(lion, '<main><h1>Leere Seite</h1></main>')),
+  ];
+  for (const response of unconfirmed) {
+    const site = regionalWebsite({ [pageUrl]: () => htmlResponse(changedHtml), [lion]: response });
+    const result = await discoverPublicCatalogSources(speciesData, sitemap, previous, undefined, site);
+    assert.deepEqual(result.pending, ["pantheraleo"]);
+    assert.deepEqual([...result.selected], [["fixtureowl", pageUrl], ["hippotragusniger", sable]]);
+    assert.equal(result.pages.get("fixtureowl").sha256, digest(changedHtml));
+    assert.ok(result.pages.has("hippotragusniger") && !result.pages.has("pantheraleo"));
+  }
+  const site = regionalWebsite();
+  const result = await discoverPublicCatalogSources(speciesData, sitemap, previous, undefined, {
+    fetchImpl: async (url, options) => {
+      assert.equal(options.redirect, "manual");
+      assert.equal(options.headers["Cache-Control"], "no-cache");
+      return site.fetchImpl(url, options);
+    },
+  });
+  assert.deepEqual(result.pending, []);
+  assert.equal(result.pages.get("pantheraleo").url, lion);
+  assert.equal(site.requests.filter(url => url === lion).length, 1);
+});
+
+test("Unbestätigte bisherige Artseiten und registrierte Adresswechsel halten den Kataloglauf an", async () => {
+  const speciesData = [record(), record("pantheraleo")];
+  const sitemap = [{ url: pageUrl }, { url: lion }];
+  const previous = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "pantheraleo", websiteUrl: lion }] };
+  const site = regionalWebsite({ [lion]: () => new Response(null, { status: 404 }) });
+  await assert.rejects(discoverPublicCatalogSources(speciesData, sitemap, previous, undefined, site), /missing-species-page/);
+
+  const oldUrl = lion.replace("pantheraleo", "old-lion");
+  const old = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "old-lion", websiteUrl: oldUrl }] };
+  const aliases = validatePublicSpeciesAliases({ version: 1, species: {
+    "old-lion": { slug: "pantheraleo", aliases: [], catalogUrl: oldUrl, url: lion },
+  } });
+  await assert.rejects(discoverPublicCatalogSources(speciesData, sitemap, old, aliases, site), /public-species-alias-source-mismatch/);
 });
 
 test("bloße Links, versteckte Kacheln und widersprüchliche regionale Artzuordnungen zählen nicht", async () => {
@@ -115,12 +234,12 @@ test("bloße Links, versteckte Kacheln und widersprüchliche regionale Artzuordn
   const local = new URL(".", pageUrl).href.slice(0, -1);
   for (const [index, body] of cases.entries()) {
     const site = regionalWebsite({ [africa]: () => htmlResponse(body) });
-    assert.equal((await verifyRegionalCatalogAdditions(regionalSitemap, ["pantheraleo"], site)).size, 0, `Gegenprobe ${index}`);
+    assert.equal((await verifyRegionalWebsiteSpecies(regionalSitemap, ["pantheraleo"], site)).size, 0, `Gegenprobe ${index}`);
     assert.ok(!site.requests.includes(lion), `Gegenprobe ${index}`);
   }
   const secondLion = `${local}/pantheraleo`;
   const duplicate = regionalWebsite({ [local]: () => htmlResponse(regionHtml(local, regionalCard(secondLion))) });
-  assert.equal((await verifyRegionalCatalogAdditions(regionalSitemap, ["pantheraleo"], duplicate)).size, 0);
+  assert.equal((await verifyRegionalWebsiteSpecies(regionalSitemap, ["pantheraleo"], duplicate)).size, 0);
   assert.ok(!duplicate.requests.includes(lion) && !duplicate.requests.includes(secondLion));
 });
 
@@ -136,16 +255,16 @@ test("nicht indexierbare Seiten, Weiterleitungen und leere Platzhalter bestätig
   ];
   for (const [index, response] of responses.entries()) {
     const site = regionalWebsite({ [lion]: response });
-    assert.equal((await verifyRegionalCatalogAdditions(regionalSitemap, ["pantheraleo"], site)).size, 0, `Gegenprobe ${index}`);
+    assert.equal((await verifyRegionalWebsiteSpecies(regionalSitemap, ["pantheraleo"], site)).size, 0, `Gegenprobe ${index}`);
     assert.ok(site.requests.includes(lion));
   }
   const blocked = regionalWebsite({ [`${publicWebsite}/robots.txt`]: () => new Response("User-agent: *\nDisallow: /wildlife/*/pantheraleo$\n") });
-  assert.equal((await verifyRegionalCatalogAdditions(regionalSitemap, ["pantheraleo"], blocked)).size, 0);
+  assert.equal((await verifyRegionalWebsiteSpecies(regionalSitemap, ["pantheraleo"], blocked)).size, 0);
   assert.ok(!blocked.requests.includes(lion));
   const hiddenOverview = regionalWebsite({
     [africa]: () => htmlResponse(pageHtml(africa, `<main><ul>${regionalCard(lion)}</ul></main>`, '<meta name="robots" content="noindex">')),
   });
-  assert.equal((await verifyRegionalCatalogAdditions(regionalSitemap, ["pantheraleo"], hiddenOverview)).size, 0);
+  assert.equal((await verifyRegionalWebsiteSpecies(regionalSitemap, ["pantheraleo"], hiddenOverview)).size, 0);
   assert.ok(!hiddenOverview.requests.includes(lion));
 });
 
@@ -210,6 +329,20 @@ test("App-Freigabe bindet jedes Spektrogramm an die veröffentlichte Tonaufnahme
   assert.deepEqual(unchanged.decision, expectedDecision);
   assert.equal(unchanged.bytes, null);
   assert.equal(unchanged.manifest, null);
+  const overviewText = "Kurztext.\n\nZweiter Absatz.";
+  const overview = await buildPublicCatalogRelease({ ...options, baseline, overviewTexts: new Map([[source.URLSlug, overviewText]]) });
+  const overviewCatalog = JSON.parse(overview.bytes);
+  assert.equal(overviewCatalog.species[0].overviewText, overviewText);
+  assert.deepEqual(overview.decision.changedSpecies, [source.URLSlug]);
+  const overviewBaseline = baselineFor({ ...overviewCatalog, generatedAt: previous.generatedAt });
+  const readInterrupted = await buildPublicCatalogRelease({ ...options, baseline: overviewBaseline });
+  assert.equal(readInterrupted.decision.status, "unchanged");
+  const removed = await buildPublicCatalogRelease({ ...options, baseline: overviewBaseline,
+    overviewTexts: new Map([[source.URLSlug, ""]]) });
+  assert.equal(JSON.parse(removed.bytes).species[0].overviewText, undefined);
+  const invalid = await Promise.allSettled(["zu lang ".repeat(300), "Unsichtbar\u000b"].map(text =>
+    buildPublicCatalogRelease({ ...options, baseline, overviewTexts: new Map([[source.URLSlug, text]]) })));
+  assert.ok(invalid.every(item => item.status === "rejected" && /ungültiger Art-Übersichtstext/.test(item.reason.message)));
   verified.length = 0;
   const scheduled = await buildPublicCatalogRelease({ ...options, baseline, verifyUnchangedMedia: false });
   assert.deepEqual(scheduled.decision, expectedDecision);
@@ -299,6 +432,33 @@ test("App-Freigabe erkennt neue Galeriefotos, neue Arten und schützt die veröf
   assert.deepEqual(candidate.decision, { status: "candidate", addedSpecies: ["a-neu", "z-neu"], changedSpecies: ["fixtureowl"],
     baseline: { source: "published", sha256: baseline.sha256, revision: prior.revision, generatedAt: prior.generatedAt, speciesCount: 2 } });
   assert.equal(candidate.manifest.catalogSha256, digest(candidate.bytes));
+  const candidateCatalog = JSON.parse(candidate.bytes);
+  assert.deepEqual(Object.fromEntries(candidateCatalog.species.map(entry => [entry.id, entry.firstPublishedAt])), {
+    "a-neu": catalog.generatedAt, "z-neu": catalog.generatedAt, bleibt: undefined, fixtureowl: undefined,
+  });
+  const recheck = await buildPublicCatalogRelease({ ...options, baseline, newSpeciesPublishedAt: candidate.manifest.generatedAt,
+    snapshot: { ...options.snapshot, catalog: { ...catalog, generatedAt: "2026-11-13T12:00:00.000Z" } } });
+  assert.equal(verifyPublicCatalogCandidate({ manifestBytes: Buffer.from(JSON.stringify(candidate.manifest)),
+    catalogBytes: candidate.bytes, currentRelease: recheck, expectedBaselineSha256: baseline.sha256,
+    checkoutCatalogSha256: baseline.sha256 }).status, "verified-candidate");
+  const backdated = structuredClone(candidateCatalog);
+  backdated.species.find(entry => entry.id === "a-neu").firstPublishedAt = "2026-11-12T10:00:00.000Z";
+  backdated.revision = digest(`${JSON.stringify(backdated.species)}\n`);
+  const backdatedBytes = Buffer.from(`${JSON.stringify(backdated)}\n`);
+  const backdatedManifest = { ...candidate.manifest, catalogSha256: digest(backdatedBytes), revision: backdated.revision,
+    catalogBytes: backdatedBytes.length };
+  assert.throws(() => verifyPublicCatalogCandidate({ manifestBytes: Buffer.from(JSON.stringify(backdatedManifest)),
+    catalogBytes: backdatedBytes, currentRelease: recheck, expectedBaselineSha256: baseline.sha256,
+    checkoutCatalogSha256: baseline.sha256 }), /seit der Vorbereitung geändert/);
+  const later = await buildPublicCatalogRelease({ ...options, baseline: baselineFor(candidateCatalog),
+    snapshot: { ...options.snapshot, catalog: { ...catalog, generatedAt: "2026-11-17T12:00:00.000Z" } } });
+  assert.equal(later.decision.status, "unchanged");
+  for (const invalid of ["2026-11-12", "2026-11-31T12:00:00.000Z", "2026-11-12T12:00:00.001Z", null, {}]) {
+    const invalidCatalog = structuredClone(candidateCatalog);
+    invalidCatalog.species[0].firstPublishedAt = invalid;
+    invalidCatalog.revision = digest(`${JSON.stringify(invalidCatalog.species)}\n`);
+    assert.throws(() => validatePublicAppCatalog(invalidCatalog), /ungültige Erstveröffentlichung/);
+  }
   assert.deepEqual(JSON.parse(candidate.bytes).species.filter(entry => ["fixtureowl", "a-neu"].includes(entry.id))
     .map(entry => entry.media.gallery.map(photo => [photo.order, photo.url])), [
     [[0, `${imageBase}/first.JPG?format=1500w`], [1, `${imageBase}/second.JPG?format=1500w`]],
@@ -311,6 +471,40 @@ test("App-Freigabe erkennt neue Galeriefotos, neue Arten und schützt die veröf
     /geänderte App-Katalog muss neuer/);
   await assert.rejects(buildPublicCatalogRelease({ ...options, baseline: baselineFor({ ...prior,
     species: [...prior.species, { ...prior.species[0], id: "fehlt" }] }) }), /Bereits erfasste Arten fehlen/);
+});
+
+test("belegte erste Löwenfassung wird ergänzt und bleibt bei Textänderungen erhalten", async () => {
+  const dates = { first: "2026-11-21T08:01:51.815Z", repair: "2026-11-22T08:00:00.000Z", edit: "2026-11-24T08:00:00.000Z" };
+  const speciesData = [record("pantheraleo"), record("bleibt")];
+  const missingMediaReport = { missing: { maps: ["Testkauz"], soundMp3: ["Testkauz"],
+    speciesAssets: [{ german: "Testkauz", safeName: "Testkauz", missing: ["map.jpg", "portrait.webp"] }] } };
+  function options(generatedAt, lionText = "Erster Absatz.") {
+    const pages = new Map(speciesData.map(({ URLSlug: slug }) => [slug, {
+      url: pageUrl.replace("fixtureowl", slug),
+      html: slug === "pantheraleo" ? html.replace("Erster Absatz.", lionText) : html,
+    }]));
+    const results = speciesData.map(source => buildSpeciesContent({ record: source,
+      pageUrl: pages.get(source.URLSlug).url, html: pages.get(source.URLSlug).html,
+      localMedia: { media: { sounds: [], gallery: [] }, files: [], issues: [], mapOmitted: true } }));
+    const catalog = buildCatalog({ revision: "b".repeat(64), generatedAt, species: results.map(row => row.data) });
+    return { snapshot: { complete: true, catalog, results: results.map(row => ({ slug: row.data.id, evidence: row.evidence })) },
+      speciesData, pages, mediaRegistry: {}, missingMediaReport,
+      verifyMedia: () => assert.fail("Die Prüfung ergänzt ausschließlich das Veröffentlichungsdatum.") };
+  }
+  const initial = JSON.parse((await buildPublicCatalogRelease(options(dates.first))).bytes);
+  assert.equal(initial.species.find(entry => entry.id === "pantheraleo").firstPublishedAt, undefined);
+  const repair = await buildPublicCatalogRelease({ ...options(dates.repair), baseline: baselineFor(initial) });
+  assert.deepEqual(repair.decision.addedSpecies, []);
+  assert.deepEqual(repair.decision.changedSpecies, ["pantheraleo"]);
+  const repaired = JSON.parse(repair.bytes);
+  assert.equal(repaired.species.find(entry => entry.id === "pantheraleo").firstPublishedAt, dates.first);
+  assert.deepEqual(repaired.species.find(entry => entry.id === "bleibt"), initial.species.find(entry => entry.id === "bleibt"));
+
+  const edited = await buildPublicCatalogRelease({ ...options(dates.edit, "Korrigierter Absatz."),
+    baseline: baselineFor(repaired) });
+  assert.deepEqual(edited.decision.addedSpecies, []);
+  assert.deepEqual(edited.decision.changedSpecies, ["pantheraleo"]);
+  assert.equal(JSON.parse(edited.bytes).species.find(entry => entry.id === "pantheraleo").firstPublishedAt, dates.first);
 });
 
 test("Der Katalogabruf wiederholt HTTP 503 einer öffentlichen Tondatei, behält die Abrufregeln bei und behandelt 404 regulär", async () => {

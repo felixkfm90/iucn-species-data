@@ -72,6 +72,44 @@ function createOperations(calls, previewPath = null) {
   };
 }
 
+test("shared species previews accept bounded rubric texts without raising the save body limit or relaxing session checks", async context => {
+  const root = await createTemporaryRoot(context), calls = [];
+  const baseUrl = await createTestServer(context, { host: "127.0.0.1", sessionToken: "rubrics-session", sessionProtection: true,
+    repoRoot: root, publicDir: root, operations: { sharedProject: async input => {
+      calls.push(input);
+      return { mode: input.payload.mode };
+    } } });
+  const url = `${baseUrl}/api/shared-project/species/synthetic-art`;
+  const headers = { "Content-Type": "application/json" };
+  const input = { mode: "rubrics", values: { habitat: { state: "active", text: "Überwinterungsplatz und Lebensraum. ".repeat(655) } } };
+  const body = JSON.stringify(input);
+  assert.ok(Buffer.byteLength(body) > 16 * 1024);
+  assert.equal((await fetch(`${url}/preview`, { method: "POST", headers, body })).status, 403);
+  headers["X-Species-Explorer-Session"] = "rubrics-session";
+  assert.equal((await fetch(`${url}/save`, { method: "POST", headers, body })).status, 413);
+  assert.equal((await fetch(`${url}/preview`, { method: "POST", headers, body })).status, 200);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].payload, input);
+});
+
+test("Bestandssichtbarkeit verwendet eine eigene geschützte lokale Einstellungsroute", async context => {
+  const root = await createTemporaryRoot(context), writes = [];
+  const origin = await createTestServer(context, { host: "127.0.0.1", sessionToken: "settings-session", sessionProtection: true,
+    repoRoot: root, publicDir: root, operations: { workspaceSettings: async ({ payload }) => {
+      writes.push(payload);
+      return { localWorkspaceHidden: payload.hidden };
+    } } });
+  const url = `${origin}/api/settings/workspace`, body = JSON.stringify({ hidden: true });
+  const headers = { "Content-Type": "application/json", Origin: origin };
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal((await fetch(url, { method: "POST", headers, body })).status, 403);
+  assert.deepEqual(writes, []);
+  const response = await fetch(url, { method: "POST", headers: { ...headers, "X-Species-Explorer-Session": "settings-session" }, body });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { localWorkspaceHidden: true });
+  assert.deepEqual(writes, [{ hidden: true }]);
+});
+
 test("Artseiten-KI-Routen bewahren Browser-/Sitzungsschutz und lehnen mehrdeutige Bindungen vor der Operation ab", async context => {
   const root = await createTemporaryRoot(context), calls = [];
   const baseUrl = await createTestServer(context, { host: "127.0.0.1", sessionToken: "ai-session", sessionProtection: true,

@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertTestTempPath, closeEmptyTestTempSession, tmpdir } from "../scripts/test-temp.mjs";
 import { readPackage } from "./install-engine.mjs";
 import { verifyWindowsIcon } from "./icon-resource.mjs";
+import { probeInstalledLightroomPair } from "./lightroom-package-probe.mjs";
+import { prepareInstalledPairUpgrade } from "./two-workstation-probe.mjs";
+import { probeInstalledPublication, verifyInstalledPublicationBaseline } from "./publication-package-probe.mjs";
+import { assertNoTempLinks } from "../species-explorer/temp-session.mjs";
 
 function run(command, args, options = {}) {
   return new Promise((resolve, reject) => {
@@ -15,7 +20,7 @@ function run(command, args, options = {}) {
     child.stdout.on("data", (chunk) => { output += chunk; });
     child.stderr.on("data", (chunk) => { error += chunk; });
     child.on("error", reject);
-    child.on("close", (code) => code === 0 ? resolve(output.trim()) : reject(new Error(`${command}: ${code} ${error}`)));
+    child.on("close", (code) => code === 0 ? resolve(output.trim()) : reject(new Error(`${command}: ${code} ${error || output}`)));
   });
 }
 
@@ -23,6 +28,24 @@ async function electronVersions(repo) {
   const runtime = path.join(repo, "node_modules/electron/dist/electron.exe");
   return JSON.parse(await run(runtime, ["-e", "console.log(JSON.stringify(process.versions))"],
     { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } }));
+}
+
+async function attestExecutable(filename) {
+  await assertNoTempLinks(path.dirname(filename), filename);
+  const before = await fs.lstat(filename, { bigint: true });
+  const same = stat => stat.isFile() && stat.nlink === 1n && stat.dev === before.dev && stat.ino === before.ino
+    && stat.size === before.size && stat.mtimeNs === before.mtimeNs && stat.ctimeNs === before.ctimeNs;
+  assert.ok(same(before) && before.size > 0n && before.size <= 4n * 1024n ** 3n, "Setup ist keine eindeutige reguläre Datei.");
+  const handle = await fs.open(filename, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    assert.ok(same(await handle.stat({ bigint: true })), "Setup wurde vor der Prüfung ausgetauscht.");
+    const hash = crypto.createHash("sha256");
+    let bytes = 0;
+    for await (const chunk of handle.createReadStream({ autoClose: false })) { bytes += chunk.length; hash.update(chunk); }
+    assert.ok(BigInt(bytes) === before.size && same(await handle.stat({ bigint: true })) && same(await fs.lstat(filename, { bigint: true })),
+      "Setup wurde während der Prüfung verändert.");
+    return { executableBytes: bytes, executableSha256: hash.digest("hex") };
+  } finally { await handle.close(); }
 }
 
 const executable = process.argv.find((arg) => arg.startsWith("--exe="))?.slice(6);
@@ -36,6 +59,8 @@ const report = { schemaVersion: 1, startedAt: new Date().toISOString(), executab
   nativeIntegrationExecuted: false, tests: [] };
 const check = (name, detail = {}) => report.tests.push({ name, passed: true, ...detail });
 try {
+  const artifact = await attestExecutable(executable);
+  Object.assign(report, artifact);
   let previous = null;
   if (previousExecutable) {
     const packageDirectory = path.join(root, "previous-extracted"), previousBase = path.join(root, "Previous installation");
@@ -43,11 +68,13 @@ try {
     const previousManifest = await readPackage(packageDirectory);
     const previousEngine = await import(pathToFileURL(path.join(packageDirectory, "program/install-engine.mjs")).href);
     await previousEngine.installPackage({ packageRoot: packageDirectory, base: previousBase, testMode: true });
-    previous = { packageId: previousManifest.packageId, base: previousBase };
+    previous = { packageId: previousManifest.packageId, base: previousBase, revision: previousManifest.revision,
+      hadCatalog: previousManifest.files.some(entry => entry.path.startsWith("workspace/mobile/catalog/")) };
     await fs.rm(assertTestTempPath(packageDirectory), { recursive: true });
   }
   await run(executable, ["--extract-test", packageRoot]);
   const manifest = await readPackage(packageRoot);
+  report.packageManifestSha256 = crypto.createHash("sha256").update(await fs.readFile(path.join(packageRoot, "manifest.json"))).digest("hex");
   const { installPackage } = await import(pathToFileURL(path.join(packageRoot, "program/install-engine.mjs")).href);
   check("Compiled setup extracts its entire bound payload without opening UI", { files: manifest.files.length });
   const acceptedIcon = path.join(packageRoot, "program/arten-explorer.ico");
@@ -205,26 +232,78 @@ try {
     const seedContent = Buffer.from("Synthetic species edit in the earlier installation");
     await fs.writeFile(privateFile, privateContent);
     await fs.writeFile(seedFile, seedContent);
+    const legacyArchives = [
+      ["backups", "previous-text-archive.json", Buffer.from('{"fixture":"Legacy text archive"}')],
+      ["asset-backups", "previous-media-archive.webp", Buffer.from("Synthetic legacy media archive")],
+    ];
+    for (const [directory, filename, contents] of legacyArchives) {
+      const archiveDirectory = path.join(previousRepo, "species-explorer", directory);
+      await fs.mkdir(archiveDirectory, { recursive: true });
+      await fs.writeFile(path.join(archiveDirectory, filename), contents, { flag: "wx" });
+    }
     const previousHead = await run(git, ["rev-parse", "HEAD"], { cwd: previousRepo });
     const oldVersions = await electronVersions(previousRepo);
-    const update = await installPackage({ packageRoot, base: previous.base, testMode: true });
-    assert.ok(update.writes > 0);
-    assert.deepEqual(await fs.readFile(privateFile), privateContent);
-    assert.deepEqual(await fs.readFile(seedFile), seedContent);
-    assert.equal(await run(git, ["rev-parse", "HEAD"], { cwd: previousRepo }), previousHead);
-    const updatedVersions = await electronVersions(previousRepo);
-    assert.equal(updatedVersions.electron, expectedElectron);
-    const updatedModule = "workspace/species-explorer/shared-project/species-enrichment.mjs";
-    const updatedBytes = await fs.readFile(path.join(previous.base, updatedModule));
-    assert.equal(crypto.createHash("sha256").update(updatedBytes).digest("hex"), manifest.files.find(file => file.path === updatedModule).sha256);
-    check("Actual previous setup upgrades to the new payload while retaining private bytes, seed edits and Git HEAD", {
-      from: previous.packageId, to: manifest.packageId, writes: update.writes, electronFrom: oldVersions.electron, electronTo: updatedVersions.electron,
-    });
+    const pair = await prepareInstalledPairUpgrade({ previousRepo, currentRepo: repo, fixtureRoot: root });
+    try {
+      const update = await installPackage({ packageRoot, base: previous.base, testMode: true });
+      assert.ok(update.writes > 0);
+      assert.deepEqual(await fs.readFile(privateFile), privateContent);
+      assert.deepEqual(await fs.readFile(seedFile), seedContent);
+      for (const [directory, filename, contents] of legacyArchives) {
+        assert.deepEqual(await fs.readFile(path.join(previousRepo, "species-explorer", directory, filename)), contents);
+      }
+      assert.equal(await run(git, ["rev-parse", "HEAD"], { cwd: previousRepo }), previousHead);
+      const updatedVersions = await electronVersions(previousRepo);
+      assert.equal(updatedVersions.electron, expectedElectron);
+      const updatedModule = "workspace/species-explorer/shared-project/species-enrichment.mjs";
+      const updatedBytes = await fs.readFile(path.join(previous.base, updatedModule));
+      assert.equal(crypto.createHash("sha256").update(updatedBytes).digest("hex"), manifest.files.find(file => file.path === updatedModule).sha256);
+      check("Actual previous setup upgrades while retaining private data, legacy archives, seed edits and Git HEAD", {
+        from: previous.packageId, to: manifest.packageId, writes: update.writes, electronFrom: oldVersions.electron, electronTo: updatedVersions.electron,
+      });
+      if (!previous.hadCatalog && previous.revision === manifest.revision
+        && manifest.files.some(entry => entry.path.startsWith("workspace/mobile/catalog/"))) {
+        check("Same-revision upgrade repairs the missing catalog and tracking branch in an untouched old setup",
+          await verifyInstalledPublicationBaseline({ installedRepo: previousRepo,
+            git: path.join(previousRepo, "runtime/git/cmd/git.exe") }));
+      }
+      check("Two project profiles retain an offline edit through a real package update and resolve a separate server edit", await pair.verifyAfterUpgrade());
+      check("Updated installation reconciles the already accepted website transfer after restarting the bundled Node", await probeInstalledPublication({
+        installedRepo: previousRepo, fixtureRoot: root, git: path.join(previousRepo, "runtime/git/cmd/git.exe"),
+        node: path.join(previousRepo, "runtime/node/node.exe"),
+      }));
+    } finally {
+      await pair.close();
+    }
     await fs.rm(assertTestTempPath(previous.base), { recursive: true });
   }
   const installed = await installPackage({ packageRoot, base, testMode: true });
   check("Real complete payload installs under a new Unicode/space test path", { writes: installed.writes });
-  const installedRepo = path.join(base, "workspace");
+  const nativeHost = manifest.files.find(entry => entry.path === "program/ArtenExplorerUpdateHost.exe");
+  assert.equal(nativeHost?.kind, "program");
+  const nativeHostPath = assertTestTempPath(path.join(base, nativeHost.path));
+  const nativeHostBytes = await fs.readFile(nativeHostPath);
+  assert.equal(nativeHostBytes.length, nativeHost.bytes);
+  assert.equal(crypto.createHash("sha256").update(nativeHostBytes).digest("hex"), nativeHost.sha256);
+  const hostReport = await run(process.execPath, ["--no-warnings", "--test", fileURLToPath(new URL("./windows-update-host.test.mjs", import.meta.url))], {
+    env: { ...process.env, ARTEN_EXPLORER_TEST_PACKAGE_HOST: nativeHostPath },
+  });
+  const hostChecks = Number(/ℹ pass (\d+)/.exec(hostReport)?.[1]);
+  assert.ok(Number.isSafeInteger(hostChecks) && hostChecks > 0);
+  assert.match(hostReport, /ℹ skipped 0/);
+  check("Installed Windows update host waits on actual bound test processes and checks the next setup", {
+    sha256: nativeHost.sha256, checks: hostChecks, productionUiOpened: false,
+  });
+  const installedRepo = path.join(base, "workspace"), installedNode = path.join(installedRepo, "runtime", "node", "node.exe");
+  check("Installed publication reads its Git-bound catalog and rehearses a reviewed transfer against a private Git remote",
+    await probeInstalledPublication({ installedRepo, fixtureRoot: root,
+      git: path.join(installedRepo, "runtime/git/cmd/git.exe"), node: installedNode }));
+  const websiteReview = await run(installedNode, ["--no-warnings", "--test", "--test-isolation=none",
+    path.join(installedRepo, "species-explorer/page-authoring/website-update-review.test.mjs")], { cwd: installedRepo });
+  const websiteReviewChecks = Number(/ℹ pass (\d+)/u.exec(websiteReview)?.[1]);
+  assert.ok(Number.isSafeInteger(websiteReviewChecks) && websiteReviewChecks > 0);
+  assert.match(websiteReview, /ℹ skipped 0/u);
+  check("Installed website preview compares public text, gallery order, title image and regional tile", { cases: websiteReviewChecks });
   const mediaProbe = `
     const assert=(await import('node:assert/strict')).default;
     const {execFileSync}=await import('node:child_process');
@@ -249,7 +328,6 @@ try {
     assert.equal(bytes.subarray(8,12).toString(),'WEBP');
     console.log(JSON.stringify({sourceDuration:durationSeconds,cutDuration,spectrumBytes:bytes.length}));
   `;
-  const installedNode = path.join(installedRepo, "runtime", "node", "node.exe");
   const mediaResult = JSON.parse(await run(installedNode, ["--input-type=module", "-e", mediaProbe, root],
     { cwd: installedRepo, env: { ...process.env, PATH: "", FFMPEG_PATH: "" } }));
   check("Installed media tools resolve without a system PATH and produce an MP3 cut and a WebP spectrogram", mediaResult);
@@ -266,6 +344,8 @@ try {
   assert.deepEqual(JSON.parse(await fs.readFile(response, "utf8")), { ok: true, requestId: "installed-plugin-probe",
     result: { service: "fn-lightroom-taxonomy-search", protocolVersion: 1 } });
   check("Installed Lightroom plug-in and its search helper are present and the bundled Node answers without a system PATH", { pluginVersion, protocolVersion: 1 });
+  check("Bundled tools verify, install and refresh a taxonomy pair while keeping the previous pair and the Lightroom taxon identity",
+    await probeInstalledLightroomPair({ root, workspace: installedRepo, node: installedNode, run, refreshInstalledPair: true }));
   const languageProbe = `
     const assert=(await import('node:assert/strict')).default;
     const path=await import('node:path'),{pathToFileURL}=await import('node:url'),{spawn}=await import('node:child_process');
@@ -342,12 +422,38 @@ try {
   const changedEntry = manifest.files.find((entry) => entry.path === changedRelative);
   changedEntry.bytes = changedBytes.length;
   changedEntry.sha256 = crypto.createHash("sha256").update(changedBytes).digest("hex");
+  const namesRelative = "workspace/taxonomy-reference-corrections.json";
+  const namesEntry = manifest.files.find((entry) => entry.path === namesRelative);
+  assert.equal(namesEntry?.kind, "seed");
+  const localNames = Buffer.from(`${JSON.stringify({ schemaVersion: 1, entries: [{ scientificName: "Calidris alpina", germanName: "Lokaler Prüfstand" }] })}\n`);
+  const laterDefaults = Buffer.from(`${JSON.stringify({ schemaVersion: 1, entries: [] })}\n`);
+  await fs.writeFile(path.join(base, namesRelative), localNames);
+  await fs.writeFile(path.join(packageRoot, namesRelative), laterDefaults);
+  namesEntry.bytes = laterDefaults.length;
+  namesEntry.sha256 = crypto.createHash("sha256").update(laterDefaults).digest("hex");
   manifest.packageId += "-smoke-update";
-  await fs.writeFile(path.join(packageRoot, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+  const manifestPath = path.join(packageRoot, "manifest.json");
+  const policyEntry = manifest.files.find(entry => entry.path === "program/windows-update-policy.json");
+  if (policyEntry) {
+    await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    await assert.rejects(installPackage({ packageRoot, base, testMode: true }), /neuere reguläre Ausgabe/);
+    assert.doesNotMatch(await fs.readFile(path.join(base, changedRelative), "utf8"), /Synthetic update marker/);
+    assert.deepEqual(await fs.readFile(path.join(base, namesRelative)), localNames);
+    check("Regular installation rejects a substituted package carrying the same update sequence");
+    const policyPath = path.join(packageRoot, policyEntry.path);
+    const nextPolicy = JSON.parse(await fs.readFile(policyPath, "utf8"));
+    nextPolicy.installedSequence++;
+    const nextBytes = Buffer.from(`${JSON.stringify(nextPolicy)}\n`);
+    await fs.writeFile(policyPath, nextBytes);
+    policyEntry.bytes = nextBytes.length;
+    policyEntry.sha256 = crypto.createHash("sha256").update(nextBytes).digest("hex");
+  }
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   await installPackage({ packageRoot, base, testMode: true });
   assert.match(await fs.readFile(path.join(base, changedRelative), "utf8"), /Synthetic update marker/);
   assert.equal(await fs.readFile(path.join(base, "workspace/species_list.json"), "utf8"), "synthetic user modification");
-  check("Full-payload update applies a new bound program companion while retaining user edits");
+  assert.deepEqual(await fs.readFile(path.join(base, namesRelative)), localNames);
+  check("Full-payload update applies a new bound program companion while retaining species edits and local taxonomy corrections");
   const protectedBefore = crypto.createHash("sha256").update(await fs.readFile(protectedFile)).digest("hex");
   const openTransaction = path.join(base, `.installer-transaction-${crypto.randomUUID()}`);
   const openBackup = path.join(openTransaction, "synthetic-backup.txt");
@@ -364,6 +470,7 @@ try {
   assert.equal(crypto.createHash("sha256").update(await fs.readFile(protectedFile)).digest("hex"), protectedBefore);
   await assert.rejects(fs.access(path.join(base, "program/Arten-Explorer.exe")), { code: "ENOENT" });
   check("Full-payload uninstall removes the launcher and retains synthetic protected data byte-for-byte");
+  assert.deepEqual(await attestExecutable(executable), artifact, "Die geprüfte Setup-Datei wurde während der Paketprobe geändert.");
   report.passed = true;
 } catch (error) {
   report.passed = false;

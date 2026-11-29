@@ -234,16 +234,18 @@ test('client capability DTO stays exactly old-shaped unless valid optional field
   const old = { schemaVersion: 1, projectId, user: { id: user.id, role: user.role }, speciesRecordVersion: 1, adminBoundImport: true };
   assert.deepEqual(await value.capabilities(), old);
   extra = { pageEditorialAdoption: 1 }; assert.deepEqual(await value.capabilities(), { ...old, pageEditorialAdoption: 1 });
+  extra = { pageEditorialRubricChoices: 1 }; assert.deepEqual(await value.capabilities(), { ...old, pageEditorialRubricChoices: 1 });
   extra = { speciesRecordVersions: [1, 2] }; assert.deepEqual(await value.capabilities(), { ...old, speciesRecordVersions: [1, 2] });
   extra = { pageEditorialAdoption: 1, speciesRecordVersions: [1, 2] };
   const result = await value.capabilities(); assert.deepEqual(result, { ...old, ...extra }); result.speciesRecordVersions[0] = 9;
   assert.deepEqual((await value.capabilities()).speciesRecordVersions, [1, 2]);
   extra = { normalMedia: 1 }; assert.deepEqual(await value.capabilities(), { ...old, normalMedia: 1 });
   extra = { normalMedia: 0 }; assert.deepEqual(await value.capabilities(), old);
-  for (const invalid of [{ pageEditorialAdoption: true }, { pageEditorialAdoption: 0 }, { speciesRecordVersions: [1] },
+  for (const invalid of [{ pageEditorialAdoption: true }, { pageEditorialAdoption: 0 }, { pageEditorialRubricChoices: true }, { speciesRecordVersions: [1] },
     { speciesRecordVersions: [2, 1] }, { speciesRecordVersions: [1, 2, 2] }, { speciesRecordVersions: ['1', 2] }, { speciesRecordVersions: null }, { normalMedia: 2 }]) {
     extra = invalid; await assert.rejects(value.capabilities(), denied('invalid_response'));
   }
   const support = await fetch(`${address.url}/api/v1/capabilities`, { headers: { Authorization: `Bearer ${token}` } });
   const original = await support.json(); assert.equal(Object.hasOwn(original, 'pageEditorialAdoption'), false); assert.equal(Object.hasOwn(original, 'speciesRecordVersions'), false);
+  assert.equal(Object.hasOwn(original, 'pageEditorialRubricChoices'), false);
 }));

@@ -214,6 +214,9 @@ body:not(.edit-mode) .edit-only {
   display: none;
 }
 
+#program-update-notice > div { width: min(32rem, 100%); }
+#program-update-notice progress { width: 100%; }
+
 .pipeline-run-notice > div {
   min-width: 0;
   display: grid;
@@ -1281,7 +1284,7 @@ button.danger,
   width: 100%;
   height: 100%;
   display: block;
-  object-fit: cover;
+  object-fit: fill;
 }
 
 .asset-review-progress-marker {
@@ -1764,6 +1767,61 @@ button:focus-visible {
   margin-bottom: 2px;
 }
 
+.shared-art-actions {
+  row-gap: 6px;
+}
+
+.shared-art-more {
+  position: relative;
+}
+
+.shared-art-more summary {
+  cursor: pointer;
+  padding: 7px 9px;
+  border: 1px solid #b9d9ca;
+  border-radius: 4px;
+  background: #fff;
+  color: var(--green);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.shared-art-action-list {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 4;
+  width: min(285px, calc(100vw - 30px));
+  padding: 6px 10px;
+  border: 1px solid #d3dfd8;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 5px 18px #192d2022;
+  text-align: left;
+}
+
+.shared-art-action-group {
+  padding: 7px 0;
+}
+
+.shared-art-action-group + .shared-art-action-group {
+  border-top: 1px solid #e4ebe7;
+}
+
+.shared-art-action-group strong {
+  display: block;
+  margin-bottom: 3px;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.shared-art-action-group button {
+  display: block;
+  width: 100%;
+  margin: 2px 0;
+  text-align: left;
+}
+
 .detail-actions .edit-species-open {
   color: var(--green);
   background: var(--green-soft);
@@ -2185,6 +2243,7 @@ button:focus-visible {
   position: relative;
   height: clamp(64px, 4.5vw, 84px);
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
   overflow: hidden;
   background: #eef2f0;
@@ -2192,11 +2251,16 @@ button:focus-visible {
   touch-action: manipulation;
 }
 
+.audio-visual:has(> img) {
+  display: block;
+  height: auto;
+}
+
 .audio-visual img {
   width: 100%;
-  height: 100%;
+  height: auto;
   display: block;
-  object-fit: fill;
+  aspect-ratio: auto 25 / 6;
 }
 
 .audio-progress-marker {
@@ -2434,12 +2498,24 @@ button:focus-visible {
   display: none !important;
 }
 
+.new-species-shared-media > h4 {
+  margin: 0 0 4px;
+  font-size: 0.88rem;
+}
+
+.new-species-shared-media > p {
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
 .new-species-fields {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: start;
 }
 
-.new-species-fields > label:last-child {
+.new-species-fields > [data-field="scientificName"],
+.new-species-fields > [data-measurement="lifeExpectancy"] {
   grid-column: 1 / -1;
 }
 
@@ -3609,9 +3685,42 @@ button:focus-visible {
   opacity: 1;
 }
 
-.new-species-manual-map {
+.new-species-manual-map,
+.new-species-manual-sound {
   display: grid;
   gap: 10px;
+}
+
+.new-species-inline-review .new-species-media-fields,
+.new-species-inline-review .new-species-media-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.new-species-inline-review .asset-header-actions {
+  flex-wrap: wrap;
+}
+
+.species-enrichment-dialog .new-species-media-single.sound-compare-grid audio {
+  width: min(300px, 100%);
+}
+
+.species-enrichment-dialog .new-species-sound-source-actions {
+  justify-content: flex-start;
+}
+
+.new-species-inline-review .new-species-manual-map,
+.new-species-inline-review .new-species-manual-sound {
+  padding: 0;
+  border: 0;
+}
+
+.new-species-media-result {
+  display: grid;
+  gap: 10px;
+}
+
+.new-species-media-result:empty {
+  display: none;
 }
 
 .new-species-manual-map label {
@@ -3676,7 +3785,6 @@ button:focus-visible {
 .new-species-review-spectrogram {
   position: relative;
   width: 100%;
-  height: 72px;
   padding: 0;
   overflow: hidden;
   background: #fff;
@@ -3687,9 +3795,9 @@ button:focus-visible {
 
 .new-species-review-spectrogram img {
   width: 100%;
-  height: 100%;
+  height: auto;
   display: block;
-  object-fit: cover;
+  aspect-ratio: auto 25 / 6;
 }
 
 .new-species-review-spectrogram .asset-review-progress-marker {
@@ -3770,6 +3878,7 @@ button:focus-visible {
   padding: 10px;
   overflow: auto;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: #34433c;
   background: #fff;
   border: 1px solid var(--line);
@@ -4110,13 +4219,29 @@ button:focus-visible {
 .current-sound-spectrogram,
 .sound-preview-spectrogram {
   width: 100%;
-  height: 64px;
+  height: auto;
   display: block;
-  object-fit: fill;
+  aspect-ratio: auto 25 / 6;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 3px;
 }
+
+.sound-editor-timeline {
+  position: relative;
+  display: block;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: #fff;
+  cursor: pointer;
+}
+
+.sound-editor-timeline .audio-progress-marker { transform: translateX(-50%); }
+
+.sound-editor-position-controls { display: flex; align-items: center; gap: 8px; }
+.sound-editor-position { min-width: 5rem; text-align: center; font-variant-numeric: tabular-nums; }
 
 .sound-spectrogram-missing {
   min-height: 50px;
@@ -4495,16 +4620,30 @@ button:focus-visible {
 .edit-actions {
   margin-top: 16px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
 }
 
-.edit-actions button {
+.edit-actions button,
+.edit-control,
+.website-alt-dialog button:not(.edit-close) {
   padding: 8px 11px;
   border: 1px solid var(--line-strong);
   border-radius: 4px;
   font-size: 0.78rem;
   font-weight: 750;
+}
+
+.edit-control:not(.edit-preview-button, .edit-save-button, .danger) {
+  color: inherit;
+  background: var(--surface-muted);
+}
+
+.edit-control.danger {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: #dfb2b2;
 }
 
 .edit-preview-button {
@@ -4518,7 +4657,9 @@ button:focus-visible {
   border-color: var(--green) !important;
 }
 
-.edit-actions button:disabled {
+.edit-actions button:disabled,
+.edit-control:disabled,
+.website-alt-dialog button:disabled {
   cursor: not-allowed;
   opacity: 0.48;
 }
@@ -4987,10 +5128,6 @@ button:focus-visible {
   .new-species-sexed-fields,
   .new-species-derived {
     grid-template-columns: 1fr;
-  }
-
-  .new-species-fields > label:last-child {
-    grid-column: auto;
   }
 
   .taxonomy-reference {

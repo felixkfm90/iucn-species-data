@@ -9,12 +9,12 @@
   const MANUAL_WEIGHT_UNITS = Object.freeze(["g", "kg", "t"]);
   const MANUAL_AGE_UNITS = Object.freeze(["Tage", "Monate", "Jahre"]);
   const AGE_UNIT_CANONICAL = Object.freeze({
-    Tag: "Tage",
-    Tage: "Tage",
-    Monat: "Monate",
-    Monate: "Monate",
-    Jahr: "Jahre",
-    Jahre: "Jahre",
+    tag: "Tage",
+    tage: "Tage",
+    monat: "Monate",
+    monate: "Monate",
+    jahr: "Jahre",
+    jahre: "Jahre",
   });
   const AGE_UNIT_SINGULAR = Object.freeze({
     Tage: "Tag",
@@ -27,12 +27,13 @@
   }
 
   function canonicalAgeUnit(unit) {
-    return AGE_UNIT_CANONICAL[String(unit ?? "")] || "Jahre";
+    const key = String(unit ?? "").toLowerCase();
+    return Object.hasOwn(AGE_UNIT_CANONICAL, key) ? AGE_UNIT_CANONICAL[key] : "Jahre";
   }
 
   function normalizedUnits(units = [], { age = false } = {}) {
     const source = Array.isArray(units) ? units : [];
-    const containsAgeUnit = source.some((unit) => AGE_UNIT_CANONICAL[String(unit)]);
+    const containsAgeUnit = source.some((unit) => Object.hasOwn(AGE_UNIT_CANONICAL, String(unit).toLowerCase()));
     if (!age && !containsAgeUnit) return [...new Set(source.map(String).filter(Boolean))];
     return [...new Set([
       ...source,
@@ -127,6 +128,8 @@
   }
 
   function renderManualMeasurementEditor({ kind, label, parsed, units }) {
+    const unitClass = kind === "lifeExpectancy" ? "age-unit" : "compact-unit";
+    const unitLabel = kind === "lifeExpectancy" ? "Alterseinheit" : escapeHtml(`${label}seinheit`);
     return `
       <div class="new-species-measurement" data-measurement="${escapeHtml(kind)}">
         <label class="new-species-sex-toggle">
@@ -135,10 +138,10 @@
         </label>
         <label data-field="${escapeHtml(kind)}"${parsed.sexed ? " hidden" : ""}>
           <span>${escapeHtml(label)}</span>
-          <span class="new-species-value-unit compact-unit">
+          <span class="new-species-value-unit ${unitClass}">
             <span aria-hidden="true">ca.</span>
             <input name="${escapeHtml(kind)}" type="text" maxlength="80" autocomplete="off" value="${escapeHtml(parsed.value)}">
-            <select name="${escapeHtml(kind)}Unit" aria-label="${escapeHtml(label)}seinheit">
+            <select name="${escapeHtml(kind)}Unit" aria-label="${unitLabel}">
               ${renderUnitOptions(units, parsed.unit)}
             </select>
           </span>
@@ -146,20 +149,20 @@
         <div class="new-species-sexed-fields" data-sexed-fields="${escapeHtml(kind)}"${parsed.sexed ? "" : " hidden"}>
           <label data-field="${escapeHtml(kind)}Male">
             <span>${escapeHtml(label)} Männchen</span>
-            <span class="new-species-value-unit compact-unit">
+            <span class="new-species-value-unit ${unitClass}">
               <span aria-hidden="true">ca.</span>
               <input name="${escapeHtml(kind)}Male" type="text" maxlength="80" autocomplete="off" value="${escapeHtml(parsed.maleValue)}">
-              <select name="${escapeHtml(kind)}MaleUnit" aria-label="${escapeHtml(label)}seinheit Männchen">
+              <select name="${escapeHtml(kind)}MaleUnit" aria-label="${unitLabel} Männchen">
                 ${renderUnitOptions(units, parsed.maleUnit)}
               </select>
             </span>
           </label>
           <label data-field="${escapeHtml(kind)}Female">
             <span>${escapeHtml(label)} Weibchen</span>
-            <span class="new-species-value-unit compact-unit">
+            <span class="new-species-value-unit ${unitClass}">
               <span aria-hidden="true">ca.</span>
               <input name="${escapeHtml(kind)}Female" type="text" maxlength="80" autocomplete="off" value="${escapeHtml(parsed.femaleValue)}">
-              <select name="${escapeHtml(kind)}FemaleUnit" aria-label="${escapeHtml(label)}seinheit Weibchen">
+              <select name="${escapeHtml(kind)}FemaleUnit" aria-label="${unitLabel} Weibchen">
                 ${renderUnitOptions(units, parsed.femaleUnit)}
               </select>
             </span>

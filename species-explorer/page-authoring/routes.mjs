@@ -1,4 +1,4 @@
-const DRAFT_ACTIONS = new Set(["save", "confirm-empty", "preview", "approve", "refresh-species", "refresh", "sync", "prepare-cms-plan", "begin-cms-attempt", "create-unpublished-page", "recheck-squarespace-save", "reader-preview", "reader-adopt", "conflict-preview", "conflict-adopt"]);
+const DRAFT_ACTIONS = new Set(["save", "upgrade-template", "confirm-empty", "preview", "approve", "refresh-species", "refresh", "sync", "select-squarespace-pilot", "prepare-cms-plan", "begin-cms-attempt", "create-unpublished-page", "continue-squarespace-draft", "recheck-squarespace-save", "reader-preview", "reader-adopt", "art-texts-preview", "art-texts-apply", "conflict-preview", "conflict-adopt", "website-update-preview", "website-gallery-probe", "website-gallery-reorder-apply", "website-gallery-reorder-recheck", "website-gallery-append-apply", "website-gallery-append-recheck", "website-text-update-approve", "website-text-update-apply", "website-text-update-recheck", "website-text-rollback-preview", "website-text-rollback-approve"]);
 const draftId = value => /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,159}$/.test(value);
 const imageId = value => /^image-[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 
@@ -8,6 +8,8 @@ export function matchPageAuthoringRoute(method, pathname) {
   if (pathname === "/api/page-authoring/templates" && read) return { name, action: "templates" };
   if (pathname === "/api/page-authoring/drafts" && (read || method === "POST")) return { name, action: read ? "list" : "create" };
   if (pathname === "/api/page-authoring/images/import" && method === "POST") return { name, action: "import-image" };
+  const website = /^\/api\/page-authoring\/species\/([a-z0-9]+(?:-[a-z0-9]+)*)\/(website-preview|website-adopt)$/.exec(pathname);
+  if (method === "POST" && website && website[1].length <= 120) return { name, action: website[2], id: website[1] };
   const match = /^\/api\/page-authoring\/(drafts|images)\/([^/]+)(?:\/([a-z-]+))?$/.exec(pathname);
   if (!match) return null;
   let id;

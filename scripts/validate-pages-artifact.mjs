@@ -1,19 +1,24 @@
 import { fileURLToPath } from "node:url";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import {
   isAllowedArtifactPath,
   listPublicCatalogFiles,
+  listPublicSpeciesAliasFiles,
   listPublishableSourceFiles,
   normalizeArtifactPath,
   PAGE_GENERATED_FILES,
 } from "./pages-artifact-policy.mjs";
+import { decodePublicAppCatalogManifest, decodePublicAppCatalogPayload } from "../species-explorer/species-content/public-app-catalog.mjs";
+import { readWorkingEditorialRelease, validateWorkingEditorialRelease } from "../species-explorer/species-content/working-editorial-catalog.mjs";
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 export async function validatePagesArtifact({
   repoRoot = process.cwd(),
   artifactRoot = path.join(repoRoot, "_site"),
+  verifyPublishedCatalog = false,
+  fetchImpl = globalThis.fetch,
 } = {}) {
   const errors = [];
   const actualFiles = await collectArtifactFiles(artifactRoot, errors);
@@ -34,8 +39,20 @@ export async function validatePagesArtifact({
   for (const relativePath of actualSet) {
     if (!expectedFiles.has(relativePath)) errors.push(`Unerwartete Pages-Datei: ${relativePath}`);
   }
-  try { await listPublicCatalogFiles(artifactRoot); }
+  let catalogFiles = [];
+  try { catalogFiles = await listPublicCatalogFiles(artifactRoot); }
   catch (error) { errors.push(`Ungültiger App-Katalog im Pages-Artefakt: ${error.message}`); }
+  try {
+    for (const file of await listPublicSpeciesAliasFiles(artifactRoot)) {
+      const [source, published] = await Promise.all([readFile(path.join(repoRoot, file)), readFile(path.join(artifactRoot, file))]);
+      if (!source.equals(published)) errors.push("Das Artadressenregister im Pages-Artefakt weicht von der geprüften Quelle ab.");
+    }
+  } catch (error) { errors.push(`Ungültige Artadressen oder frühere Medienpfade im Pages-Artefakt: ${error.message}`); }
+  let catalogContinuity;
+  if (verifyPublishedCatalog && errors.length === 0) {
+    try { catalogContinuity = await checkPublishedCatalog(artifactRoot, catalogFiles, fetchImpl); }
+    catch (error) { errors.push(`Öffentlicher App-Katalog kann nicht freigegeben werden: ${error.message}`); }
+  }
 
   return {
     ok: errors.length === 0,
@@ -43,7 +60,28 @@ export async function validatePagesArtifact({
     expectedFileCount: expectedFiles.size,
     actualFileCount: actualFiles.length,
     errors,
+    ...(catalogContinuity && { catalogContinuity }),
   };
+}
+
+async function checkPublishedCatalog(artifactRoot, catalogFiles, fetchImpl) {
+  if (catalogFiles.length !== 2) throw new Error("Der App-Katalog fehlt im Pages-Artefakt.");
+  const [manifestPath, payloadPath] = catalogFiles;
+  const manifest = decodePublicAppCatalogManifest(await readFile(path.join(artifactRoot, manifestPath)));
+  const source = await readWorkingEditorialRelease(fetchImpl);
+  if (source.kind !== "public-release") throw new Error("Der aktuell veröffentlichte App-Katalog konnte nicht bestätigt werden.");
+  const published = source.manifest;
+  if (manifest.catalogSha256 !== published.catalogSha256) {
+    if (Date.parse(manifest.generatedAt) <= Date.parse(published.generatedAt)) {
+      throw new Error(`Der Kandidat mit ${manifest.speciesCount} Arten ist älter oder gleich alt wie die andere veröffentlichte Fassung mit ${published.speciesCount} Arten. Bitte vom aktuellen GitHub-Stand bauen.`);
+    }
+    const candidate = decodePublicAppCatalogPayload(await readFile(path.join(artifactRoot, payloadPath)), manifest);
+    const candidateIds = new Set(candidate.species.map(species => species.id));
+    const missing = validateWorkingEditorialRelease(source).species.filter(species => !candidateIds.has(species.id)).map(species => species.id);
+    if (missing.length > 0) throw new Error(`Veröffentlichte Arten fehlen im neuen Katalog: ${missing.sort().join(", ")}.`);
+  }
+  return { publishedSha256: published.catalogSha256, candidateSha256: manifest.catalogSha256,
+    publishedSpeciesCount: published.speciesCount, candidateSpeciesCount: manifest.speciesCount };
 }
 
 async function collectArtifactFiles(artifactRoot, errors) {
@@ -81,7 +119,7 @@ if (isCli) {
   const artifactRoot = path.resolve(
     artifactRootArg ? artifactRootArg.slice("--artifact-root=".length) : path.join(repoRoot, "_site"),
   );
-  const result = await validatePagesArtifact({ repoRoot, artifactRoot });
+  const result = await validatePagesArtifact({ repoRoot, artifactRoot, verifyPublishedCatalog: process.argv.includes("--verify-published-catalog") });
   console.log(JSON.stringify(result, null, 2));
   if (!result.ok) process.exitCode = 1;
 }

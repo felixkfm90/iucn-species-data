@@ -5,7 +5,19 @@ import { fileURLToPath } from "node:url";
 
 export const PRODUCT_ID = "FN.ArtenExplorer";
 const STATE_FILE = "installation.json";
+const NATIVE_INSTALLATION_GATE = ".fn-explorer-installation-gate";
+const WINDOWS_UPDATE_POLICY_PATH = "program/windows-update-policy.json";
 const HASH = /^[a-f0-9]{64}$/;
+const GIT_REVISION = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+const GIT_CONFIG = "workspace/.git/config";
+const GIT_HEAD = "workspace/.git/HEAD";
+const GIT_MAIN = "workspace/.git/refs/heads/main";
+const CATALOG_DIR = "workspace/mobile/catalog";
+const CATALOG_MANIFEST = CATALOG_DIR + "/manifest.json";
+const CATALOG_BYTES_MAX = 16 * 1024 * 1024;
+const CONFIG_MAIN_TRACKING = '[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n';
+const GENERATED_ORIGIN = '[remote "origin"]\n\turl = https://github.com/felixkfm90/iucn-species-data.git\n'
+  + '\tfetch = +refs/heads/*:refs/remotes/origin/*\n';
 const OPEN_TRANSACTION = /^\.installer-transaction-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const installerBusy = () => new Error("Eine weitere Einrichtung läuft oder ihr Abschluss ist ungeklärt.");
 
@@ -40,8 +52,10 @@ async function existingHash(filename) {
 }
 
 async function readState(base) {
-  let value;
-  try { value = JSON.parse(await fs.readFile(path.join(base, STATE_FILE), "utf8")); }
+  const filename = path.join(base, STATE_FILE);
+  await noLinks(filename);
+  let bytes, value;
+  try { bytes = await fs.readFile(filename); value = JSON.parse(bytes.toString("utf8")); }
   catch (error) { if (error.code === "ENOENT") return null; throw new Error("Installationsnachweis ist beschädigt; vorhandene Dateien bleiben erhalten.", { cause: error }); }
   const sameBase = typeof value?.base === "string" && (process.platform === "win32" ? value.base.toLowerCase() === base.toLowerCase() : value.base === base);
   if (value?.schemaVersion !== 1 || value.productId !== PRODUCT_ID || !sameBase || !Array.isArray(value.files)
@@ -49,7 +63,7 @@ async function readState(base) {
     throw new Error("Vorhandener Ordner ist keine gebundene Arten-Explorer-Installation.");
   }
   for (const entry of value.files) safeRelative(entry.path);
-  return value;
+  return { value, hash: crypto.createHash("sha256").update(bytes).digest("hex") };
 }
 
 async function assertNotRunning(base) {
@@ -71,10 +85,114 @@ async function readInstallDirectory(base) {
   return names;
 }
 
+async function assertNativeInstallationGate(base, entries) {
+  const gate = await fs.lstat(path.join(base, NATIVE_INSTALLATION_GATE));
+  if (!entries.includes(NATIVE_INSTALLATION_GATE) || !gate.isFile() || gate.size !== 0 || gate.nlink !== 1) {
+    throw new Error("Die native Installationssperre ist nicht eindeutig.");
+  }
+}
+
+function inCatalog(entry) {
+  const relative = entry.path.toLowerCase();
+  return relative === CATALOG_DIR || relative.startsWith(CATALOG_DIR + "/");
+}
+
+async function validateCatalogSeeds(root, entries) {
+  const pair = entries.filter(inCatalog);
+  if (!pair.length) return;
+  const manifest = pair.find(entry => entry.path === CATALOG_MANIFEST);
+  if (pair.length !== 2 || !manifest || manifest.bytes > 4096 || pair.some(entry => entry.kind !== "seed")) {
+    throw new Error("Der öffentliche Startkatalog benötigt ein vollständiges Paar gebundener Ausgangsdateien.");
+  }
+  const { schemaVersion, kind, catalogSha256, catalogBytes } = JSON.parse(await fs.readFile(path.join(root, manifest.path), "utf8"));
+  if (schemaVersion !== 1 || kind !== "fn-public-catalog" || !HASH.test(catalogSha256 || "")
+    || !Number.isSafeInteger(catalogBytes) || catalogBytes < 1 || catalogBytes > CATALOG_BYTES_MAX
+    || !pair.some(entry => entry.path === CATALOG_DIR + "/" + catalogSha256 + ".json"
+      && entry.sha256 === catalogSha256 && entry.bytes === catalogBytes)) {
+    throw new Error("Der öffentliche Startkatalog stimmt nicht mit seiner Freigabedatei überein.");
+  }
+}
+
+async function readSmallSeed(root, relative) {
+  const filename = path.join(root, relative);
+  await noLinks(filename);
+  const info = await fs.lstat(filename).catch(error => { if (error.code !== "ENOENT") throw error; return null; });
+  return info?.isFile() && info.size <= 4096 ? fs.readFile(filename, "utf8") : null;
+}
+
+async function publicationSeedMigration({ root, base, manifest, state, previous }) {
+  const migrations = new Set();
+  if (!state || state.packageId === manifest.packageId || state.revision !== manifest.revision
+    || !GIT_REVISION.test(manifest.revision || "")) return migrations;
+  const incoming = new Map(manifest.files.map(entry => [entry.path, entry]));
+  const revisionText = manifest.revision + "\n";
+  for (const [relative, text] of [[GIT_HEAD, "ref: refs/heads/main\n"], [GIT_MAIN, revisionText]]) {
+    const old = previous.get(relative.toLowerCase());
+    if (old?.kind !== "seed" || old.sha256 !== crypto.createHash("sha256").update(text).digest("hex")
+      || incoming.get(relative)?.kind !== "seed" || await readSmallSeed(root, relative) !== text
+      || await readSmallSeed(base, relative) !== text) return migrations;
+  }
+  const oldConfig = previous.get(GIT_CONFIG.toLowerCase());
+  if (oldConfig?.kind === "seed" && incoming.get(GIT_CONFIG)?.kind === "seed") {
+    const local = await readSmallSeed(base, GIT_CONFIG);
+    const replacement = await readSmallSeed(root, GIT_CONFIG);
+    // The only admitted change is a tracking stanza added to the old, exact
+    // seed. Never replace a user's Git settings or an alternative origin.
+    const core = local?.slice(0, -GENERATED_ORIGIN.length);
+    if (/^\[core\]\n(?:\t[a-z]+ = [a-z0-9]+\n)+$/.test(core || "") && local.endsWith(GENERATED_ORIGIN)
+      && crypto.createHash("sha256").update(local).digest("hex") === oldConfig.sha256
+      && replacement === local + CONFIG_MAIN_TRACKING) migrations.add(GIT_CONFIG);
+  }
+  const pair = manifest.files.filter(inCatalog);
+  if (pair.length && !state.files.some(inCatalog)) {
+    const catalog = path.join(base, CATALOG_DIR);
+    await noLinks(catalog);
+    const directory = await fs.lstat(catalog).catch(error => { if (error.code !== "ENOENT") throw error; return null; });
+    if (!directory || directory.isDirectory() && (await fs.readdir(catalog)).length === 0) {
+      for (const entry of pair) migrations.add(entry.path);
+    }
+  }
+  return migrations;
+}
+
+function hasWindowsUpdatePolicy(manifest) {
+  return manifest?.files.some(entry => entry.path.toLowerCase() === WINDOWS_UPDATE_POLICY_PATH);
+}
+
+async function readWindowsUpdatePolicy(root, manifest) {
+  if (!hasWindowsUpdatePolicy(manifest)) return null;
+  // The bundled engine is copied to program/ and the decoder remains in the
+  // same package's workspace. Repository validation uses the same decoder.
+  const engineDirectory = path.basename(path.dirname(fileURLToPath(import.meta.url)));
+  const loader = engineDirectory === "program" ? "../workspace/species-explorer/desktop/windows-update-policy.mjs"
+    : "../species-explorer/desktop/windows-update-policy.mjs";
+  const { readManifestWindowsUpdatePolicy } = await import(new URL(loader, import.meta.url));
+  return readManifestWindowsUpdatePolicy({ root, manifest });
+}
+
+async function assertReleaseSequence({ base, state, packageRoot, manifest, expectedReleaseSequence }) {
+  const previous = state.nativeRegistration === "registered-current-user" && await readWindowsUpdatePolicy(base, state);
+  const next = await readWindowsUpdatePolicy(path.resolve(packageRoot), manifest);
+  if (!previous || !next || next.installedSequence !== expectedReleaseSequence || next.installedSequence <= previous.installedSequence) {
+    throw new Error("Das Setup gehört nicht zur bestätigten neueren Windows-Ausgabe.");
+  }
+}
+
+async function assertManualReleaseProgress({ base, state, packageRoot, manifest, packageSha256 }) {
+  if (state?.status !== "installed" || !hasWindowsUpdatePolicy(state)) return;
+  const previous = await readWindowsUpdatePolicy(base, state);
+  const next = await readWindowsUpdatePolicy(path.resolve(packageRoot), manifest);
+  if (!next || next.installedSequence < previous.installedSequence
+      || next.installedSequence === previous.installedSequence && state.packageSha256 !== packageSha256) {
+    throw new Error("Diese Installation empfängt reguläre Programmupdates. Verwende dasselbe Setup oder eine neuere reguläre Ausgabe.");
+  }
+}
+
 export async function readPackage(packageRoot) {
   const root = path.resolve(packageRoot);
-  await noLinks(root);
-  const manifest = JSON.parse(await fs.readFile(path.join(root, "manifest.json"), "utf8"));
+  const manifestPath = path.join(root, "manifest.json");
+  await noLinks(manifestPath);
+  const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
   if (manifest.schemaVersion !== 1 || manifest.productId !== PRODUCT_ID || !/^[a-z0-9._-]{1,100}$/i.test(manifest.packageId || "")
     || !Array.isArray(manifest.files) || !manifest.files.length) throw new Error("Ungültiger Paketnachweis.");
   const seen = new Set();
@@ -91,46 +209,77 @@ export async function readPackage(packageRoot) {
     const stat = await fs.stat(filename);
     if (!stat.isFile() || stat.size !== entry.bytes || await hashFile(filename) !== entry.sha256) throw new Error(`Paketdatei beschädigt: ${entry.path}`);
   }
+  await validateCatalogSeeds(root, manifest.files);
+  await readWindowsUpdatePolicy(root, manifest);
   return manifest;
 }
 
 // This engine performs real file operations in both modes. Test mode only omits
 // native shell registration, which the setup host performs after a successful run.
-export async function installPackage({ packageRoot, base, operation = "install", testMode = false, failAfterWrites = null } = {}) {
+export async function installPackage({ packageRoot, base, operation = "install", testMode = false, failAfterWrites = null,
+  expectedInstallationSha256 = null, expectedReleaseSequence = null, nativeInstallationGate = false } = {}) {
   if (!["install", "repair", "uninstall"].includes(operation)) throw new Error("Unbekannte Installationsaktion.");
+  if (typeof nativeInstallationGate !== "boolean") throw new Error("Ungültige Bindung der nativen Installationssperre.");
+  if (expectedInstallationSha256 !== null && (operation !== "install" || typeof expectedInstallationSha256 !== "string"
+    || !HASH.test(expectedInstallationSha256))) throw new Error("Ungültige Bindung der vorbereiteten Aktualisierung.");
+  if (expectedReleaseSequence !== null && (expectedInstallationSha256 === null
+    || !Number.isSafeInteger(expectedReleaseSequence) || expectedReleaseSequence < 1)) {
+    throw new Error("Ungültige Versionsbindung der vorbereiteten Windows-Aktualisierung.");
+  }
   if (!path.isAbsolute(base || "")) throw new Error("Installationsziel muss absolut sein.");
   base = path.resolve(base);
   if (base === path.parse(base).root) throw new Error("Ein Laufwerksstamm ist kein Installationsziel.");
   await noLinks(base);
   const names = await readInstallDirectory(base);
   if (names.some((name) => name.toLowerCase() === ".installer.lock")) throw installerBusy();
-  const state = await readState(base);
-  const stateHash = await existingHash(path.join(base, STATE_FILE));
+  if (nativeInstallationGate) await assertNativeInstallationGate(base, names);
+  const { value: state = null, hash: stateHash = null } = await readState(base) ?? {};
+  if (expectedInstallationSha256 !== null && (state?.status !== "installed" || stateHash !== expectedInstallationSha256)) {
+    throw new Error("Die zuvor geprüfte Installation ist nicht mehr am gewählten Ort vorhanden. Bitte den aktuellen Stand erneut prüfen.");
+  }
   if (!state) {
     if (operation !== "install") throw new Error("Keine gebundene Installation vorhanden.");
-    if (names.length) throw new Error("Der Zielordner enthält bereits Dateien. Bitte einen neuen leeren Ordner wählen; vorhandene Bestände werden nicht übernommen.");
+    if (names.some((name) => !nativeInstallationGate || name !== NATIVE_INSTALLATION_GATE)) {
+      throw new Error("Der Zielordner enthält bereits Dateien. Bitte einen neuen leeren Ordner wählen; vorhandene Bestände werden nicht übernommen.");
+    }
   }
   await assertNotRunning(base);
   const manifest = operation === "uninstall" ? null : await readPackage(packageRoot);
+  const releaseBinding = { base, state, packageRoot, manifest, expectedReleaseSequence };
+  if (expectedReleaseSequence !== null) await assertReleaseSequence(releaseBinding);
+  else if (expectedInstallationSha256 !== null && (hasWindowsUpdatePolicy(state) || hasWindowsUpdatePolicy(manifest))) {
+    throw new Error("Für die vorbereitete Windows-Aktualisierung fehlt die bestätigte Ausgabenummer.");
+  }
   const packageSha256 = manifest ? await hashFile(path.join(path.resolve(packageRoot), "manifest.json")) : state?.packageSha256;
+  const manualInstall = operation === "install" && expectedReleaseSequence === null;
+  if (manualInstall) await assertManualReleaseProgress({ ...releaseBinding, packageSha256 });
   if (operation === "repair" && (state.packageId !== manifest.packageId || state.packageSha256 !== packageSha256)) throw new Error("Reparatur benötigt genau das installierte Paket; für eine neue Version Aktualisieren wählen.");
   const previous = new Map((state?.files || []).map((entry) => [entry.path.toLowerCase(), entry]));
+  const migrationContext = { root: manifest && path.resolve(packageRoot), base, manifest, state, previous };
+  const migrations = operation === "install" ? await publicationSeedMigration(migrationContext) : new Set();
   const changes = [], preserved = [], retainedObsolete = [];
   if (operation !== "uninstall") {
     for (const entry of manifest.files) {
       const target = path.join(base, entry.path);
       await noLinks(target);
       const currentHash = await existingHash(target), old = previous.get(entry.path.toLowerCase());
-      if (state && entry.kind === "seed") { preserved.push(entry.path); continue; }
+      const migrate = migrations.has(entry.path);
+      if (state && entry.kind === "seed" && !migrate) { preserved.push(entry.path); continue; }
       if (currentHash === entry.sha256) continue;
-      if (currentHash && (!old || old.kind === "seed" || currentHash !== old.sha256)) {
+      if (currentHash && (!old || old.kind === "seed" && !migrate || currentHash !== old.sha256)) {
         throw new Error(`Vorhandene Änderung bleibt erhalten: ${entry.path}. Installation wurde vor dem Kopieren gestoppt.`);
       }
       changes.push({ entry, target, source: path.join(path.resolve(packageRoot), entry.path), oldHash: currentHash });
     }
     const nextPaths = new Set(manifest.files.map((entry) => entry.path.toLowerCase()));
     for (const entry of state?.files || []) {
-      if (nextPaths.has(entry.path.toLowerCase()) || entry.kind === "seed") continue;
+      if (nextPaths.has(entry.path.toLowerCase())) continue;
+      if (entry.kind === "seed") {
+        // Retain the last known catalog binding if a later installer has
+        // no catalog, so an explicit deletion never looks like a prior omission.
+        if (!nextPaths.has(CATALOG_MANIFEST) && inCatalog(entry)) retainedObsolete.push(entry);
+        continue;
+      }
       const target = path.join(base, entry.path);
       await noLinks(target);
       const currentHash = await existingHash(target);
@@ -156,9 +305,27 @@ export async function installPackage({ packageRoot, base, operation = "install",
   const journal = [];
   let writes = 0, ownsTransaction = false, retainTransaction = false;
   try {
-    await readInstallDirectory(base);
+    const lockedNames = await readInstallDirectory(base);
+    if (nativeInstallationGate) {
+      await assertNativeInstallationGate(base, lockedNames);
+      if (!state && lockedNames.some((name) => ![NATIVE_INSTALLATION_GATE, ".installer.lock"].includes(name))) {
+        throw new Error("Der Zielordner enthält inzwischen vorhandene Dateien. Bitte erneut prüfen.");
+      }
+    }
+    await noLinks(path.join(base, STATE_FILE));
     if (await existingHash(path.join(base, STATE_FILE)) !== stateHash) throw new Error("Installationsstand wurde zwischenzeitlich verändert; bitte erneut prüfen.");
+    if (expectedReleaseSequence !== null) await assertReleaseSequence(releaseBinding);
+    if (manualInstall) await assertManualReleaseProgress({ ...releaseBinding, packageSha256 });
     await assertNotRunning(base);
+    if (migrations.size) {
+      const currentMigrations = await publicationSeedMigration(migrationContext);
+      if ([...migrations].some(relative => !currentMigrations.has(relative))) {
+        throw new Error("Git-Bindung oder Startkatalog wurde während der Vorbereitung geändert; bitte erneut prüfen.");
+      }
+      // Migrate the guarded seeds first, while the checked checkout is still
+      // the one found under the setup lock.
+      changes.sort((left, right) => Number(migrations.has(right.entry.path)) - Number(migrations.has(left.entry.path)));
+    }
     await fs.mkdir(transaction);
     ownsTransaction = true;
     for (const change of changes) {
@@ -228,7 +395,7 @@ export async function installPackage({ packageRoot, base, operation = "install",
       // Clear the lock only after this run's backup directory is gone.
       if (ownsTransaction && !retainTransaction) {
         await noLinks(transaction);
-        await fs.rm(transaction, { recursive: true, force: true });
+        await fs.rm(transaction, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
       }
     } finally { await lock.close(); }
     if (!retainTransaction) await fs.rm(lockPath, { force: true });

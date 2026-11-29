@@ -9,6 +9,7 @@ import { normalizeActor, fingerprint, sha256, clone } from './contract.mjs';
 import { createTestPng } from '../server-test-fixtures.mjs';
 import { EventEmitter } from 'node:events';
 import { createSquarespaceBrowserAdapter } from '../desktop/squarespace-browser.mjs';
+import { cmsGalleryAssetUrl, cmsGalleryFileName, cmsGalleryItemId } from './cms-gallery-progress.mjs';
 
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 async function scenario(t) {
@@ -51,8 +52,12 @@ async function scenario(t) {
   }, async recheckUnpublishedPage(payload, options) {
     assert.equal(inFacade, false, 'The verification must run outside the serialized facade');
     return hooks.recheck(payload, options);
+  }, async continueUnpublishedPage(payload, options) {
+    assert.equal(inFacade, false, 'The continuation must run outside the serialized facade');
+    return hooks.continueDraft(payload, options);
   }, async close() { browserCloses++; } };
   const api = createExplorerCmsExecution({ withClient, setup, inputFor, view, cmsAdapter: adapter, mediaFacade, now: () => CLOCK,
+    async verifySharedCmsApproval() {},
     assertOpen() { if (!appOpen) throw Object.assign(new Error('Closed'), { code: 'workspace_closed' }); } });
   t.after(() => api.close());
   const env = setup(client, frame()), core = env.core('draft-a');
@@ -83,6 +88,161 @@ test('real personal SQLite begin and browser execution use separate facade phase
   assert.equal(s.env.repo.counts().cms_receipts, 1); assert.equal(s.api.blockingState().busy, false);
   assert.ok(s.setups.some(value => value.channel === 'cms-adapter'));
   await assert.rejects(s.api.execute(prepared.request), { code: 'cms_repeat_blocked' }); assert.equal(s.calls.length, 1);
+});
+
+test('a persisted photo intent permits recovery after interruption before a CMS outcome was recorded', async t => {
+  const s = await scenario(t), prepared = await s.begin(), projectId = 'project-a', actorId = 'felix';
+  const dispatchId = 'interruption-fixture', pageId = 'a'.repeat(24);
+  const fileName = cmsGalleryFileName(dispatchId, 0, 'image/png');
+  const started = s.env.repo.dispatch({ projectId, actorId, mutationId: s.f.mutationId(), intentHash: '7'.repeat(64),
+    attemptId: prepared.attempt.id, expectedStateRevision: prepared.attempt.stateRevision, dispatchId }).attempt;
+  const active = s.env.repo.recordCmsGalleryProgress({ projectId, actorId, attemptId: started.id, expectedStateRevision: started.stateRevision,
+    pageId, index: 0, fileName });
+  const visible = (await s.env.core(s.draft.id).getDraft(s.env.context, s.draft.id)).cms;
+  assert.equal(visible.status, 'dispatched');
+  assert.equal(visible.canContinueDraft, true);
+  assert.equal(Object.hasOwn(visible, 'galleryProgress'), false);
+  const request = { ...prepared.request, expectedStateRevision: active.stateRevision };
+  s.hooks.continueDraft = async (_payload, callbacks) => {
+    assert.equal(callbacks.exactExistingPage, true);
+    assert.equal(callbacks.existingPageId, pageId);
+    await callbacks.beforeContinuation('d'.repeat(24));
+    assert.fail('A different disabled page cannot use the upload journal.');
+  };
+  await assert.rejects(s.api.continueDraft(request), { code: 'cms_binding_changed' });
+  assert.deepEqual(s.env.repo.attempt(projectId, active.id), active);
+  s.hooks.continueDraft = async (payload, callbacks) => {
+    const { binding, proof } = createCmsBoundSaveTestProof(payload, callbacks.dispatchBinding);
+    const { cmsAssetId } = proof.mediaBindings[0];
+    const receipt = { fileName, assetId: cmsAssetId, sourceUrl: cmsGalleryAssetUrl(cmsAssetId, fileName) };
+    await callbacks.beforeContinuation(pageId);
+    assert.deepEqual(await callbacks.readGalleryProgress(pageId), { pageId, items: [{ fileName }] });
+    await callbacks.recordGalleryProgress({ pageId, index: 0, fileName, receipt });
+    const cmsItemId = cmsGalleryItemId(fileName);
+    proof.mediaBindings[0].cmsItemId = cmsItemId;
+    proof.readback.blocks.find(block => block.type === 'gallery').items[0].cmsItemId = cmsItemId;
+    binding.mediaBindings[0].cmsItemId = cmsItemId;
+    await callbacks.rememberSaveBinding(binding);
+    return proof;
+  };
+  const result = await s.api.continueDraft(request);
+  assert.equal(result.cms.status, 'saved-unpublished');
+  assert.equal(Object.hasOwn(result.cms, 'galleryProgress'), false);
+  assert.equal(s.env.repo.counts().cms_receipts, 2);
+  assert.equal(s.calls.length, 0, 'No new page creation');
+});
+
+test('continuation claims only the existing neutral draft and preserves the uncertain receipt before readback', async t => {
+  for (const outcome of ['confirmed', 'unrecognized', 'wrong-page', 'interrupted-save']) {
+    const s = await scenario(t), prepared = await s.begin();
+    await assert.rejects(s.api.continueDraft(prepared.request), { code: 'cms_continuation_unavailable' });
+    let originalDispatch;
+    s.hooks.driver = async (_payload, callbacks) => {
+      originalDispatch = await callbacks.beforeWrite();
+      throw Object.assign(new Error('Settings unavailable'), { code: 'SQUARESPACE_DRAFT_SETTINGS_UNCONFIRMED' });
+    };
+    const first = await s.api.execute(prepared.request);
+    assert.equal(first.cms.status, 'uncertain');
+    assert.equal(first.cms.canContinueDraft, true);
+    const request = { ...prepared.request, expectedStateRevision: first.cms.stateRevision };
+    const prior = s.env.repo.attempt('project-a', request.attemptId);
+    let observation;
+    s.hooks.continueDraft = async (payload, callbacks) => {
+      assert.equal(Object.hasOwn(callbacks, 'existingPageId'), false);
+      assert.deepEqual(callbacks.dispatchBinding, originalDispatch);
+      observation = createCmsBoundSaveTestProof(payload, callbacks.dispatchBinding);
+      if (outcome === 'unrecognized') throw Object.assign(new Error('No matching page'), { code: 'SQUARESPACE_DRAFT_CONTINUATION_UNCONFIRMED' });
+      const pageId = outcome === 'wrong-page' ? 'f'.repeat(24) : observation.binding.pageId;
+      assert.equal(await callbacks.beforeContinuation(pageId), true);
+      await callbacks.assertCurrent();
+      assert.deepEqual(await callbacks.readMedia('photo-a'), s.image);
+      const journal = s.env.repo.attempt('project-a', request.attemptId);
+      assert.deepEqual(journal.receipt, prior.receipt);
+      assert.equal(journal.draftContinuation.pageId, pageId);
+      await callbacks.rememberSaveBinding(observation.binding);
+      if (outcome === 'interrupted-save') throw Object.assign(new Error('Save not confirmed'), { code: 'SQUARESPACE_PAGE_SAVE_UNCONFIRMED' });
+      return observation.proof;
+    };
+    if (outcome === 'unrecognized') {
+      await assert.rejects(s.api.continueDraft(request), { code: 'SQUARESPACE_DRAFT_CONTINUATION_UNCONFIRMED' });
+      assert.deepEqual(s.env.repo.attempt('project-a', request.attemptId), prior);
+      continue;
+    }
+    const result = await s.api.continueDraft(request);
+    assert.equal(result.cms.status, outcome === 'confirmed' ? 'saved-unpublished' : 'uncertain');
+    assert.equal(result.cms.canContinueDraft, outcome === 'wrong-page');
+    assert.equal(result.cms.canRecheckSave, outcome === 'interrupted-save');
+    const stored = s.env.repo.attempt('project-a', request.attemptId);
+    assert.equal(stored.dispatchId, prior.dispatchId);
+    assert.equal(stored.draftContinuation.previousReceiptHash, prior.receiptHash);
+    assert.equal(stored.saveBinding?.pageId, outcome === 'wrong-page' ? undefined : observation.binding.pageId);
+    assert.equal(s.env.repo.counts().cms_receipts, outcome === 'confirmed' ? 2 : 1);
+    assert.equal(s.calls.length, 1);
+    const currentRequest = { ...request, expectedStateRevision: stored.stateRevision };
+    if (outcome !== 'wrong-page') await assert.rejects(s.api.continueDraft(currentRequest), { code: 'cms_continuation_unavailable' });
+    if (outcome === 'interrupted-save') {
+      s.hooks.recheck = async (_payload, { assertCurrent }) => { await assertCurrent(); return observation.proof; };
+      assert.equal((await s.api.recheck(currentRequest)).cms.status, 'saved-unpublished');
+    }
+  }
+});
+
+test('continuation of an assigned draft keeps the exact journal page and consumes each write revision', async t => {
+  const s = await scenario(t), prepared = await s.begin();
+  let dispatch, observed;
+  s.hooks.driver = async (_payload, callbacks) => {
+    dispatch = await callbacks.beforeWrite();
+    throw Object.assign(new Error('Settings unavailable'), { code: 'SQUARESPACE_DRAFT_SETTINGS_UNCONFIRMED' });
+  };
+  const first = await s.api.execute(prepared.request);
+  const request = { ...prepared.request, expectedStateRevision: first.cms.stateRevision };
+  s.hooks.continueDraft = async (payload, callbacks) => {
+    observed = createCmsBoundSaveTestProof(payload, dispatch);
+    await callbacks.beforeContinuation(observed.binding.pageId);
+    throw Object.assign(new Error('Block unavailable'), { code: 'SQUARESPACE_FLUID_BLOCK_UNCONFIRMED' });
+  };
+  const interrupted = await s.api.continueDraft(request);
+  assert.equal(interrupted.cms.canContinueDraft, true);
+  assert.equal(interrupted.cms.canRecheckSave, false);
+  assert.equal(interrupted.cms.continuationStarted, true);
+  assert.equal(interrupted.cms.draftContinuation, undefined);
+  const original = s.env.repo.attempt('project-a', request.attemptId);
+  const resume = { ...request, expectedStateRevision: original.stateRevision };
+  await assert.rejects(s.api.continueDraft(request), { code: 'cms_binding_changed' });
+  await assert.rejects(s.api.continueDraft({ ...resume, existingPageId: 'f'.repeat(24) }), { code: 'invalid_cms_input' });
+  s.hooks.continueDraft = async (_payload, callbacks) => {
+    assert.equal(callbacks.existingPageId, observed.binding.pageId);
+    await callbacks.beforeContinuation('f'.repeat(24));
+    assert.fail('A different page must never acquire the same write attempt');
+  };
+  await assert.rejects(s.api.continueDraft(resume), { code: 'cms_continuation_unavailable' });
+  assert.deepEqual(s.env.repo.attempt('project-a', request.attemptId), original);
+
+  s.hooks.continueDraft = async (_payload, callbacks) => {
+    assert.deepEqual(callbacks.dispatchBinding, dispatch);
+    assert.equal(callbacks.existingPageId, observed.binding.pageId);
+    await callbacks.beforeContinuation(callbacks.existingPageId);
+    const claimed = s.env.repo.attempt('project-a', request.attemptId);
+    assert.notEqual(claimed.stateRevision, original.stateRevision);
+    assert.deepEqual(claimed.draftContinuation, original.draftContinuation);
+    assert.deepEqual(claimed.receipt, original.receipt);
+    await callbacks.assertCurrent();
+    throw Object.assign(new Error('Code block unavailable'), { code: 'SQUARESPACE_FLUID_BLOCK_UNCONFIRMED' });
+  };
+  const resumed = await s.api.continueDraft(resume);
+  assert.equal(resumed.cms.canContinueDraft, true);
+  await assert.rejects(s.api.continueDraft(resume), { code: 'cms_binding_changed' });
+
+  s.hooks.continueDraft = async (_payload, callbacks) => {
+    await callbacks.beforeContinuation(callbacks.existingPageId);
+    await callbacks.rememberSaveBinding(observed.binding);
+    throw Object.assign(new Error('Save confirmation unavailable'), { code: 'SQUARESPACE_PAGE_SAVE_UNCONFIRMED' });
+  };
+  const saving = await s.api.continueDraft({ ...resume, expectedStateRevision: resumed.cms.stateRevision });
+  assert.equal(saving.cms.canContinueDraft, false);
+  assert.equal(saving.cms.canRecheckSave, true);
+  assert.equal(s.env.repo.counts().cms_receipts, 1);
+  await assert.rejects(s.api.continueDraft({ ...resume, expectedStateRevision: saving.cms.stateRevision }), { code: 'cms_continuation_unavailable' });
 });
 
 test('the bound save target survives reopening SQLite and matches the eventual CMS receipt', async t => {
@@ -230,11 +390,16 @@ test('capability and exact IDs-only requests reject before any browser call or a
   assert.equal(s.calls.length, 0); assert.equal(s.env.repo.attempt('project-a', prepared.attempt.id).status, 'prepared');
 });
 
-test('busy or login failure before the browser dispatch callback leaves the prepared attempt unchanged', async t => {
-  for (const code of ['SQUARESPACE_BUSY', 'SQUARESPACE_LOGIN_REQUIRED']) {
+test('busy, login and gallery size stops before browser dispatch leave the prepared attempt unchanged', async t => {
+  for (const code of ['SQUARESPACE_BUSY', 'SQUARESPACE_LOGIN_REQUIRED', 'SQUARESPACE_PAGE_GALLERY_TOO_LARGE']) {
     const s = await scenario(t), prepared = await s.begin();
     s.hooks.driver = async () => { throw Object.assign(new Error('https://private.invalid/?token=do-not-show'), { code }); };
-    await assert.rejects(s.api.execute(prepared.request), error => error.code === code && !error.message.includes('private.invalid'));
+    await assert.rejects(s.api.execute(prepared.request), error => {
+      assert.equal(error.code, code);
+      assert.doesNotMatch(error.message, /private\.invalid/);
+      if (code === 'SQUARESPACE_PAGE_GALLERY_TOO_LARGE') assert.match(error.message, /Kürze die Alternativtexte, Bildunterschriften oder Quellenangaben/);
+      return true;
+    });
     assert.deepEqual(s.env.repo.attempt('project-a', prepared.attempt.id), prepared.attempt);
     assert.equal(s.env.repo.counts().cms_receipts, 0);
   }

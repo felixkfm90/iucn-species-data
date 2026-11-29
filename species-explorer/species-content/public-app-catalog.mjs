@@ -27,12 +27,16 @@ function decodeJson(bytes, message) {
   catch { throw new Error(message); }
 }
 
+function isCanonicalUtcDate(value) {
+  return typeof value === "string" && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value;
+}
+
 function validateManifest(manifest) {
   if (!manifest || Object.keys(manifest).length !== 7 || manifest.schemaVersion !== 1 || manifest.kind !== "fn-public-catalog"
       || typeof manifest.catalogSha256 !== "string" || !catalogDigest.test(manifest.catalogSha256)
       || typeof manifest.revision !== "string" || !catalogDigest.test(manifest.revision)
-      || typeof manifest.generatedAt !== "string" || !Number.isFinite(Date.parse(manifest.generatedAt))
-      || new Date(manifest.generatedAt).toISOString() !== manifest.generatedAt
+      || !isCanonicalUtcDate(manifest.generatedAt)
       || !Number.isSafeInteger(manifest.catalogBytes) || manifest.catalogBytes < 1 || manifest.catalogBytes > PUBLIC_APP_CATALOG_MAX_BYTES
       || !Number.isSafeInteger(manifest.speciesCount) || manifest.speciesCount < 1 || manifest.speciesCount > 20_000) {
     throw new Error("Ungültige Freigabedatei des öffentlichen App-Katalogs.");
@@ -107,8 +111,7 @@ function verifyAsset(asset, filename) {
 export function validatePublicAppCatalog(catalog) {
   requirePublic(catalog && Object.keys(catalog).length === 4 && catalog.schemaVersion === 1
     && Array.isArray(catalog.species) && catalog.species.length > 0 && catalog.species.length <= 20_000
-    && typeof catalog.generatedAt === "string" && Number.isFinite(Date.parse(catalog.generatedAt))
-    && new Date(catalog.generatedAt).toISOString() === catalog.generatedAt, "ungültiger Katalogkopf");
+    && isCanonicalUtcDate(catalog.generatedAt), "ungültiger Katalogkopf");
   const revision = createHash("sha256").update(`${JSON.stringify(catalog.species)}\n`).digest("hex");
   requirePublic(catalog.revision === revision, "Revision passt nicht zu den Artdaten");
 
@@ -116,11 +119,10 @@ export function validatePublicAppCatalog(catalog) {
   for (const entry of catalog.species) {
     requirePublic(entry?.media && Array.isArray(entry.media.sounds) && Array.isArray(entry.media.gallery),
       "fehlende oder ungültige Mediengruppen");
-    const { overviewText, firstPublishedAt, ...species } = entry;
-    requirePublic(firstPublishedAt === undefined || typeof firstPublishedAt === "string"
-      && Number.isFinite(Date.parse(firstPublishedAt)) && Date.parse(firstPublishedAt) <= Date.parse(catalog.generatedAt)
-      && new Date(firstPublishedAt).toISOString() === firstPublishedAt, "ungültige Erstveröffentlichung");
-    requirePublic(overviewText === undefined || validPublicOverviewText(overviewText), "ungültiger Übersichtstext");
+    const { firstPublishedAt, overviewText, ...species } = entry;
+    requirePublic(firstPublishedAt === undefined || isCanonicalUtcDate(firstPublishedAt)
+      && Date.parse(firstPublishedAt) <= Date.parse(catalog.generatedAt), "ungültige Erstveröffentlichung");
+    requirePublic(overviewText === undefined || validPublicOverviewText(overviewText), "ungültiger Art-Übersichtstext");
     const { spectrogram, ...media } = species.media;
     let validationMedia = media;
     if (spectrogram !== undefined) {

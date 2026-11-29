@@ -149,3 +149,43 @@ test("Erneuerungskennung erlaubt keine fremden Antwortziele oder Queryparameter 
     `<sitemapindex><sitemap><loc>${origin}/pages.xml?redirect=foreign</loc></sitemap></sitemapindex>`) });
   assert.equal((await child.snapshot()).status, "unavailable");
 });
+
+test("eine sichtbare Kachel und ein kanonischer Steckbrief bestätigen nur eine bekannte Art außerhalb der Sitemap", async () => {
+  const area = `${origin}/wildlife/afrika`, lion = page("pantheraleo", "afrika"), other = page("syncfixture", "afrika");
+  const html = (url, body) => new Response(`<!doctype html><html><head><title>Test</title><link rel="canonical" href="${url}"></head>
+    <body><main>${body}</main></body></html>`, { headers: { "Content-Type": "text/html" } });
+  const card = (url) => `<li class="list-item"><img class="list-image" src="https://images.squarespace-cdn.com/content/v1/fixture/test.jpg"
+    data-image-focal-point="0.5,0.5"><div class="list-item-content__description">Öffentlicher Steckbrief</div>
+    <a class="list-item-content__button" href="${url}">Öffnen</a></li>`;
+  const calls = [];
+  const service = createWebsiteSpeciesPagesService({ fetchImpl: async (address, options) => {
+    const url = new URL(address);
+    calls.push(url.origin + url.pathname);
+    if (url.pathname === "/sitemap.xml") return response(xml(page("hippotragusniger", "afrika")));
+    assert.equal(options.credentials, "omit");
+    if (url.pathname === "/robots.txt") return new Response("User-agent: *");
+    if (address === area) return html(area, `<ul>${card(lion)}${card(other)}</ul>`);
+    assert.equal(address, lion);
+    return html(lion, '<div class="sqs-block-html"><h4>Aussehen</h4><p>Fachtext.</p></div>');
+  } });
+  assert.deepEqual((await service.snapshot()).pages.map(entry => entry.slug), ["hippotragusniger"]);
+  const options = { knownSlugs: ["hippotragusniger", "pantheraleo", "pantheraleo", "../fremd"] };
+  const expected = [{ slug: "hippotragusniger", url: page("hippotragusniger", "afrika") }, { slug: "pantheraleo", url: lion }];
+  const snapshot = await service.snapshot(options);
+  assert.equal(snapshot.status, "ready");
+  assert.deepEqual(snapshot.pages, expected);
+  snapshot.pages[1].url = other;
+  assert.deepEqual((await service.snapshot(options)).pages, expected);
+  assert.deepEqual(calls, [FN_SITEMAP_URL, `${origin}/robots.txt`, area, lion]);
+});
+
+test("ein Zeitlimit der regionalen Gegenprobe lässt den bestätigten Sitemap-Stand benutzbar", async () => {
+  const service = createWebsiteSpeciesPagesService({ timeoutMs: 20, fetchImpl: async (address) => {
+    if (new URL(address).pathname === "/sitemap.xml") return response(xml(page("hippotragusniger", "afrika")));
+    return new Promise(() => {});
+  } });
+  const snapshot = await service.snapshot({ knownSlugs: ["pantheraleo"] });
+  assert.equal(snapshot.status, "ready");
+  assert.deepEqual(snapshot.pages.map(entry => entry.slug), ["hippotragusniger"]);
+  assert.deepEqual(snapshot.uncheckedSlugs, ["pantheraleo"]);
+});

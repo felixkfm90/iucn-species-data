@@ -51,11 +51,12 @@ export async function waitForExplorerHealthcheck(
   let lastError = null;
   while (performance.now() < deadline) {
     try {
-      const summary = await fetchJson(`${baseUrl}/api/summary`, {
+      const health = await fetchJson(`${baseUrl}/api/health`, {
         timeoutMs: deadline - performance.now(),
       });
+      if (health?.ready !== true || health.application !== "Arten-Explorer") throw new Error("Unbekannte Explorer-Antwort");
       if (performance.now() >= deadline) throw new Error("Timeout");
-      return { ok: true, summary };
+      return { ok: true };
     } catch (error) {
       lastError = error;
       const remaining = deadline - performance.now();
@@ -78,11 +79,13 @@ export async function startManagedExplorerServer({
   websiteAltTransferAdapterFactory = null,
   sharedProjectOptions = null,
   sharedProjectImportOptions = null,
+  retireLocalWorkspace = true,
   websiteAltSyncOptions = null,
   pageAuthoringOptions = null,
   deviceBackupProfile = null,
   localAiOptions = null,
   updateCompletionFactory = null,
+  taxonomyBootstrapPolicy = null,
 } = {}) {
   const candidates = [normalizePort(preferredPort)];
   if (allowPortFallback && candidates[0] !== 0) candidates.push(0);
@@ -90,8 +93,9 @@ export async function startManagedExplorerServer({
   let lastError = null;
   for (const port of candidates) {
     const transferAdapter = websiteAltTransferAdapterFactory ? websiteAltTransferAdapterFactory() : websiteAltTransferAdapter;
-    const server = await createExplorerServer({ repoRoot, host, port, websiteAltTransferAdapter: transferAdapter,
-      sharedProjectOptions, sharedProjectImportOptions, websiteAltSyncOptions, pageAuthoringOptions, deviceBackupProfile, localAiOptions, updateCompletionFactory });
+    const server = await createExplorerServer({ repoRoot, host, port, retireLocalWorkspace, websiteAltTransferAdapter: transferAdapter,
+      sharedProjectOptions, sharedProjectImportOptions, websiteAltSyncOptions, pageAuthoringOptions, deviceBackupProfile, localAiOptions, updateCompletionFactory,
+      taxonomyBootstrapPolicy });
     try {
       const address = await server.listen();
       const baseUrl = addressToBaseUrl(address, host);

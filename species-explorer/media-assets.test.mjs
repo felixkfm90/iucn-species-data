@@ -10,6 +10,7 @@ import {
   validatePortraitPreviewPayload,
   validateSoundPreviewPayload,
   fetchMapPreviewSource,
+  fetchSharedMapLink,
 } from "./media-assets.mjs";
 import {
   createTestJpeg,
@@ -54,6 +55,11 @@ test("Karteneditor verwirft private oder fehlgeschlagene Weiterleitungen ohne Wi
     }), failure === "private" ? /Private URL/ : /fetch failed/);
     assert.equal(fallbackCalls, 0);
   }
+});
+
+test("Gemeinsamer Kartenlink prüft die Adressen der tatsächlichen Socket-Auflösung erneut", async () => {
+  await assert.rejects(fetchSharedMapLink("http://localhost/map.jpg", { validateUrl: async value => new URL(value) }),
+    /Private, lokale, Link-Local- oder Metadatenziele sind nicht erlaubt/);
 });
 
 test("Karteneditor erlaubt begrenzten Transportfallback nur vor der ersten HTTP-Antwort", async () => {

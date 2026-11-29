@@ -1,7 +1,10 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { decodePublicAppCatalogManifest, decodePublicAppCatalogPayload, PUBLIC_APP_CATALOG_MANIFEST_MAX_BYTES }
   from "../species-explorer/species-content/public-app-catalog.mjs";
+import { PUBLIC_SPECIES_ALIASES_FILE, validatePublicSpeciesAliases } from "../species-explorer/species-content/public-identity.mjs";
+import { sanitizeAssetName } from "../species-explorer/species-model.mjs";
 
 export const PAGE_SOURCE_FILES = Object.freeze([
   "species-core.js",
@@ -57,6 +60,7 @@ export function normalizeArtifactPath(relativePath) {
 export function isPublishableSourcePath(relativePath) {
   const normalized = normalizeArtifactPath(relativePath);
   if (PAGE_SOURCE_FILES.includes(normalized)) return true;
+  if (normalized === PUBLIC_SPECIES_ALIASES_FILE) return true;
   if (normalized === publicCatalogManifest) return true;
 
   const parts = normalized.split("/");
@@ -130,7 +134,49 @@ export async function listPublishableSourceFiles(repoRoot) {
   }
 
   files.push(...await listPublicCatalogFiles(repoRoot));
+  files.push(...await listPublicSpeciesAliasFiles(repoRoot));
   return files.sort((left, right) => left.localeCompare(right, "en"));
+}
+
+export async function listPublicSpeciesAliasFiles(root) {
+  const aliases = path.join(root, PUBLIC_SPECIES_ALIASES_FILE);
+  const info = await lstat(aliases).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (!info) return [];
+  if (!info.isFile() || info.size > 4 * 1024 * 1024) throw new Error("Ungültige Datei für öffentliche Artadressen.");
+  const registry = validatePublicSpeciesAliases(JSON.parse(await readFile(aliases, "utf8")));
+  const rows = JSON.parse(await readFile(path.join(root, "speciesData.json"), "utf8"));
+  if (!Array.isArray(rows)) throw new Error("Die öffentlichen Artadressen benötigen eine gültige Artendatei.");
+  const active = new Set(rows.map(row => row?.URLSlug));
+  for (const [id, { slug, aliases: former }] of Object.entries(registry.species)) {
+    if (!active.has(slug) || id !== slug && active.has(id) || former.some(alias => active.has(alias))) {
+      throw new Error(`Artadresse ${slug} passt nicht eindeutig zum öffentlichen Datenstand.`);
+    }
+  }
+  const activeFolders = new Set(rows.map(row => sanitizeAssetName(row?.["Deutscher Name"])));
+  const folded = new Set([...activeFolders].map(name => name.normalize("NFC").toLocaleLowerCase("de")));
+  for (const [folder, binding] of Object.entries(registry.media ?? {})) {
+    const directory = path.join(root, "species-assets", folder);
+    if (!activeFolders.has(binding.folder) || folded.has(folder.normalize("NFC").toLocaleLowerCase("de"))
+      || !(await lstat(path.dirname(directory))).isDirectory() || !(await lstat(directory)).isDirectory()) {
+      throw new Error(`Frühere Medienablage ${folder} ist nicht eindeutig gebunden.`);
+    }
+    const files = await readdir(directory, { withFileTypes: true });
+    if (files.length !== Object.keys(binding.files).length || files.some(file => !file.isFile() || !Object.hasOwn(binding.files, file.name))) {
+      throw new Error(`Frühere Medienablage ${folder} weicht von ihrer geprüften Dateiliste ab.`);
+    }
+    for (const [file, evidence] of Object.entries(binding.files)) {
+      const name = path.join(directory, file);
+      const stat = await lstat(name);
+      if (!stat.isFile() || stat.size !== evidence.bytes
+        || createHash("sha256").update(await readFile(name)).digest("hex") !== evidence.sha256) {
+        throw new Error(`Frühere Mediendatei ${folder}/${file} weicht von ihrer geprüften Fassung ab.`);
+      }
+    }
+  }
+  return [PUBLIC_SPECIES_ALIASES_FILE];
 }
 
 export async function listPublicCatalogFiles(root) {

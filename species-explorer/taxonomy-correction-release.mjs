@@ -326,6 +326,7 @@ export async function activateTaxonomyCorrectionReleaseUnlocked({
   searchRoot,
   corrections = [],
   now = () => new Date(),
+  verifyPrepared,
 } = {}) {
   const release = await prepareTaxonomyCorrectionRelease({
     taxonomyRoot,
@@ -349,6 +350,7 @@ export async function activateTaxonomyCorrectionReleaseUnlocked({
       "Master oder Lightroom-Suchpaket wurden während der Korrekturprüfung verändert. Es wurde nichts aktiviert.",
     );
   }
+  await verifyPrepared?.(release);
   const previous = await readActiveTaxonomyCorrectionPointer(taxonomyRoot);
   const pointer = {
     schemaVersion: TAXONOMY_CORRECTION_POINTER_SCHEMA_VERSION,

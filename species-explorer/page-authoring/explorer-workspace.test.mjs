@@ -10,12 +10,18 @@ import { createSharedProjectHttp } from '../shared-project/http.mjs';
 import { createSharedProjectClient,createMemoryCredentialStore } from '../shared-project/client.mjs';
 import { createExplorerPageWorkspace } from './explorer-workspace.mjs';
 import { createSqlitePageAuthoringRepository } from './repository.mjs';
-import { editableDocument } from './model.mjs';
+import { editableDocument, emptySectionHash } from './model.mjs';
+import { CURRENT_PAGE_TEMPLATE_ID, LEGACY_PAGE_TEMPLATE_ID } from './templates.mjs';
 import { clone,fingerprint,sha256 } from './contract.mjs';
 import { pageAuthoringObjectId,encodePageAuthoringDraft,pageImagesHash } from './shared.mjs';
 import { assertTestTempPath } from '../../scripts/test-temp.mjs';
 import { validatePageAuthoringJournal } from '../shared-project/project-journal-backup.mjs';
 import { editorialIntegrationFixture } from '../shared-project/editorial-integration-fixtures.mjs';
+import { speciesPageSourceHash } from '../shared-project/species-editorial.mjs';
+import { createTestPng } from '../server-test-fixtures.mjs';
+import { clientImageBase } from '../shared-project/client-image-media.mjs';
+import { websiteGalleryEditorScope } from './website-gallery-reorder-record.mjs';
+import { websiteTextBlockIdentity } from '../website-alt-parser.mjs';
 
 const DEVICE='device-ec2d31f7-0485-4a04-96c4-b40e233b126a';
 function inspect(filename,projectId) {const db=new DatabaseSync(filename,{readOnly:true});try{return validatePageAuthoringJournal(db,{deviceId:DEVICE,projectIds:[projectId,'project-a']});}finally{db.close();}}
@@ -30,7 +36,8 @@ async function scoped(t,operation) {
       const requests=[],faults=new Map(),settings={offline:false},credentials=createMemoryCredentialStore();
       const client=createSharedProjectClient({filename:path.join(project.root,filename),localStorageConfirmed:true,allowLoopbackHttp:true,credentialStore:credentials,
         fetchImpl:async(url,options)=>{requests.push({url:String(url),method:options?.method||'GET'});if(settings.offline)throw new Error('synthetic offline');
-          await settings.beforeFetch?.(url,options);return fetch(url,options);}});
+          await settings.beforeFetch?.(url,options);const response=await fetch(url,options);
+          return settings.afterFetch ? settings.afterFetch(url,response) : response;}});
       clients.push(client);await client.connect({baseUrl:origin,username:user.user.username,password:project.password});
       const calls=[];
       const proxy=new Proxy(client,{get(target,key){const value=target[key];if(typeof value!=='function')return value;
@@ -44,8 +51,8 @@ async function scoped(t,operation) {
       let workspace=make();
       return {client,proxy,requests,calls,faults,settings,user,origin,withClient,get workspace(){return workspace;},
         reopen(){repo=local.open();workspace=make();},
-        async create(id='page-a',parentPath='/wildlife/heimische-tierwelt'){const list=await workspace.list();return workspace.create({sourceScope:list.sourceScope,draftId:id,mutationId:randomUUID(),
-          templateId:'fn-compact-20261031',slug:local.species.slug,parentPath});},
+        async create(id='page-a',parentPath='/wildlife/heimische-tierwelt',templateId='fn-compact-20261031'){const list=await workspace.list();return workspace.create({sourceScope:list.sourceScope,draftId:id,mutationId:randomUUID(),
+          templateId,slug:local.species.slug,parentPath});},
         async save(view,edit){const document=editableDocument(view.draft.document);edit(document);return workspace.save({sourceScope:view.sourceScope,
           draftId:view.draft.id,mutationId:randomUUID(),expectedRevision:view.draft.revision,document});},
         async sync(view,extra={}){return workspace.sync({sourceScope:view.sourceScope,draftId:view.draft.id,...extra});}};
@@ -65,6 +72,297 @@ test('actual shared create, local save, existing queue and explicit sync retain 
   assert.equal(store.getObject(a.token,'page',pageAuthoringObjectId('page-a')).data.revision,revision);
   const backup=inspect(local.filename,a.projectId);assert.equal(backup.coverage.mediaBytesIncluded,false);assert.equal(backup.counts.personalScopes,1);
   assert.ok(backup.requiredMedia.length>=2);assert.equal(backup.coverage.legacyScopeAssigned,false);
+}));
+
+test('new drafts select the confirmed service template and older services can still create a legacy draft',t=>scoped(t,async({connect,local,store,a})=>{
+  const pc=await connect();
+  const info=await pc.workspace.list();
+  const input={sourceScope:info.sourceScope,draftId:'current-template',mutationId:randomUUID(),slug:local.species.slug,parentPath:'/wildlife/heimische-tierwelt'};
+  const current=await pc.workspace.create(input);
+  assert.equal(current.sync.state,'synced');
+  assert.equal(current.editable.templateId,CURRENT_PAGE_TEMPLATE_ID);
+  assert.deepEqual(current.editable.sections.map(({id})=>id),
+    ['general','appearance','distribution','habitat','migration','reproduction','breeding','development','food','features','observation','map']);
+  assert.ok(current.editable.sections.every(section=>section.requested===false));
+  assert.equal(store.getObject(a.token,'page',pageAuthoringObjectId(input.draftId)).data.document.templateId,CURRENT_PAGE_TEMPLATE_ID);
+
+  pc.faults.set('capabilities',{after(value){delete value.speciesPageRubrics;}});
+  const legacyInput={...input,draftId:'legacy-template',mutationId:randomUUID(),parentPath:'/wildlife/island'};
+  const legacy=await pc.workspace.create(legacyInput);
+  assert.equal(legacy.sync.state,'synced');
+  assert.equal(legacy.editable.templateId,LEGACY_PAGE_TEMPLATE_ID);
+  await assert.rejects(pc.workspace.upgradeTemplate(cmsDraftRequest(legacy)),{code:'page_rubrics_server_required'});
+  await assert.rejects(pc.workspace.create({...input,draftId:'blocked-template',mutationId:randomUUID(),templateId:CURRENT_PAGE_TEMPLATE_ID}),
+    {code:'page_rubrics_server_required'});
+  assert.equal((await pc.workspace.list()).drafts.length,2);
+}));
+
+test('explicitly upgrading a compact draft preserves its content, source and deliberate empty breeding decision',t=>scoped(t,async({connect,store,a})=>{
+  const pc=await connect();
+  const original=await pc.create();
+  const source={id:'book-source',label:'FN-Quelle',url:'https://example.org/fn-source'};
+  const saved=await pc.save(original,document=>{
+    document.introduction=[{type:'paragraph',text:'Erhaltener Einstieg'}];
+    document.sections.find(({id})=>id==='appearance').blocks=[{type:'paragraph',text:'Vorhandener Text'}];
+    document.sections.find(({id})=>id==='reproduction').sources.push(source);
+  });
+  const marked=await pc.workspace.confirmEmpty({...cmsDraftRequest(saved),sectionId:'reproduction',confirmed:true,reason:'Bewusst keine Brutangaben'});
+  const before=await pc.sync(marked);
+  const upgraded=await pc.workspace.upgradeTemplate(cmsDraftRequest(before));
+  const draft=upgraded.draft.document, breeding=draft.sections.find(({id})=>id==='breeding');
+  assert.equal(upgraded.sync.state,'queued');
+  assert.equal(draft.templateId,CURRENT_PAGE_TEMPLATE_ID);
+  assert.deepEqual(draft.introduction,before.draft.document.introduction);
+  assert.deepEqual(draft.sections.find(({id})=>id==='appearance'),before.draft.document.sections.find(({id})=>id==='appearance'));
+  assert.deepEqual(breeding.sources,[source]);
+  assert.equal(breeding.title,'Brut');
+  assert.deepEqual(draft.emptyConfirmations.breeding,{...before.draft.document.emptyConfirmations.reproduction,sectionHash:emptySectionHash(breeding)});
+  assert.equal(draft.emptyConfirmations.reproduction,undefined);
+  assert.equal(draft.sections.find(({id})=>id==='migration').requested,false);
+  assert.equal(upgraded.draft.parentRevision,before.draft.revision);
+  assert.equal(store.getObject(a.token,'page',pageAuthoringObjectId(before.draft.id)).data.document.templateId,'fn-compact-20261031');
+  const synced=await pc.sync(upgraded);
+  assert.equal(synced.sync.state,'synced');
+  assert.equal(store.getObject(a.token,'page',pageAuthoringObjectId(before.draft.id)).data.document.templateId,CURRENT_PAGE_TEMPLATE_ID);
+}));
+
+test('an older service leaves a v2-template edit queued and makes no write before reporting the missing support',t=>scoped(t,async({connect,local,store,a})=>{
+  const pc=await connect();
+  const {sourceScope}=await pc.workspace.list();
+  const draftId='rubric-pending', objectId=pageAuthoringObjectId(draftId);
+  const original=await pc.workspace.create({sourceScope,draftId,mutationId:randomUUID(),slug:local.species.slug,parentPath:'/wildlife/island'});
+  assert.equal(original.editable.templateId,CURRENT_PAGE_TEMPLATE_ID);
+  const edited=await pc.save(original,document=>{
+    document.sections.find(({id})=>id==='migration').blocks=[{type:'paragraph',text:'Vorgemerkter Zugtext'}];
+  });
+  pc.settings.afterFetch=async (url,response)=>{
+    if (!String(url).endsWith('/capabilities') || response.status!==200) return response;
+    const capabilities=await response.json(); delete capabilities.speciesPageRubrics;
+    return Response.json(capabilities);
+  };
+  const start=pc.requests.length;
+  await assert.rejects(pc.client.sync({kind:'page',id:objectId}),{code:'page_rubrics_server_required'});
+  assert.equal((await pc.client.status()).pending,1);
+  assert.ok(!pc.requests.slice(start).some(request=>request.method!=='GET'));
+  assert.equal(store.getObject(a.token,'page',objectId).data.revision,original.draft.revision);
+  delete pc.settings.afterFetch;
+  assert.equal((await pc.sync(edited)).sync.state,'synced');
+  assert.equal(store.getObject(a.token,'page',objectId).data.revision,edited.draft.revision);
+}));
+
+test('the pilot takes its address from the exact saved project draft',t=>scoped(t,async({connect})=>{
+  const selections=[];
+  const cmsAdapter={
+    pilotStatus:path=>({active:selections.includes(path),selectable:selections.length===0}),
+    selectPilot:path=>selections.push(path),
+  };
+  const pc=await connect({workspaceOptions:{cmsAdapter}});
+  const view=await pc.create('pilot-page','/wildlife/costarica');
+  const input={sourceScope:view.sourceScope,draftId:view.draft.id,expectedRevision:view.draft.revision};
+  assert.deepEqual(view.cmsPilot,{active:false,selectable:true});
+  await assert.rejects(pc.workspace.selectSquarespacePilot({...input,expectedRevision:'a'.repeat(64)}),{code:'draft_conflict'});
+  assert.deepEqual(selections,[]);
+  const selected=await pc.workspace.selectSquarespacePilot(input);
+  assert.deepEqual(selections,[`/wildlife/costarica/${view.editable.slug}`]);
+  assert.deepEqual(selected.cmsPilot,{active:true,selectable:false});
+  assert.equal(selected.draft.revision,view.draft.revision);
+  assert.equal(selected.published,false);
+}));
+
+function cmsDraftRequest(view) {
+  return {sourceScope:view.sourceScope,draftId:view.draft.id,expectedRevision:view.draft.revision,mutationId:randomUUID()};
+}
+
+function createCmsTestSpecies({ store, a, local }, editorialRubrics = {}) {
+  const id = local.species.slug;
+  return store.createObject(a.token, { kind:'species', id, data:{type:'fn-species-record', schemaVersion:1, id,
+    input:{ genus:'Testus', species:'fixture', german:'Test-Art' }, generated:null, taxonomyOverride:null, assessmentBinding:null,
+    assets:{ assetName:'Test-Art', files:{}, overrides:{}, credits:null, portraitMetadata:null },
+    editorial:{ websiteUrl:null, sections:[], gallery:[], generalSectionId:null, embeddedGeneralText:null }, editorialRubrics} });
+}
+
+async function approveCmsDraft(pc, { templateId, empty = [] } = {}) {
+  const initial=await pc.create(undefined,undefined,templateId);
+  const edited=await pc.save(initial,document=>{
+    document.title='Gemeinsam geprüfte Artseite';
+    document.galleryRequested=false;
+    for(const section of document.sections)if(!['general','map',...empty].includes(section.id))
+      section.blocks=[{type:'paragraph',text:`Geprüfter Fachtext ${section.id}`}];
+  });
+  const synced=await pc.sync(edited);
+  const preview=await pc.workspace.preview(cmsDraftRequest(synced));
+  return pc.workspace.approve({...cmsDraftRequest(synced),previewId:preview.artifact.id,reportHash:preview.report.reportHash,
+    review:{texts:true,images:true,layout:true},missingAltAcknowledged:[]});
+}
+
+test('CMS planning needs the explicit shared acknowledgement of the local human approval',t=>scoped(t,async ctx=>{
+  const {connect,local}=ctx;
+  createCmsTestSpecies(ctx);
+  const pc=await connect({workspaceOptions:{targetAuthority:local.authorities.targetAuthority}});
+  const localApproval=await approveCmsDraft(pc);
+  assert.equal(localApproval.sync.sharedApprovalConfirmed,false);
+  const prepare=view=>pc.workspace.prepareCmsPlan({...cmsDraftRequest(view),approvalId:view.approval.id});
+  await assert.rejects(prepare(localApproval),{code:'cms_shared_approval_changed'});
+  assert.equal(local.targetCalls,0);
+
+  const sharedApproval=await pc.sync(localApproval);
+  assert.equal(sharedApproval.sync.sharedApprovalConfirmed,true);
+  assert.equal((await prepare(sharedApproval)).artifact.kind,'cms-plan');
+  assert.equal(local.targetCalls,1);
+}));
+
+for(const timing of ['before-begin','before-browser','before-write','after-write']) {
+  test(`a second PC changes the approved shared CMS source (${timing})`,t=>scoped(t,async ctx=>{
+    const {connect,local,store,a,b}=ctx;
+    createCmsTestSpecies(ctx);
+    let adapterCalls=0,firstWrite=0,laterWrite=0;
+    const cmsAdapter={pageAuthoringAvailable:true,async createUnpublishedPage(_plan,callbacks){
+      adapterCalls++;
+      if(timing==='before-write')await changeOnSecondPc();
+      await callbacks.beforeWrite();
+      firstWrite++;
+      if(timing==='after-write')await changeOnSecondPc();
+      try { await callbacks.assertCurrent(); }
+      catch { throw new Error('The CMS adapter stopped its current write.'); }
+      laterWrite++;
+      throw new Error('The fixture must stop at the shared approval check.');
+    }};
+    const one=await connect({workspaceOptions:{cmsAdapter,targetAuthority:local.authorities.targetAuthority}});
+    const approved=await one.sync(await approveCmsDraft(one));
+    assert.equal(approved.sync.sharedApprovalConfirmed,true);
+    const plan=(await one.workspace.prepareCmsPlan({...cmsDraftRequest(approved),approvalId:approved.approval.id})).artifact;
+    const two=await connect({user:b});
+    await two.client.refresh();
+    const list=await two.workspace.list();
+    const prior=await two.workspace.refreshFromProject({sourceScope:list.sourceScope,draftId:approved.draft.id,mutationId:randomUUID()});
+
+    async function changeOnSecondPc() {
+      const changed=await two.save(prior,document=>{document.title='Neuere Fassung am zweiten PC';});
+      assert.equal((await two.sync(changed)).sync.state,'synced');
+      const current=store.getObject(a.token,'page',pageAuthoringObjectId(approved.draft.id));
+      assert.notEqual(current.data.contentHash,approved.draft.contentHash);
+      assert.equal(current.data.approval,null);
+    }
+
+    const begin=()=>one.workspace.beginCmsAttempt({...cmsDraftRequest(approved),planId:plan.id});
+    if(timing==='before-begin') {
+      await changeOnSecondPc();
+      await assert.rejects(begin(),{code:'cms_shared_approval_changed'});
+      assert.equal((await one.workspace.get(approved.draft.id)).cms,null);
+    } else {
+      const attempt=(await begin()).result.attempt;
+      if(timing==='before-browser')await changeOnSecondPc();
+      const write=one.workspace.createUnpublishedPage({sourceScope:approved.sourceScope,draftId:approved.draft.id,
+        attemptId:attempt.id,expectedStateRevision:attempt.stateRevision});
+      if(timing==='after-write') {
+        const outcome=await write;
+        assert.equal(outcome.cms.status,'uncertain');
+        assert.equal(outcome.cms.receipt.readback,null);
+        assert.match(outcome.cms.receipt.reason,/Die gemeinsame Freigabe änderte sich/);
+        assert.equal(outcome.published,false);
+      } else {
+        await assert.rejects(write,{code:'cms_shared_approval_changed'});
+        const current=(await one.workspace.get(approved.draft.id)).cms;
+        assert.equal(current.status,'prepared');
+        assert.equal(current.stateRevision,attempt.stateRevision);
+      }
+    }
+    assert.equal(adapterCalls,Number(timing==='before-write'||timing==='after-write'));
+    assert.equal(firstWrite,Number(timing==='after-write'));
+    assert.equal(laterWrite,0);
+  }));
+}
+
+test('new Squarespace drafts check shared rubric status before planning and immediately before the first editor write',t=>scoped(t,async ctx=>{
+  const {connect,local,store,b}=ctx;
+  let source=createCmsTestSpecies(ctx, { appearance:{ state:'in-preparation', text:'Private Notiz' },
+    migration:{ state:'missing', text:'' } });
+  function setAppearance(state) {
+    const data=clone(source.data);
+    data.editorialRubrics.appearance={ state, text:'Redaktioneller Text' };
+    source=store.submitChange(b.token,{ kind:'species', id:source.id, baseRevision:source.revision, changeId:randomUUID(), data }).object;
+  }
+  let adapterCalls=0, writes=0;
+  const cmsAdapter={ pageAuthoringAvailable:true, async createUnpublishedPage(_plan, callbacks) {
+    adapterCalls++;
+    setAppearance('not-relevant');
+    try { await callbacks.beforeWrite(); } catch { throw new Error('Editor did not get write permission.'); }
+    writes++;
+  } };
+  const pc=await connect({workspaceOptions:{cmsAdapter,targetAuthority:local.authorities.targetAuthority}});
+  const draft=await pc.sync(await approveCmsDraft(pc,{templateId:CURRENT_PAGE_TEMPLATE_ID,empty:['migration']}));
+  const prepare=()=>pc.workspace.prepareCmsPlan({...cmsDraftRequest(draft),approvalId:draft.approval.id});
+  await assert.rejects(prepare(),{code:'cms_species_rubrics_inactive',message:/„Aussehen“/});
+  assert.equal(local.targetCalls,0);
+  assert.equal((await pc.workspace.get(draft.draft.id)).draft.revision,draft.draft.revision);
+  setAppearance('active');
+  const plan=(await prepare()).artifact;
+  assert.ok(plan.payload.structure.slots.some(slot=>slot.sectionId==='appearance'));
+  assert.ok(!plan.payload.structure.slots.some(slot=>slot.sectionId==='migration'));
+  const attempt=(await pc.workspace.beginCmsAttempt({...cmsDraftRequest(draft),planId:plan.id})).result.attempt;
+  await assert.rejects(pc.workspace.createUnpublishedPage({sourceScope:draft.sourceScope,draftId:draft.draft.id,
+    attemptId:attempt.id,expectedStateRevision:attempt.stateRevision}),{code:'cms_species_rubrics_inactive',message:/„Aussehen“/});
+  assert.equal(adapterCalls,1);
+  assert.equal(writes,0);
+  const retained=await pc.workspace.get(draft.draft.id);
+  assert.equal(retained.cms.status,'prepared');
+  assert.equal(retained.draft.revision,draft.draft.revision);
+  assert.equal(retained.draft.document.sections.find(({id})=>id==='appearance').blocks[0].text,'Geprüfter Fachtext appearance');
+}));
+
+test('shared art text comparison writes only the selected sections, and a source race at save leaves the draft unchanged',t=>scoped(t,async ctx=>{
+  const {connect,store,b,a}=ctx;
+  const paragraph=text=>({type:'paragraph',text});
+  let source=createCmsTestSpecies(ctx,{appearance:{state:'active',text:'Neuer Arttext'},
+    migration:{state:'in-preparation',text:'Interne Notiz'},food:{state:'active',text:'Neuer Nahrungstext'}});
+  function changeAppearance(text) {
+    const data=clone(source.data);
+    data.editorialRubrics.appearance={state:'active',text};
+    source=store.submitChange(b.token,{kind:'species',id:source.id,baseRevision:source.revision,changeId:randomUUID(),data}).object;
+  }
+  const pc=await connect();
+  const initial=await pc.create('rubric-sync','/wildlife/afrika',CURRENT_PAGE_TEMPLATE_ID);
+  const saved=await pc.sync(await pc.save(initial,document=>{
+    document.title='Eigenständiger Seitentitel';
+    document.introduction=[paragraph('Eigenständiger Einstieg')];
+    document.images=[{id:'first',assetId:'photo-a',alt:'Testfoto',caption:'Bildtext',decorative:false}];
+    const appearance=document.sections.find(item=>item.id==='appearance');
+    appearance.blocks=[paragraph('Alter Seitentext')];
+    document.sections.find(item=>item.id==='food').blocks=[paragraph('Eigener Nahrungstext')];
+    document.sections.find(item=>item.id==='migration').blocks=[paragraph('Alter öffentlicher Zugtext')];
+  }));
+  const request={sourceScope:saved.sourceScope,draftId:saved.draft.id,expectedRevision:saved.draft.revision,
+    expectedBindingRevision:saved.sync.bindingRevision};
+  const apply=(token, selectedSectionIds)=>pc.workspace.draftRubricApply({sourceScope:saved.sourceScope,draftId:saved.draft.id,
+    token,selectedSectionIds,mutationId:randomUUID(),confirmed:true});
+  const first=await pc.workspace.draftRubricPreview(request);
+  assert.deepEqual(first.rows.map(({id,change})=>[id,change]),[['appearance','replace'],['migration','omit'],['food','replace']]);
+  assert.doesNotMatch(JSON.stringify(first), /Interne Notiz/);
+  let refreshed=0;
+  pc.faults.set('refresh',{before(){if(++refreshed===2)changeAppearance('Bearbeitung am zweiten PC');}});
+  await assert.rejects(apply(first.token,['appearance']),{code:'art_text_review_changed'});
+  pc.faults.delete('refresh');
+  assert.equal(refreshed,2);
+  assert.equal((await pc.workspace.get(saved.draft.id)).draft.revision,saved.draft.revision);
+  await assert.rejects(apply(first.token,['appearance']),{code:'art_text_review_required'});
+
+  const latest=await pc.workspace.draftRubricPreview(request);
+  const queued=await apply(latest.token,['appearance','migration']);
+  assert.equal(queued.sync.state,'queued');
+  assert.equal(queued.draft.parentRevision,saved.draft.revision);
+  assert.equal(queued.published,false);
+  const {document}=queued.draft;
+  assert.deepEqual(document.sections.find(item=>item.id==='appearance').blocks,[paragraph('Bearbeitung am zweiten PC')]);
+  assert.deepEqual(document.sections.find(item=>item.id==='migration').blocks,[]);
+  assert.deepEqual(document.sections.find(item=>item.id==='food').blocks,[paragraph('Eigener Nahrungstext')]);
+  assert.deepEqual(document.introduction,saved.draft.document.introduction);
+  assert.deepEqual(document.images,saved.draft.document.images);
+  assert.equal(document.title,saved.draft.document.title);
+  const pageId=pageAuthoringObjectId(saved.draft.id);
+  assert.equal(store.getObject(a.token,'page',pageId).data.revision,saved.draft.revision);
+  assert.equal((await pc.sync(queued)).sync.state,'synced');
+  assert.equal(store.getObject(a.token,'page',pageId).data.revision,queued.draft.revision);
+  assert.equal(store.getObject(a.token,'species',source.id).data.editorialRubrics.migration.text,'Interne Notiz');
 }));
 
 test('a lost create acknowledgement is read back after reopen and never automatically creates a second page',t=>scoped(t,async({connect,a,store})=>{
@@ -480,6 +778,790 @@ const readerInput=view=>({sourceScope:view.sourceScope,draftId:view.draft.id,exp
   expectedBindingRevision:view.sync.bindingRevision});
 const adoptionInput=(view,preview)=>({sourceScope:view.sourceScope,draftId:view.draft.id,token:preview.token});
 const changePosts=pc=>pc.requests.filter(request=>request.method==='POST'&&new URL(request.url).pathname.endsWith('/changes')).length;
+
+test('reviewing a published website update follows the exact approved shared draft and makes no writes',t=>scoped(t,async ctx=>{
+  const speciesId=ctx.local.species.slug;
+  const expectedPath=`/wildlife/heimische-tierwelt/${speciesId}`,url=`https://www.fnwildlifetravel.de${expectedPath}`;
+  ctx.store.createObject(ctx.a.token,{kind:'species',id:speciesId,data:{type:'fn-species-record',schemaVersion:1,id:speciesId,
+    input:{genus:'Testus',species:'fixture',german:'Test-Art'},generated:null,taxonomyOverride:null,assessmentBinding:null,
+    assets:{assetName:'Test-Art',files:{},overrides:{},credits:null,portraitMetadata:null},
+    editorial:{websiteUrl:url,sections:[],gallery:[],generalSectionId:null,embeddedGeneralText:null},
+    editorialRubrics:{habitat:{state:'in-preparation',text:'Vertrauliche Redaktionsnotiz'}}}});
+  const observation={url,title:'Öffentlicher Seitentitel',introduction:[],sections:[
+    {heading:'Aussehen',level:4,blocks:[{type:'paragraph',text:'Öffentlicher Fachtext'}]},
+    {heading:'Lebensraum',level:4,blocks:[{type:'paragraph',text:'Bisher öffentlicher Text'}]},
+  ],images:[{id:'website-photo',source:'https://images.squarespace-cdn.com/content/v1/gallery/website-photo.jpg',
+    alt:'Öffentliches Galeriefoto',caption:'Vorhandene Beschreibung',attribution:''}],
+  presentation:{hero:{imageId:'website-photo',x:0.5,y:0.5},overview:null},warnings:[]};
+  const collectionId='a'.repeat(24),reads=[];
+  const sectionId='c'.repeat(24),probes=[];
+  let duringFetch, changedPublic=false, pilot=false, galleryDrift=false, driftOnProbe=false;
+  const pc=await ctx.connect({workspaceOptions:{cmsAdapter:{
+    pilotStatus(path){return {active:pilot && path===expectedPath,selectable:!pilot};},
+    selectPilot(path){assert.equal(path,expectedPath);pilot=true;},
+    async probeExistingGallery(target){
+      probes.push(target);
+      if(driftOnProbe)galleryDrift=true;
+      return {pageId:target.collectionId,path:expectedPath,sectionId:target.nativeGallery.sectionId,items:target.nativeGallery.items};
+    },
+  },websiteReader:{
+    async observeExistingTarget(id, boundUrl, options) {
+      reads.push({id,boundUrl,options});
+      await duringFetch?.();
+      const page=clone(observation);
+      if(changedPublic)page.sections[0].blocks[0].text='Öffentlich nachträglich bearbeitet';
+      const textBlocks=[{blockId:'block-'+ 'c'.repeat(24),observedMarkupSupported:true,
+        blocks:[{type:'heading',level:4,text:'Aussehen'},...page.sections[0].blocks],
+        markupFingerprint:fingerprint(page.sections[0])}];
+      const target={url,collectionId,observation:page,textBlocks};
+      return {...target,fingerprint:fingerprint(target),nativeGallery:{sectionId,
+        items:[{itemId:galleryDrift?'unrelated-public-slot':'public-item',source:page.images[0].source}]}};
+    },
+    readImage(){assert.fail('Der Vergleich lädt keine Bilddatei hoch oder herunter.');},
+  }}});
+  const pending=await approveCmsDraft(pc);
+  await assert.rejects(pc.workspace.websiteUpdatePreview(readerInput(pending)),{code:'shared_page_unconfirmed'});
+  assert.equal(reads.length,0);
+  const approved=await pc.sync(pending),request=readerInput(approved),saved=ctx.store.getObject(ctx.a.token,'page',pageAuthoringObjectId(approved.draft.id));
+  await assert.rejects(pc.workspace.websiteUpdatePreview({...request,expectedBindingRevision:'b'.repeat(64)}),{code:'workspace_conflict'});
+  assert.equal(reads.length,0);
+  const posts=changePosts(pc);
+  const review=await pc.workspace.websiteUpdatePreview(request);
+  assert.deepEqual(reads,[{id:speciesId,boundUrl:url,options:{publicSlug:speciesId,expectedPath}}]);
+  assert.deepEqual(review.target,{url,collectionId});
+  assert.deepEqual(review.galleryReview,{before:[{...observation.images[0],draftPosition:null}],after:[],
+    orderChanged:false,heroAffected:true,regionAffected:false});
+  assert.deepEqual(review.changes.find(change=>change.label==='Aussehen'),{
+    id:'section:appearance:1',label:'Aussehen',before:['Aussehen','Öffentlicher Fachtext'],after:['Aussehen','Geprüfter Fachtext appearance'],
+  });
+  assert.deepEqual(review.changes.find(change=>change.label==='Lebensraum')?.after,null);
+  assert.deepEqual(review.textBlockers.find(blocker=>blocker.rubricId==='habitat'),
+    {rubricId:'habitat',title:'Lebensraum',code:'rubric-removal-requires-layout'});
+  assert.ok(!JSON.stringify(review).includes('Vertrauliche Redaktionsnotiz'));
+  assert.ok(!JSON.stringify(review).includes('Geprüfter Fachtext habitat'));
+  assert.equal(review.externalPublication,'not-performed');
+  assert.equal(changePosts(pc),posts);
+  assert.equal((await pc.client.status()).pending,0);
+  assert.equal(ctx.store.getObject(ctx.a.token,'page',saved.id).revision,saved.revision);
+  assert.equal((await pc.workspace.get(approved.draft.id)).cms,null);
+  assert.deepEqual(review.textUpdate.eligible.map(row=>row.rubricId),['appearance']);
+  assert.equal(review.galleryEditorProbeSelectable,true);
+  await assert.rejects(pc.workspace.websiteGalleryProbe({...request,expectedGalleryFingerprint:'a'.repeat(64)}),{code:'website_gallery_pilot_required'});
+  const picked=await pc.workspace.selectSquarespacePilot({sourceScope:request.sourceScope,draftId:request.draftId,expectedRevision:request.expectedRevision});
+  assert.equal(picked.websiteGalleryPilot.active,true);
+  const active=await pc.workspace.websiteUpdatePreview(request);
+  assert.equal(active.galleryEditorProbeAvailable,true);
+  const probeInput={...request,expectedGalleryFingerprint:active.galleryEditorProbeFingerprint};
+  galleryDrift=true;
+  await assert.rejects(pc.workspace.websiteGalleryProbe(probeInput),{code:'website_gallery_changed'});
+  assert.equal(probes.length,0);
+  galleryDrift=false;
+  assert.deepEqual(await pc.workspace.websiteGalleryProbe(probeInput),{...request,sectionId,imageCount:1});
+  assert.equal(probes.length,1);
+  driftOnProbe=true;
+  await assert.rejects(pc.workspace.websiteGalleryProbe(probeInput),{code:'website_gallery_changed'});
+  assert.equal(probes.length,2);
+  driftOnProbe=false;galleryDrift=false;
+  const readsBeforeApproval=reads.length;
+  const approvalInput={sourceScope:request.sourceScope,draftId:request.draftId,token:active.textUpdate.token,rubricIds:['appearance'],confirmed:true};
+  await assert.rejects(pc.workspace.websiteTextUpdateApprove({...approvalInput,confirmed:false}),{code:'confirmation_required'});
+  changedPublic=true;
+  await assert.rejects(pc.workspace.websiteTextUpdateApprove(approvalInput),{code:'website_update_source_changed'});
+  changedPublic=false;
+  await assert.rejects(pc.workspace.websiteTextUpdateApprove({...approvalInput,rubricIds:['habitat']}),{code:'website_update_selection_invalid'});
+  const recorded=await pc.workspace.websiteTextUpdateApprove(approvalInput);
+  assert.equal(recorded.externalPublication,'not-performed');
+  assert.deepEqual(recorded.rubrics,['appearance']);
+  assert.equal(changePosts(pc),posts);
+  const reopenedRepo=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id});
+  const artifact=reopenedRepo.artifact(ctx.a.projectId,recorded.approvalId);
+  assert.equal(artifact.kind,'website-text-approval');
+  assert.equal(artifact.payload.target.url,url);
+  assert.equal(artifact.payload.selectedBlocks.length,1);
+  assert.equal(artifact.payload.remoteRevision,saved.revision);
+  assert.ok(!JSON.stringify(artifact).includes('Geprüfter Fachtext'));
+  assert.ok(!JSON.stringify(artifact).includes('Öffentlicher Fachtext'));
+  inspect(ctx.local.filename,ctx.a.projectId);
+  pc.reopen();
+  assert.deepEqual((await pc.workspace.get(approved.draft.id)).websiteTextApproval,recorded);
+  assert.deepEqual(await pc.workspace.websiteTextUpdateApprove(approvalInput),recorded);
+  await assert.rejects(pc.workspace.websiteTextUpdateApprove({...approvalInput,rubricIds:['habitat']}),{code:'mutation_reused'});
+  assert.equal(reads.length,readsBeforeApproval+3);
+  const resolveInput={sourceScope:request.sourceScope,draftId:request.draftId,approvalId:recorded.approvalId};
+  const resolved=await pc.workspace.resolveApprovedWebsiteTextUpdate(resolveInput);
+  assert.equal(resolved.plan.planFingerprint,artifact.payload.planFingerprint);
+  assert.deepEqual(resolved.plan.operations.map(operation=>operation.rubricId),['appearance']);
+  changedPublic=true;
+  await assert.rejects(pc.workspace.resolveApprovedWebsiteTextUpdate(resolveInput),{code:'website_update_approval_changed'});
+  changedPublic=false;
+
+  const other=await ctx.connect({user:ctx.b});
+  const list=await other.workspace.list();
+  const before=await other.workspace.refreshFromProject({sourceScope:list.sourceScope,draftId:approved.draft.id,mutationId:randomUUID()});
+  duringFetch=async()=>{
+    const changed=await other.save(before,document=>{document.title='Anderer freigegebener Arbeitsstand';});
+    assert.equal((await other.sync(changed)).sync.state,'synced');
+  };
+  await assert.rejects(pc.workspace.websiteUpdatePreview(request),{code:'cms_shared_approval_changed'});
+  assert.equal(changePosts(pc),posts);
+  assert.equal(reads.length,readsBeforeApproval+6);
+  ctx.store.updateUser(ctx.b.token,ctx.a.user.id,{expectedVersion:ctx.a.user.version,role:'contributor'});
+  await pc.client.refresh();
+  await assert.rejects(pc.workspace.websiteUpdatePreview(request),{code:'forbidden'});
+  assert.equal(reads.length,readsBeforeApproval+6);
+}));
+
+test('public website compare and explicit adoption use a real shared journal, reject stale observation, and leave the species revision untouched',t=>scoped(t,async ctx=>{
+  const source=readerSource(ctx),speciesId=source.speciesObject.id,draftId=source.pageObject.data.pageId;
+  const url=`https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/${speciesId}`;
+  const observation={url,parentPath:'/wildlife/heimische-tierwelt',title:'Öffentlicher Testkauz',introduction:[],images:[],
+    sections:[{heading:'Aussehen',level:4,blocks:[{type:'paragraph',text:'Geprüfter Webseitentext'}]}],
+    presentation:{hero:null,overview:null},warnings:[]};
+  const pc=await ctx.connect({workspaceOptions:{websiteReader:{
+    async observe(id){assert.equal(id,speciesId);return clone(observation);},
+  }}});
+  const listed=await pc.workspace.list(),initial=await pc.workspace.refreshFromProject({sourceScope:listed.sourceScope,draftId,mutationId:randomUUID()});
+  const input={sourceScope:listed.sourceScope,speciesId,draftId,expectedRevision:initial.draft.revision};
+  const first=await pc.workspace.websitePreview(input);
+  assert.equal(first.proposed.title,observation.title);
+  assert.equal(first.before.title,initial.draft.document.title);
+  assert.equal((await pc.client.status()).pending,0);
+  observation.title='Zwischenzeitlich geänderte Website';
+  const confirm=preview=>pc.workspace.websiteAdopt({sourceScope:listed.sourceScope,speciesId,token:preview.token,confirmed:true});
+  await assert.rejects(confirm(first),{code:'website_source_changed'});
+  assert.equal((await pc.workspace.get(draftId)).draft.revision,initial.draft.revision);
+  const second=await pc.workspace.websitePreview(input),adopted=await confirm(second);
+  assert.equal(adopted.sync.state,'queued');
+  assert.equal(adopted.editable.title,observation.title);
+  assert.notEqual(adopted.draft.revision,initial.draft.revision);
+  assert.equal(adopted.externalPublication,'not-performed');
+  const synced=await pc.sync(adopted);
+  assert.equal(synced.sync.state,'synced');
+  assert.equal((await pc.workspace.readerPreview(readerInput(synced))).proposedEditorial.title,observation.title);
+  assert.equal(ctx.store.getObject(ctx.a.token,'species',speciesId).revision,source.speciesObject.revision);
+  await assert.rejects(confirm(second),{code:'website_review_required'});
+}));
+
+test('a qualified rubric omission is explicitly published and can only be reinstated through the bound rollback',t=>scoped(t,async ctx=>{
+  const id=ctx.local.species.slug, parentPath='/wildlife/heimische-tierwelt', path=`${parentPath}/${id}`;
+  const url=`https://www.fnwildlifetravel.de${path}`, collectionId='a'.repeat(24),blockId=`block-${'c'.repeat(24)}`;
+  const source=createCmsTestSpecies(ctx,{food:{state:'not-relevant',text:'Private Notiz im Artbestand'}});
+  ctx.local.species.dataSha256=speciesPageSourceHash(source.data);
+  const group=(text,body)=>[{type:'heading',text,level:4},{type:'paragraph',text:body}];
+  const appearance=group('Aussehen','Unveränderte Beschreibung'),food=group('Nahrung','Früher veröffentlichter Nahrungstext');
+  const original=[...appearance,...food];
+  let observed=original,writes=0;
+  const websiteReader={async observeExistingTarget(){
+    const sections=observed.filter(block=>block.type==='heading').map(heading=>({heading:heading.text,level:4,
+      blocks:[observed[observed.indexOf(heading)+1]]}));
+    const textBlocks=[{blockId,observedMarkupSupported:true,blocks:observed,
+      markupFingerprint:fingerprint(observed),elementFingerprints:observed.map(block=>fingerprint({block,style:'unchanged'}))}];
+    const binding={url,collectionId,browserTitle:'Test-Art',observation:{url,parentPath,title:'Test-Art',introduction:[],sections,images:[],
+      presentation:{hero:null,overview:null},warnings:[]},textBlocks,heroSource:null};
+    return {...binding,fingerprint:fingerprint({...binding,textBlocks:textBlocks.map(websiteTextBlockIdentity)}),regionOverview:null};
+  }};
+  const editorScope=plan=>({pageId:collectionId,path,planFingerprint:plan.planFingerprint,blockIds:[blockId]});
+  const cmsAdapter={pilotStatus:()=>({active:true,selectable:false}),async updateExistingText(plan,{beforeWrite,beforeSave}){
+    const scope=editorScope(plan);
+    assert.deepEqual(plan.operations.map(({rubricId})=>rubricId),['food']);
+    assert.deepEqual(plan.operations[0].before,observed);
+    await beforeWrite(scope);await beforeSave(scope);
+    observed=plan.operations[0].after;writes++;
+    return {...scope,phase:'after',saved:true,reopened:true};
+  },async recheckExistingText(plan,{phase}){
+    assert.deepEqual(plan.operations[0][phase],observed);
+    return {...editorScope(plan),phase,saved:true,reopened:true};
+  }};
+  const pc=await ctx.connect({workspaceOptions:{websiteReader,cmsAdapter}});
+  const view=await pc.sync(await approveCmsDraft(pc,{templateId:CURRENT_PAGE_TEMPLATE_ID,empty:['food']})), request=readerInput(view);
+  const review=await pc.workspace.websiteUpdatePreview(request);
+  const removal=review.textUpdate.eligible.find(row=>row.rubricId==='food');
+  assert.deepEqual(removal.before,food);assert.deepEqual(removal.after,[]);assert.equal(removal.kind,'remove');
+  const approve=await pc.workspace.websiteTextUpdateApprove({sourceScope:request.sourceScope,draftId:request.draftId,
+    token:review.textUpdate.token,rubricIds:['food'],confirmed:true});
+  const publish=approvalId=>pc.workspace.applyWebsiteTextUpdate({sourceScope:request.sourceScope,draftId:request.draftId,approvalId,confirmed:true});
+  assert.equal(writes,0);
+  const first=await publish(approve.approvalId);
+  assert.equal(first.state,'published');assert.deepEqual(observed,appearance);assert.equal(writes,1);
+  const requestRollback={...request,dispatchId:first.dispatchId};
+  await assert.rejects(pc.workspace.websiteTextRollbackPreview(requestRollback),{code:'website_update_rollback_rubric_inactive'});
+  ctx.store.submitChange(ctx.b.token,{kind:'species',id,baseRevision:source.revision,changeId:randomUUID(),data:{...source.data,
+    editorialRubrics:{food:{state:'active',text:'Redaktionelle Freigabe erneut aktiv'}}}});
+  const rollback=await pc.workspace.websiteTextRollbackPreview(requestRollback);
+  assert.deepEqual(rollback.rows.map(({kind,before,after})=>({kind,before,after})),[{kind:'insert',before:[],after:food}]);
+  const permit=await pc.workspace.websiteTextRollbackApprove({sourceScope:request.sourceScope,draftId:request.draftId,dispatchId:first.dispatchId,
+    token:rollback.token,confirmed:true});
+  const restored=await publish(permit.approvalId);
+  assert.equal(restored.state,'published');assert.equal(restored.rollbackOf,first.dispatchId);
+  assert.deepEqual(observed,original);assert.equal(writes,2);
+}));
+
+for (const scenario of ['published','lost-after-save','aborted-before-input','external-drift-before-save','lost-release-reply','older-service',
+  'aborted-before-open','lost-acquire-reply','rollback-success','rollback-recovery','rollback-aborted']) {
+  test(`the website text dispatch journals before editor input and resolves ${scenario} without repeated writes`,t=>scoped(t,async ctx=>{
+    const id=ctx.local.species.slug, parentPath='/wildlife/heimische-tierwelt', expectedPath=`${parentPath}/${id}`;
+    const url=`https://www.fnwildlifetravel.de${expectedPath}`, collectionId='a'.repeat(24);
+    const speciesObject=ctx.store.createObject(ctx.a.token,{kind:'species',id,data:{type:'fn-species-record',schemaVersion:1,id,
+      input:{genus:'Testus',species:'fixture',german:'Test-Art'},generated:null,taxonomyOverride:null,assessmentBinding:null,
+      assets:{assetName:'Test-Art',files:{},overrides:{},credits:null,portraitMetadata:null},
+      editorial:{websiteUrl:url,sections:[],gallery:[],generalSectionId:null,embeddedGeneralText:null}}});
+    ctx.local.species.dataSha256=speciesPageSourceHash(speciesObject.data);
+    let bodyText='Bisher öffentlich', writes=0, saves=0, reviewReads=0, pc, pilot=expectedPath;
+    const isRollbackScenario=scenario.startsWith('rollback-');
+    const browserTitle='Testkauz — FN Wildlife & Travel', blockId='block-'+ 'c'.repeat(24);
+    const websiteReader={async observeExistingTarget(speciesId,bound,settings) {
+      assert.equal(speciesId,id); assert.equal(bound,url); assert.equal(settings.expectedPath,expectedPath);
+      if(settings.expectedCollectionId)assert.equal(settings.expectedCollectionId,collectionId);
+      const bodyBlocks=[{type:'paragraph',text:bodyText}];
+      const observation={url,parentPath,title:'Testkauz',introduction:[],sections:[{heading:'Aussehen',level:4,blocks:bodyBlocks}],
+        images:[],presentation:{hero:null,overview:null},warnings:[]};
+      const textBlocks=[{blockId,observedMarkupSupported:true,blocks:[{type:'heading',level:4,text:'Aussehen'},...bodyBlocks],
+        markupFingerprint:fingerprint(bodyBlocks)}];
+      const article={url,collectionId,browserTitle,observation,textBlocks,heroSource:null};
+      return {...article,fingerprint:fingerprint(article),regionOverview:null};
+    }};
+    const editorScope=plan=>({pageId:collectionId,path:expectedPath,planFingerprint:plan.planFingerprint,blockIds:[blockId]});
+    const cmsAdapter={
+      pilotStatus:path=>({active:path===pilot,selectable:pilot===null}),
+      selectPilot:path=>{pilot=path;},
+      async updateExistingText(plan,{beforeWrite,beforeSave,pageTitle}) {
+        writes++;
+        if(scenario==='aborted-before-open')throw Object.assign(new Error('Editor vor Start geschlossen'),{code:'fixture_editor_closed'});
+        assert.equal(pageTitle,browserTitle);
+        assert.deepEqual(plan.operations.map(item=>item.rubricId),['appearance']);
+        const scope=editorScope(plan);
+        const startingText=bodyText;
+        await beforeWrite(scope);
+        const repo=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id});
+        const dispatch=repo.websiteTextTransfer(ctx.a.projectId,'page-a').dispatch;
+        assert.equal(dispatch.payload.plan.operations[0].before[1].text,startingText);
+        assert.match(dispatch.payload.operationId,/^[a-f0-9-]{36}$/);
+        if(scenario==='published') {
+          const other=await ctx.connect({user:ctx.b}),approved=repo.artifact(ctx.a.projectId,dispatch.payload.approvalId).payload;
+          const requiredBinding={baseUrl:other.origin,projectId:ctx.b.projectId,userId:ctx.b.user.id,role:ctx.b.user.role,userVersion:ctx.b.user.version};
+          await assert.rejects(other.client.websiteTextReservation({action:'acquire',operationId:randomUUID(),approvalId:randomUUID(),collectionId,path:expectedPath,
+            pageObjectId:approved.remoteObjectId,pageRevision:approved.remoteRevision,approvalHash:approved.coreApproval.approvalHash,
+            speciesId:id,speciesRevision:approved.speciesRevision},{requiredBinding}),error=>error.status===409 || error.statusCode===409);
+        }
+        if(scenario==='aborted-before-input' || scenario==='rollback-aborted' && writes===2)throw new Error('Fenster vor Eingabe geschlossen');
+        if(scenario==='external-drift-before-save')bodyText='Zwischenzeitliche Websitefassung';
+        await beforeSave(scope);
+        saves++;
+        bodyText=plan.operations[0].after[1].text;
+        if(scenario==='lost-after-save' || scenario==='rollback-recovery' && writes===2)throw new Error('Antwort nach dem Speichern verloren');
+        return {...scope,phase:'after',saved:true,reopened:true};
+      },
+      async recheckExistingText(plan,{phase}) {
+        reviewReads++;
+        assert.equal(pilot,expectedPath);
+        assert.equal(bodyText,plan.operations[0][phase][1].text);
+        return {...editorScope(plan),phase,saved:true,reopened:true};
+      },
+    };
+    pc=await ctx.connect({workspaceOptions:{websiteReader,cmsAdapter}});
+    const view=await pc.sync(await approveCmsDraft(pc)), request=readerInput(view);
+    const review=await pc.workspace.websiteUpdatePreview(request);
+    const approval=await pc.workspace.websiteTextUpdateApprove({sourceScope:request.sourceScope,draftId:request.draftId,
+      token:review.textUpdate.token,rubricIds:['appearance'],confirmed:true});
+    const apply={sourceScope:request.sourceScope,draftId:request.draftId,approvalId:approval.approvalId,confirmed:true};
+    await assert.rejects(pc.workspace.applyWebsiteTextUpdate({...apply,confirmed:false}),{code:'confirmation_required'});
+    assert.equal(writes,0);
+    if(scenario==='older-service') {
+      pc.settings.afterFetch=async (address,response)=>{
+        if(!String(address).endsWith('/capabilities') || !response.ok)return response;
+        const value=await response.json();
+        delete value.websiteTextReservations;delete value.websiteGalleryPartialReorder;
+        return Response.json(value);
+      };
+      await assert.rejects(pc.workspace.applyWebsiteTextUpdate(apply),error=>error.code==='website_text_reservation_server_required');
+      assert.equal(writes,0);
+      assert.ok(!pc.requests.some(request=>request.url.endsWith('/website-text-reservation')));
+      return;
+    }
+    if(scenario==='lost-release-reply') {
+      pc.settings.afterFetch=async (address,response)=>{
+        if(!String(address).endsWith('/website-text-reservation') || !response.ok)return response;
+        // The synthetic network drops the response after the service completed the command.
+        if((await response.clone().json()).state==='published') {
+          delete pc.settings.afterFetch;
+          throw new Error('Antwort der gemeinsamen Abschlussbestätigung verloren');
+        }
+        return response;
+      };
+    }
+    if(['aborted-before-open','lost-acquire-reply'].includes(scenario)) {
+      if(scenario==='lost-acquire-reply') {
+        pc.settings.afterFetch=async (address,response)=>{
+          if(String(address).endsWith('/website-text-reservation') && response.ok && (await response.clone().json()).state==='reserved') {
+            delete pc.settings.afterFetch;
+            throw new Error('Antwort beim Reservieren verloren');
+          }
+          return response;
+        };
+        await assert.rejects(pc.workspace.applyWebsiteTextUpdate(apply));
+      } else await assert.rejects(pc.workspace.applyWebsiteTextUpdate(apply),{code:'fixture_editor_closed'});
+      assert.equal(writes,scenario==='aborted-before-open'?1:0);
+      assert.equal(saves,0);
+      assert.equal((await pc.workspace.get(request.draftId)).websiteTextTransfer,undefined);
+      const repo=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id});
+      const approved=repo.artifact(ctx.a.projectId,approval.approvalId).payload;
+      const requiredBinding={baseUrl:pc.origin,projectId:ctx.a.projectId,userId:ctx.a.user.id,role:ctx.a.user.role,userVersion:ctx.a.user.version};
+      const next=await pc.client.websiteTextReservation({action:'acquire',operationId:randomUUID(),approvalId:approval.approvalId,collectionId,path:expectedPath,
+        pageObjectId:approved.remoteObjectId,pageRevision:approved.remoteRevision,approvalHash:approved.coreApproval.approvalHash,
+        speciesId:id,speciesRevision:approved.speciesRevision},{requiredBinding});
+      assert.equal(next.state,'reserved');
+      return;
+    }
+    const first=await pc.workspace.applyWebsiteTextUpdate(apply);
+    assert.equal(first.state,scenario==='published'||isRollbackScenario?'published':'check-required');
+    assert.equal(writes,1);
+    assert.equal(saves,['published','lost-after-save','lost-release-reply'].includes(scenario)||isRollbackScenario?1:0);
+    inspect(ctx.local.filename, ctx.a.projectId);
+    if(scenario==='aborted-before-input') {
+      await pc.save(view,document=>{document.parentPath='/wildlife/island';});
+      pilot=null;
+    }
+    if(scenario==='lost-release-reply')await pc.client.refresh();
+    pc.reopen();
+    const reopened=await pc.workspace.get(request.draftId);
+    assert.equal(reopened.websiteTextTransfer.state,first.state);
+    if(scenario==='aborted-before-input') {
+      assert.equal(reopened.websiteTextTransfer.targetUrl,url);
+      assert.equal(reopened.websiteTextPilot.selectable,true);
+      const selected=await pc.workspace.selectSquarespacePilot({sourceScope:request.sourceScope,draftId:request.draftId,expectedRevision:reopened.draft.revision});
+      assert.equal(selected.websiteTextTransferAvailable,true);
+      assert.equal(selected.cmsPilot.active,false);
+      assert.equal(pilot,expectedPath);
+    }
+    assert.equal((await pc.workspace.applyWebsiteTextUpdate(apply)).dispatchId,first.dispatchId);
+    assert.equal(writes,1);
+    const recheck=await pc.workspace.recheckWebsiteTextUpdate({sourceScope:request.sourceScope,draftId:request.draftId,dispatchId:first.dispatchId});
+    assert.equal(recheck.state,scenario==='aborted-before-input'?'unchanged':scenario==='external-drift-before-save'?'check-required':'published');
+    assert.equal(reviewReads,['lost-after-save','aborted-before-input'].includes(scenario)?1:0);
+    assert.equal(writes,1);
+    if(scenario==='aborted-before-input') {
+      const repo=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id});
+      const proof=repo.artifact(ctx.a.projectId,approval.approvalId).payload;
+      const requiredBinding={baseUrl:pc.origin,projectId:ctx.a.projectId,userId:ctx.a.user.id,role:ctx.a.user.role,userVersion:ctx.a.user.version};
+      await assert.rejects(pc.client.websiteTextReservation({action:'acquire',operationId:randomUUID(),approvalId:approval.approvalId,
+        collectionId,path:expectedPath,pageObjectId:proof.remoteObjectId,pageRevision:proof.remoteRevision,approvalHash:proof.coreApproval.approvalHash,
+        speciesId:id,speciesRevision:proof.speciesRevision},{requiredBinding}),error=>error.status===409 || error.statusCode===409);
+    }
+    if(scenario==='external-drift-before-save') {
+      ctx.store.updateUser(ctx.b.token,ctx.a.user.id,{expectedVersion:ctx.a.user.version,role:'contributor'});
+      await assert.rejects(pc.workspace.recheckWebsiteTextUpdate({sourceScope:request.sourceScope,draftId:request.draftId,dispatchId:first.dispatchId}),
+        {code:'workspace_changed'});
+      assert.equal(reviewReads,0);
+    }
+    inspect(ctx.local.filename, ctx.a.projectId);
+    if(!isRollbackScenario)return;
+
+    const shared=ctx.store.getObject(ctx.a.token,'page',pageAuthoringObjectId(request.draftId));
+    assert.equal(bodyText,'Geprüfter Fachtext appearance');
+    let current=await pc.workspace.get(request.draftId);
+    if(scenario==='rollback-success') {
+      // A newer approved local revision can coexist with the last actual public transfer.
+      current=await pc.sync(await pc.save(current,document=>{document.introduction=[{type:'paragraph',text:'Neuere redaktionelle Idee'}];}));
+      const composed=await pc.workspace.preview(cmsDraftRequest(current));
+      current=await pc.sync(await pc.workspace.approve({...cmsDraftRequest(current),previewId:composed.artifact.id,
+        reportHash:composed.report.reportHash,review:{texts:true,images:true,layout:true},missingAltAcknowledged:[]}));
+      assert.notEqual(current.draft.revision,view.draft.revision);
+    }
+    const original=await pc.workspace.get(request.draftId);
+    assert.equal(original.websiteTextRollbackCandidate.dispatchId,first.dispatchId);
+    const backward=readerInput(current),rollbackInput={...backward,dispatchId:first.dispatchId};
+    const previewRollback=()=>pc.workspace.websiteTextRollbackPreview(rollbackInput);
+    const initial=await previewRollback();
+    assert.deepEqual(initial.rows.map(row=>[row.rubricId,row.before[1].text,row.after[1].text]),
+      [['appearance','Geprüfter Fachtext appearance','Bisher öffentlich']]);
+    const accept={sourceScope:backward.sourceScope,draftId:backward.draftId,dispatchId:first.dispatchId,token:initial.token,confirmed:true};
+    await assert.rejects(pc.workspace.websiteTextRollbackApprove({...accept,confirmed:false}),{code:'confirmation_required'});
+    const code=error=>error.status===409 || error.statusCode===409;
+    bodyText='Neue Änderung direkt auf der Website';
+    await assert.rejects(pc.workspace.websiteTextRollbackApprove(accept),code);
+    bodyText='Geprüfter Fachtext appearance';
+    let allowed=await pc.workspace.websiteTextRollbackApprove(accept);
+    assert.equal(allowed.rollbackOf,first.dispatchId);
+    let reverse={sourceScope:backward.sourceScope,draftId:backward.draftId,approvalId:allowed.approvalId,confirmed:true};
+    bodyText='Noch eine neuere öffentliche Fassung';
+    await assert.rejects(pc.workspace.applyWebsiteTextUpdate(reverse),code);
+    assert.equal(writes,1);
+    bodyText='Geprüfter Fachtext appearance';
+    let result=await pc.workspace.applyWebsiteTextUpdate(reverse);
+    assert.equal(result.rollbackOf,first.dispatchId);
+    if(scenario!=='rollback-success') {
+      assert.equal(result.state,'check-required');
+      assert.equal((await pc.workspace.get(request.draftId)).websiteTextRollbackAvailable,undefined);
+      pc.reopen();
+      result=await pc.workspace.recheckWebsiteTextUpdate({sourceScope:backward.sourceScope,draftId:backward.draftId,dispatchId:result.dispatchId});
+    }
+    if(scenario==='rollback-aborted') {
+      assert.equal(result.state,'unchanged');
+      assert.equal(bodyText,'Geprüfter Fachtext appearance');
+      assert.equal((await pc.workspace.get(request.draftId)).websiteTextRollbackCandidate.dispatchId,first.dispatchId);
+      const retried=await previewRollback();
+      allowed=await pc.workspace.websiteTextRollbackApprove({...accept,token:retried.token});
+      reverse={...reverse,approvalId:allowed.approvalId};
+      result=await pc.workspace.applyWebsiteTextUpdate(reverse);
+    }
+    assert.equal(result.state,'published');
+    assert.equal(result.rollbackOf,first.dispatchId);
+    assert.equal(bodyText,'Bisher öffentlich');
+    assert.equal(saves,2);
+    assert.equal(writes,scenario==='rollback-aborted'?3:2);
+    assert.equal((await pc.workspace.get(request.draftId)).websiteTextRollbackAvailable,undefined);
+    assert.equal((await pc.workspace.applyWebsiteTextUpdate(reverse)).dispatchId,result.dispatchId);
+    const currentShared=ctx.store.getObject(ctx.a.token,'page',shared.id);
+    assert.equal(currentShared.data.revision,current.draft.revision);
+    assert.equal(currentShared.data.document.sections.find(section=>section.id==='appearance').blocks[0].text,'Geprüfter Fachtext appearance');
+    inspect(ctx.local.filename,ctx.a.projectId);
+  }));
+}
+
+test('a published species without a draft imports gallery bytes and its exact picture positions into one shared draft',t=>scoped(t,async ctx=>{
+  const speciesId=ctx.local.species.slug;
+  ctx.store.createObject(ctx.a.token,{kind:'species',id:speciesId,data:{type:'fn-species-record',schemaVersion:1,id:speciesId,
+    input:{genus:'Testus',species:'fixture',german:'Test-Art'},generated:null,taxonomyOverride:null,assessmentBinding:null,
+    assets:{assetName:'Test-Art',files:{},overrides:{},credits:null,portraitMetadata:null},
+    editorial:{websiteUrl:null,sections:[],gallery:[],generalSectionId:null,embeddedGeneralText:null}}});
+  const url=`https://www.fnwildlifetravel.de/wildlife/island/${speciesId}`;
+  const photo={id:'website-picture',source:'https://images.squarespace-cdn.com/test.jpg',alt:'Tier',caption:'Island',attribution:'Eigene Aufnahme'};
+  const png=createTestPng(24,16),focus={imageId:photo.id,x:0.2,y:0.6};
+  let imageReads=0;
+  const pc=await ctx.connect({workspaceOptions:{
+    mediaFacade:{async describe(context,id){return clientImageBase(await context.client.media.describeImage(id));},
+      async read(context,id){return (await context.client.media.readImage(id)).buffer;}},
+    websiteReader:{async observe(){return {url,parentPath:'/wildlife/island',title:'Test-Art',introduction:[],sections:[],
+      images:[photo],presentation:{hero:focus,overview:{...focus,text:'Kurztext auf Island'}},warnings:[]};},
+    async readImage(source){assert.equal(source,photo.source);imageReads++;return png;}},
+  }});
+  const before=await pc.workspace.list();
+  const input={sourceScope:before.sourceScope,speciesId,draftId:null,expectedRevision:null};
+  const proposal=await pc.workspace.websitePreview(input);
+  assert.equal(imageReads,0);
+  assert.equal((await pc.workspace.list()).drafts.length,0);
+  const adopted=await pc.workspace.websiteAdopt({sourceScope:before.sourceScope,speciesId,token:proposal.token,confirmed:true});
+  assert.equal(imageReads,1);
+  assert.equal(adopted.sync.state,'synced');
+  const { document }=ctx.store.getObject(ctx.a.token,'page',pageAuthoringObjectId(adopted.draft.id)).data;
+  assert.deepEqual(document.presentation,{hero:focus,overview:{...focus,text:'Kurztext auf Island'}});
+  assert.equal(document.images[0].asset.sha256,sha256(png));
+  assert.deepEqual(ctx.store.readImageMedia(ctx.a.token,document.images[0].assetId).bytes,png);
+  await assert.rejects(pc.workspace.websitePreview(input),{code:'website_source_changed'});
+}));
+
+async function adoptedGalleryWorkspace(ctx,scenario) {
+  const append=scenario.startsWith('append-');
+  const speciesId=ctx.local.species.slug,parentPath='/wildlife/island',pagePath=`${parentPath}/${speciesId}`;
+  const url=`https://www.fnwildlifetravel.de${pagePath}`,collectionId='a'.repeat(24),sectionId='b'.repeat(24),browserTitle='Test-Art · FN Wildlife & Travel';
+  const species=ctx.store.createObject(ctx.a.token,{kind:'species',id:speciesId,data:{type:'fn-species-record',schemaVersion:1,id:speciesId,
+    input:{genus:'Testus',species:'fixture',german:'Test-Art'},generated:null,taxonomyOverride:null,assessmentBinding:null,
+    assets:{assetName:'Test-Art',files:{},overrides:{},credits:null,portraitMetadata:null},
+    editorial:{websiteUrl:url,sections:[],gallery:[],generalSectionId:null,embeddedGeneralText:null}}});
+  ctx.local.species.dataSha256=speciesPageSourceHash(species.data);
+  const gallery=(scenario==='partial'?[1,2,3]:[1,2]).map(number=>{
+    const asset=`${String(number).repeat(8)}-abcd-4000-8000-112233445566`;
+    const source=`https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/${asset}/test-${number}.png`;
+    return {item:{itemId:`public-usage-${number}`,source},cmsItemId:String(number).repeat(24),cmsAssetId:asset,
+      photo:{id:`website-image-${fingerprint(source).slice(0,32)}`,source,
+      alt:`Tierfoto ${number}`,caption:`Island ${number}`,attribution:'Eigene Aufnahme'},bytes:createTestPng(23+number,16)};
+  });
+  const hero={imageId:gallery[0].photo.id,x:0.2,y:0.6},overview={imageId:gallery[1].photo.id,x:0.4,y:0.5,text:'Kurztext auf Island'};
+  const heroSource={source:gallery[0].photo.source,x:hero.x,y:hero.y};
+  const regionOverview={url:new URL(parentPath,url).href,collectionId:'c'.repeat(24),...overview};
+  const oldOrder=gallery.map(({item})=>item.itemId),desired=oldOrder.toReversed();
+  const reads=[],reservations=[],native={writes:0,probes:0,inputs:0};
+  const newPhotos=append?[1,2].map(number=>({id:`eigenes-neues-foto-${number}`,bytes:createTestPng(28+number,17),text:`Neues Galeriefoto ${number}`})):[];
+  const added=[], publicRows=()=>[...gallery,...added], rowFor=itemId=>publicRows().find(({item})=>item.itemId===itemId);
+  const control={order:oldOrder,changedBytes:false,changedUploadedBytes:false,bodyText:'Ein öffentlicher Fachtext.'};
+  const section=()=>({heading:'Aussehen',level:4,blocks:[{type:'paragraph',text:control.bodyText}]});
+  const currentArticle=()=>({url,parentPath,title:'Test-Art',introduction:[],sections:[section()],
+    images:control.order.map(itemId=>rowFor(itemId).photo),presentation:{hero,overview:null},warnings:[]});
+  let pilot=false;
+  const cmsAdapter={
+    pilotStatus(path){return {active:pilot&&path===pagePath,selectable:!pilot&&path===pagePath};},
+    selectPilot(path){assert.equal(path,pagePath);pilot=true;},
+    async reorderExistingGallery(plan,{beforeWrite,assertWritable,pageTitle}){
+      native.writes++;
+      assert.equal(pageTitle,browserTitle);
+      assert.deepEqual(plan.order,desired);
+      assert.deepEqual(plan.assets.map(({sha256:hash})=>hash),control.order.map(itemId=>sha256(gallery.find(({item})=>item.itemId===itemId).bytes)));
+      const {phase,order,...scope}=websiteGalleryEditorScope(plan,'after');
+      assert.equal(await beforeWrite(scope),true);
+      assert.equal(await assertWritable(scope),true);
+      if(scenario==='before-input')throw new Error('native editor closed before the first input');
+      native.inputs++;
+      if(scenario==='partial' && native.inputs===1) {
+        control.order=[oldOrder[2],oldOrder[0],oldOrder[1]];
+        throw new Error('native connection lost between confirmed drops');
+      }
+      control.order=order;
+      if(scenario==='after-input')throw new Error('native acknowledgement was lost after the photos moved');
+      return {...scope,phase,order};
+    },
+    async probeExistingGallery(target,{pageTitle}){
+      native.probes++;
+      assert.equal(pageTitle,browserTitle);
+      assert.deepEqual(target.nativeGallery.items.map(({itemId})=>itemId),control.order);
+      const items=target.nativeGallery.items.map(({itemId,source})=>{const row=rowFor(itemId); return {itemId,source,cmsItemId:row.cmsItemId,assetId:row.cmsAssetId};});
+      return {pageId:collectionId,path:pagePath,sectionId,items};
+    },
+    ...(append&&{async appendExistingGallery(plan,{beforeWrite,assertWritable,pageTitle,readMedia,rememberUpload}){
+      native.writes++;
+      assert.equal(pageTitle,browserTitle);
+      assert.equal(plan.showCaptions,true);
+      assert.deepEqual(plan.target.nativeGallery.items,control.order.map(itemId=>rowFor(itemId).item));
+      const scope={pageId:collectionId,path:pagePath,sectionId,planFingerprint:plan.planFingerprint},uploads=[];
+      for(const addition of plan.additions) {
+        const local=newPhotos.find(photo=>photo.id===addition.id);
+        const bytes=await readMedia(addition.assetId);
+        assert.deepEqual(bytes,local.bytes);
+        assert.equal(await (uploads.length?assertWritable:beforeWrite)(scope),true);
+        native.inputs++;
+        const number=native.inputs+5,cmsItemId=String(number).repeat(24),cmsAssetId=`${String(number).repeat(8)}-abcd-4000-8000-112233445566`;
+        const source=`https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/${cmsAssetId}/${addition.fileName}`;
+        const row={item:{itemId:`new-public-slot-${number}`,source},cmsItemId,cmsAssetId,
+          photo:{id:`website-image-${fingerprint(source).slice(0,32)}`,source,alt:addition.alt,caption:addition.caption,attribution:''},bytes};
+        added.push(row);control.order=[...control.order,row.item.itemId];
+        if(scenario==='append-lost-ack'&&native.inputs===2) {
+          row.photo.alt=addition.fileName;row.photo.caption='';
+          throw new Error('native upload response was lost before the second image description');
+        }
+        const binding={usageId:addition.id,cmsItemId,cmsAssetId,sourceUrl:source,fileName:addition.fileName};
+        assert.equal(await rememberUpload(scope,binding),true);uploads.push(binding);
+        if(scenario==='append-partial'&&native.inputs===1)throw new Error('native connection lost after the first finished image');
+      }
+      const items=control.order.map(itemId=>{const {cmsItemId,cmsAssetId,item}=rowFor(itemId);return {cmsItemId,cmsAssetId,sourceUrl:item.source};});
+      return {...scope,phase:'after',items,uploads};
+    }}),
+  };
+  const pc=await ctx.connect({workspaceOptions:{cmsAdapter,
+    mediaFacade:{async describe(context,id){return ctx.local.metadata.has(id)?ctx.local.authorities.mediaFacade.describe(context,id)
+      :clientImageBase(await context.client.media.describeImage(id));},
+    async read(context,id){return ctx.local.bytes.has(id)?ctx.local.authorities.mediaFacade.read(context,id)
+      :(await context.client.media.readImage(id)).buffer;}},
+    websiteReader:{
+      async observe(){return clone({...currentArticle(),presentation:{hero,overview}});},
+      async observeExistingTarget(id,address,{expectedPath,expectedCollectionId}){
+        assert.equal(id,speciesId);assert.equal(address,url);assert.equal(expectedPath,pagePath);
+        if(expectedCollectionId!==undefined)assert.equal(expectedCollectionId,collectionId);
+        const current=section(),textBlocks=[{blockId:`block-${'d'.repeat(24)}`,observedMarkupSupported:true,
+          blocks:[{type:'heading',level:4,text:current.heading},...current.blocks],markupFingerprint:fingerprint(current)}];
+        const observed={url,collectionId,browserTitle,heroSource,textBlocks,observation:currentArticle()};
+        return clone({...observed,fingerprint:fingerprint(observed),regionOverview,...(append&&{nativeGalleryShowCaptions:true}),
+          nativeGallery:{sectionId,items:control.order.map(itemId=>rowFor(itemId).item)}});
+      },
+      async readImage(source,limit,variant){
+        const image=publicRows().find(({photo})=>photo.source===source);
+        assert.ok(image);assert.equal(limit,undefined);reads.push({source,variant});
+        const changed=control.changedBytes&&image===gallery[1]||control.changedUploadedBytes&&added.includes(image);
+        return changed?createTestPng(33,17):image.bytes;
+      },
+    },
+  }});
+  pc.settings.afterFetch=async(address,response)=>{
+    if(String(address).endsWith('/website-text-reservation')&&response.ok)reservations.push(await response.clone().json());
+    return response;
+  };
+  const {sourceScope}=await pc.workspace.list();
+  const proposal=await pc.workspace.websitePreview({sourceScope,speciesId,draftId:null,expectedRevision:null});
+  const adopted=await pc.workspace.websiteAdopt({sourceScope,speciesId,token:proposal.token,confirmed:true});
+  assert.equal(reads.length,gallery.length);
+  const additions=[];
+  for(const photo of newPhotos) {
+    const asset=await pc.client.media.importImage({buffer:photo.bytes,attribution:''});
+    additions.push({id:photo.id,assetId:asset.id,alt:photo.text,caption:photo.text,decorative:false});
+  }
+  const edited=await pc.save(adopted,document=>{
+    if(append) {
+      document.images.push(...additions);
+      document.presentation={hero:{imageId:additions[0].id,x:0.2,y:0.3},
+        overview:{imageId:additions[1].id,x:0.6,y:0.4,text:'Spätere neue Regionskachel'}};
+    } else document.images.reverse();
+    for(const rubric of document.sections.filter(({kind})=>kind==='editorial'))if(rubric.blocks.length===0)
+      rubric.blocks=[{type:'paragraph',text:'Geprüfter gemeinsamer Entwurf'}];
+  });
+  const ready=await pc.sync(edited), preview=await pc.workspace.preview(cmsDraftRequest(ready));
+  assert.equal(preview.report.technicalReady,true,JSON.stringify(preview.report.findings));
+  const localApproval=await pc.workspace.approve({...cmsDraftRequest(ready),previewId:preview.artifact.id,reportHash:preview.report.reportHash,
+    review:{texts:true,images:true,layout:true},missingAltAcknowledged:[]});
+  const approved=await pc.sync(localApproval);
+  assert.equal(approved.sync.sharedApprovalConfirmed,true);
+  return {pc,approved,native,reads,reservations,control,oldOrder,desired,newPhotos,added};
+}
+
+for(const scenario of ['completed','after-input','before-input']) {
+  test(`existing gallery reorder keeps its shared approval, real reservation and personal receipt (${scenario})`,t=>scoped(t,async ctx=>{
+    const {pc,approved,native,reads,reservations,control,oldOrder,desired}=await adoptedGalleryWorkspace(ctx,scenario);
+    const request=readerInput(approved),{sourceScope,draftId}=request;
+    const shared=ctx.store.getObject(ctx.a.token,'page',pageAuthoringObjectId(draftId));
+    const compare=()=>pc.workspace.websiteUpdatePreview(request);
+    assert.equal((await compare()).galleryReorder,undefined);
+    await pc.workspace.selectSquarespacePilot({sourceScope,draftId,expectedRevision:request.expectedRevision});
+    const stale=await compare(), latest=await compare();
+    assert.equal(latest.galleryReorder.imageCount,2);
+    assert.equal(reads.length,2);
+    const apply={sourceScope,draftId,token:latest.galleryReorder.token,confirmed:true};
+    await assert.rejects(pc.workspace.applyWebsiteGalleryReorder({...apply,confirmed:false}),{code:'confirmation_required'});
+    await assert.rejects(pc.workspace.applyWebsiteGalleryReorder({...apply,token:stale.galleryReorder.token}),{code:'website_gallery_reorder_changed'});
+    control.changedBytes=true;
+    await assert.rejects(pc.workspace.applyWebsiteGalleryReorder(apply),{code:'website_gallery_reorder_image_changed'});
+    assert.deepEqual(native,{writes:0,probes:0,inputs:0});
+    assert.deepEqual(reservations,[]);
+    control.changedBytes=false;
+    let outcome=await pc.workspace.applyWebsiteGalleryReorder(apply);
+    const started=outcome.dispatchId;
+    assert.ok(started);
+    const recheck={sourceScope,draftId,dispatchId:started};
+    if(scenario!=='completed') {
+      assert.equal(outcome.state,'check-required');
+      assert.equal((await pc.workspace.get(draftId)).websiteGalleryTransfer.state,'check-required');
+      pc.reopen();
+      const oldText=control.bodyText;
+      control.bodyText='Unabhängige öffentliche Änderung';
+      assert.equal((await pc.workspace.recheckWebsiteGalleryReorder(recheck)).state,'check-required');
+      assert.equal(native.probes,0);
+      control.bodyText=oldText;
+      outcome=await pc.workspace.recheckWebsiteGalleryReorder(recheck);
+    }
+    const expected=scenario==='before-input'?'unchanged':'published';
+    assert.equal(outcome.state,expected);
+    assert.deepEqual(control.order,expected==='published'?desired:oldOrder);
+    assert.equal((await pc.workspace.applyWebsiteGalleryReorder(apply)).dispatchId,started);
+    assert.equal((await pc.workspace.recheckWebsiteGalleryReorder(recheck)).state,expected);
+    assert.deepEqual(native,{writes:1,probes:Number(scenario!=='completed'),inputs:Number(scenario!=='before-input')});
+    assert.deepEqual(reservations.map(({state})=>state),['reserved','writing','writing',expected]);
+    assert.ok(reservations.every(({operationId})=>operationId===apply.token));
+    assert.equal(ctx.store.getObject(ctx.a.token,'page',shared.id).revision,shared.revision);
+    const journal=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id});
+    const transfer=journal.websiteGalleryTransfer(ctx.a.projectId,draftId,apply.token);
+    assert.equal(transfer.dispatch.id,started);
+    assert.equal(transfer.receipt.payload.state,expected);
+    assert.equal(transfer.release.payload.receiptHash,transfer.receipt.payload.receiptHash);
+    const serverFile=new DatabaseSync(ctx.project.filename,{readOnly:true});
+    try {
+      const reservation=JSON.parse(serverFile.prepare('SELECT value FROM meta WHERE key=?').get(`website_text_reservation:operation:${apply.token}`).value);
+      assert.equal(reservation.state,expected);
+      assert.equal(reservation.proofHash,transfer.receipt.payload.publicProof.proofHash);
+    } finally { serverFile.close(); }
+    inspect(ctx.local.filename,ctx.a.projectId);
+  }));
+}
+
+test('a verified partial gallery reorder releases the shared reservation and the next explicit comparison finishes it',t=>scoped(t,async ctx=>{
+  const {pc,approved,native,reservations,control,oldOrder,desired}=await adoptedGalleryWorkspace(ctx,'partial');
+  const request=readerInput(approved),{sourceScope,draftId}=request;
+  await pc.workspace.selectSquarespacePilot({sourceScope,draftId,expectedRevision:request.expectedRevision});
+  pc.settings.afterFetch=async(address,response)=>{
+    if(String(address).endsWith('/capabilities')&&response.ok) {
+      const old=await response.json();delete old.websiteGalleryPartialReorder;return Response.json(old);
+    }
+    if(String(address).endsWith('/website-text-reservation')&&response.ok)reservations.push(await response.clone().json());
+    return response;
+  };
+  assert.equal((await pc.workspace.websiteUpdatePreview(request)).galleryReorder,undefined);
+  pc.settings.afterFetch=async(address,response)=>{
+    if(String(address).endsWith('/website-text-reservation')&&response.ok)reservations.push(await response.clone().json());
+    return response;
+  };
+  const first=(await pc.workspace.websiteUpdatePreview(request)).galleryReorder;
+  assert.equal(first.imageCount,3);
+  const apply=token=>pc.workspace.applyWebsiteGalleryReorder({sourceScope,draftId,token,confirmed:true});
+  const started=await apply(first.token);
+  assert.equal(started.state,'check-required');
+  assert.deepEqual(control.order,[oldOrder[2],oldOrder[0],oldOrder[1]]);
+  pc.reopen();
+  const checked=await pc.workspace.recheckWebsiteGalleryReorder({sourceScope,draftId,dispatchId:started.dispatchId});
+  assert.equal(checked.state,'partial');
+  assert.equal(reservations.at(-1).state,'partial');
+  assert.equal((await apply(first.token)).state,'partial');
+  const rest=(await pc.workspace.websiteUpdatePreview(request)).galleryReorder;
+  assert.notEqual(rest.token,first.token);
+  assert.equal((await apply(rest.token)).state,'published');
+  assert.deepEqual(control.order,desired);
+  assert.deepEqual(native,{writes:2,probes:1,inputs:2});
+  assert.deepEqual(reservations.map(({state})=>state),['reserved','writing','writing','partial','reserved','writing','writing','published']);
+  inspect(ctx.local.filename,ctx.a.projectId);
+}));
+
+for(const scenario of ['append-completed','append-lost-ack','append-partial']) {
+  test(`existing gallery append verifies approved bytes and can read back ${scenario}`,t=>scoped(t,async ctx=>{
+    const {pc,approved,native,reads,reservations,control,oldOrder,newPhotos,added}=await adoptedGalleryWorkspace(ctx,scenario);
+    const request=readerInput(approved),{sourceScope,draftId}=request;
+    const shared=ctx.store.getObject(ctx.a.token,'page',pageAuthoringObjectId(draftId));
+    const read=()=>pc.workspace.websiteUpdatePreview(request);
+    assert.equal((await read()).galleryAppend,undefined);
+    await pc.workspace.selectSquarespacePilot({sourceScope,draftId,expectedRevision:request.expectedRevision});
+    const prior=await read(), latest=await read();
+    assert.equal(latest.galleryAppend.imageCount,2);
+    assert.equal(latest.galleryReorder,undefined);
+    assert.ok(latest.changes.some(({id})=>id==='hero'));
+    assert.ok(latest.changes.some(({id})=>id==='overview'));
+    assert.equal(reads.length,2);
+    const apply=token=>pc.workspace.applyWebsiteGalleryAppend({sourceScope,draftId,token,confirmed:true});
+    await assert.rejects(pc.workspace.applyWebsiteGalleryAppend({sourceScope,draftId,token:latest.galleryAppend.token,confirmed:false}),{code:'confirmation_required'});
+    await assert.rejects(apply(prior.galleryAppend.token),{code:'website_gallery_append_changed'});
+    const token=latest.galleryAppend.token;
+    control.changedBytes=true;
+    await assert.rejects(apply(token),{code:'website_gallery_reorder_image_changed'});
+    assert.equal(native.writes,0);
+    assert.deepEqual(reservations,[]);
+    control.changedBytes=false;
+    const begun=await apply(token), recheck={sourceScope,draftId,dispatchId:begun.dispatchId};
+    assert.ok(begun.dispatchId);
+    assert.deepEqual(control.order.slice(0,2),oldOrder);
+    const transferFor=operationId=>ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id}).websiteGalleryAppendTransfer(ctx.a.projectId,draftId,operationId);
+    let first=begun;
+    if(scenario!=='append-completed') {
+      assert.equal(begun.state,'check-required');
+      assert.equal(transferFor(token).uploads.length,1);
+      pc.reopen();
+      if(scenario==='append-lost-ack') {
+        const pendingGallery=()=>pc.workspace.recheckWebsiteGalleryAppend(recheck);
+        assert.equal((await pendingGallery()).state,'check-required');
+        assert.equal(transferFor(token).uploads.length,1);
+        added[1].photo.alt=newPhotos[1].text;
+        added[1].photo.caption=newPhotos[1].text;
+        const changedSource=added[1].item.source,lastRead=reads.length;
+        control.changedUploadedBytes=true;
+        assert.equal((await pendingGallery()).state,'check-required');
+        assert.ok(reads.slice(lastRead).some(item=>item.source===changedSource));
+        assert.equal(transferFor(token).uploads.length,1);
+        control.changedUploadedBytes=false;
+      }
+      first=await pc.workspace.recheckWebsiteGalleryAppend(recheck);
+    }
+    const partial=scenario==='append-partial',expected=partial?'partial':'published';
+    assert.equal(first.state,expected);
+    assert.equal((await apply(token)).dispatchId,begun.dispatchId);
+    assert.equal((await pc.workspace.recheckWebsiteGalleryAppend(recheck)).state,expected);
+    assert.equal(native.writes,1);
+    assert.equal(native.inputs,partial?1:2);
+    const transfer=transferFor(token);
+    assert.equal(transfer.uploads.length,partial?1:2);
+    assert.equal(transfer.receipt.payload.state,expected);
+    assert.equal(transfer.release.payload.receiptHash,transfer.receipt.payload.receiptHash);
+    assert.equal(reservations.at(-1).state,expected);
+    const serverFile=new DatabaseSync(ctx.project.filename,{readOnly:true});
+    try {
+      const reservation=JSON.parse(serverFile.prepare('SELECT value FROM meta WHERE key=?').get(`website_text_reservation:operation:${token}`).value);
+      assert.equal(reservation.state,expected);
+      assert.equal(reservation.proofHash,transfer.receipt.payload.publicProof.proofHash);
+    } finally { serverFile.close(); }
+    if(partial) {
+      const remaining=(await read()).galleryAppend;
+      assert.equal(remaining.imageCount,1);
+      assert.equal((await apply(remaining.token)).state,'published');
+      assert.equal(native.writes,2);
+      assert.equal(native.inputs,2);
+    }
+    assert.deepEqual(added.map(row=>row.photo.alt),newPhotos.map(photo=>photo.text));
+    assert.equal((await read()).galleryAppend,undefined);
+    assert.equal(ctx.store.getObject(ctx.a.token,'page',shared.id).revision,shared.revision);
+    inspect(ctx.local.filename,ctx.a.projectId);
+  }));
+}
+
 function independentPage(ctx,pc,edit) {
   const repo=ctx.local.open().scoped({origin:pc.origin,actorId:ctx.a.user.id}),prior=repo.read(ctx.a.projectId,'page-a'),document=clone(prior.document);
   edit(document);return repo.commit({projectId:ctx.a.projectId,actorId:ctx.a.user.id,id:prior.id,expectedRevision:prior.revision,
@@ -513,6 +1595,25 @@ test('reader adoption: exact synced preview stages one private species draft wit
   assert.equal((await pc.workspace.get('page-a')).draft.revision,localRevision);assert.equal(changePosts(pc),posts);
   await assert.rejects(pc.workspace.readerAdopt(adoptionInput(view,preview)),error=>error.code==='reader_preview_required');
   await assert.rejects(pc.workspace.readerPreview(readerInput(view)),error=>error.code==='pending_review');
+}));
+
+test('reader adoption: a bound desktop rubric choice preserves the source structure and the other rubric statuses',t=>scoped(t,async ctx=>{
+  const source=readerSource(ctx), prior=source.speciesObject;
+  const data=clone(prior.data);
+  data.editorialRubrics={appearance:{state:'active',text:'Direkt gepflegter Bestandstext'},habitat:{state:'missing',text:'Redaktioneller Hinweis'}};
+  const base=ctx.store.submitChange(ctx.a.token,{kind:'species',id:prior.id,baseRevision:prior.revision,changeId:randomUUID(),data}).object;
+  const pc=await ctx.connect(),created=await pc.create();
+  const blocks=[{type:'paragraph',text:'Geprüfter Seitenabsatz'},{type:'bullet-list',items:['Geprüfter Listenpunkt']}];
+  const saved=await pc.save(created,document=>{document.sections.find(section=>section.id==='appearance').blocks=blocks;});
+  const view=await pc.sync(saved),preview=await pc.workspace.readerPreview(readerInput(view));
+  assert.equal(preview.rubricChoicesAvailable,true);
+  assert.deepEqual(preview.rubricComparisons.map(row=>[row.id,row.state,row.requiresChoice]),[['appearance','active',true],['habitat','missing',false]]);
+  const result=await pc.workspace.readerAdopt({...adoptionInput(view,preview),rubricChoices:{appearance:'use-page'}});
+  assert.equal(result.queued,true);
+  const staged=await pc.client.getObject('species',prior.id);
+  assert.deepEqual(staged.data.editorial.sections.find(section=>section.id==='appearance').blocks,blocks);
+  assert.deepEqual(staged.data.editorialRubrics,{habitat:data.editorialRubrics.habitat});
+  assert.equal(ctx.store.getObject(ctx.a.token,'species',prior.id).revision,base.revision);
 }));
 
 test('reader adoption: pending local frames, stale display CAS and unconfirmed core successors stop before any client preview',t=>scoped(t,async ctx=>{

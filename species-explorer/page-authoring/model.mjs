@@ -1,8 +1,10 @@
-import { sanitizeAssetName } from "../species-model.mjs";
+import { normalizeScientificName, sanitizeAssetName } from "../species-model.mjs";
 import { fields, text, identifier, slug, digest, sourceBinding, unique, fingerprint, check, clone } from "./contract.mjs";
-import { getPageTemplate } from "./templates.mjs";
+import { CURRENT_PAGE_TEMPLATE_ID, getPageTemplate } from "./templates.mjs";
+import { speciesRubricId } from "../shared-project/species-rubrics.mjs";
 
 export const NORMAL_ASSET_FILES = { portrait: "portrait.webp", map: "map.jpg", sound: "sound.mp3", credits: "credits.json", spectrogram: "spectrogram.webp" };
+export const pageAuthoringTargetPath = document => `${document.parentPath}/${document.species?.publicSlug ?? document.slug}`;
 export function normalizeBlocks(input) {
   check(Array.isArray(input) && input.length <= 300, "invalid_blocks", "Eine begrenzte Textgliederung ist erforderlich.");
   return input.map(block => {
@@ -20,14 +22,22 @@ export function normalizeBlocks(input) {
 }
 export function hasContent(blocks) { return blocks.some(block => block.text?.trim() || block.items?.some(value => value.trim())); }
 export function emptySectionHash(section) { return fingerprint({ id: section.id, title: section.title, kind: section.kind, blocks: section.blocks }); }
-export function initialDocument({ templateId, species, parentPath, title = species.commonName || species.scientificName }) {
+export function currentPageSectionId(section) {
+  return section.id === "reproduction" && speciesRubricId(section.title) === "breeding" ? "breeding" : section.id;
+}
+export function initialDocument({ templateId, species, parentPath, title = species.commonName || species.scientificName, sectionContent = new Map() }) {
   const template = getPageTemplate(templateId);
   return normalizeDocument({ templateId, slug: species.slug, parentPath, title, introduction: [], sources: [],
-    sections: template.sections.map(section => ({ id: section.id, title: section.title, requested: section.kind === "editorial", blocks: [], sources: [] })),
+    sections: template.sections.map(section => {
+      const editorial = section.kind === "editorial";
+      const content = editorial ? sectionContent.get(section.id) : undefined;
+      return { id: section.id, title: section.title, requested: editorial && (Boolean(content) || !template.omitEmptyEditorialSections),
+        blocks: content?.blocks ?? [], sources: content?.sources ?? [] };
+    }),
     images: [], galleryRequested: true }, { species, previous: null });
 }
 export function normalizeSpeciesSnapshot(input, projectId, wantedSlug) {
-  fields(input, ["slug", "scientificName", "commonName", "assetName", "taxonomy", "general", "status", "revision", "dataSha256", "runtimeReady", "normalAssets"]);
+  fields(input, ["slug", "scientificName", "commonName", "assetName", "taxonomy", "general", "status", "revision", "dataSha256", "runtimeReady", "normalAssets", "publicSlug"]);
   check(input.slug === wantedSlug, "species_changed", "Die Artzuordnung stimmt nicht mit der gewählten Art überein.", 409);
   check(Array.isArray(input.taxonomy) && input.taxonomy.length <= 30 && Array.isArray(input.general) && input.general.length <= 40, "invalid_species", "Die Artgrunddaten sind unvollständig.");
   const normalAssets = {};
@@ -47,6 +57,11 @@ export function normalizeSpeciesSnapshot(input, projectId, wantedSlug) {
   check(typeof assetName === 'string' && assetName.length > 0 && assetName.length <= 512 && assetName === assetName.trim()
     && !['.', '..'].includes(assetName) && !/[\\/:*?"<>|\x00-\x1f\x7f]/.test(assetName) && !/[. ]$/.test(assetName)
     && !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(assetName), 'invalid_asset_name', 'Die gebundene Artablage benötigt einen sicheren einzelnen Ordnernamen.');
+  if (input.publicSlug !== undefined) {
+    check(value.runtimeReady && input.publicSlug !== value.slug && input.publicSlug === normalizeScientificName(value.scientificName).slug,
+      "invalid_public_slug", "Die öffentliche Artadresse passt nicht zur geprüften wissenschaftlichen Namenskorrektur.");
+    value.publicSlug = slug(input.publicSlug);
+  }
   return { ...value, assetName };
 }
 export function normalizeAssetMetadata(input, projectId) {
@@ -57,8 +72,54 @@ export function normalizeAssetMetadata(input, projectId) {
   return { id: identifier(input.id), projectId: identifier(input.projectId), sha256: digest(input.sha256), bytes: input.bytes,
     mimeType: input.mimeType, attribution: text(input.attribution ?? "", 8000, true) };
 }
+export const OVERVIEW_TEXT_LIMIT = 1500;
+export const HERO_FOCUS_TOLERANCE = 0.005;
+
+function normalizePresentation(input, images) {
+  if (input === undefined) return null;
+  fields(input, ["hero", "overview"]);
+  function placement(value, overview) {
+    if (value == null) return null;
+    fields(value, ["imageId", "x", "y", ...(overview ? ["text"] : [])]);
+    const imageId = identifier(value.imageId);
+    check(images.some(image => image.id === imageId), "presentation_image_missing",
+      "Titelbild und Übersichtsbild müssen aus den gespeicherten Fotos dieser Artseite gewählt werden.");
+    check([value.x, value.y].every(point => Number.isFinite(point) && point >= 0 && point <= 1),
+      "presentation_focus_invalid", "Der Bildmittelpunkt muss innerhalb des Fotos liegen.");
+    return { imageId, x: value.x, y: value.y, ...(overview ? { text: text(value.text, OVERVIEW_TEXT_LIMIT, true) } : {}) };
+  }
+  const hero = placement(input.hero, false);
+  const overview = placement(input.overview, true);
+  return hero || overview ? { hero, overview } : null;
+}
+
+export function bindPagePresentation(document) {
+  if (!document.presentation) return null;
+  function bind(placement) {
+    if (!placement) return null;
+    const image = document.images.find(image => image.id === placement.imageId);
+    const { id: assetId, sha256, bytes, mimeType } = image.asset;
+    return { ...placement, assetId, sha256, bytes, mimeType };
+  }
+  const overview = bind(document.presentation.overview);
+  return { hero: bind(document.presentation.hero),
+    overview: overview && { ...overview, title: document.species.commonName || document.species.scientificName } };
+}
+
+export function pageOverviewMarker(structure) {
+  const overview = structure.presentation?.overview;
+  if (!overview) return null;
+  const gallery = structure.slots.find(slot => slot.type === "gallery");
+  const imageIndex = gallery?.items.findIndex(image => image.id === overview.imageId);
+  const region = structure.path.slice(0, structure.path.lastIndexOf("/"));
+  check(Number.isInteger(imageIndex) && imageIndex >= 0 && overview.text.trim(), "overview_incomplete",
+    "Zur Regionskachel fehlen das Bild oder der Kurztext.");
+  return { region, path: structure.path, title: overview.title.replace(/\r\n?/g, "\n"),
+    imageIndex, x: overview.x, y: overview.y, text: overview.text.replace(/\r\n?/g, "\n") };
+}
+
 export function normalizeDocument(input, { species, previous }) {
-  fields(input, ["templateId", "slug", "parentPath", "title", "introduction", "sections", "images", "sources", "galleryRequested"]);
+  fields(input, ["templateId", "slug", "parentPath", "title", "introduction", "sections", "images", "sources", "galleryRequested", "presentation"]);
   const template = getPageTemplate(input.templateId);
   check(input.slug === species.slug, "species_changed", "Ein Entwurf bleibt an seine konkrete Art gebunden.", 409);
   check(typeof input.parentPath === "string" && /^\/wildlife\/[a-z0-9]+(?:-[a-z0-9]+)*$/.test(input.parentPath), "invalid_parent", "Der bestehende Wildlife-Zielbereich ist erforderlich.");
@@ -82,19 +143,39 @@ export function normalizeDocument(input, { species, previous }) {
     check(!image.decorative || image.alt === "", "decorative_text", "Ein bewusst dekoratives Bild hat keinen zusätzlichen Alternativtext."); return image;
   });
   unique(images.map(value => value.id));
+  const presentation = normalizePresentation(input.presentation, images);
+  const migrating = previous && template.id === CURRENT_PAGE_TEMPLATE_ID && previous.templateId !== template.id;
+  const oldSections = new Map(previous?.sections.map(section => [migrating ? currentPageSectionId(section) : section.id, section]));
   const emptyConfirmations = {};
   for (const section of sections) {
-    const prior = previous?.emptyConfirmations?.[section.id];
-    if (!hasContent(section.blocks) && prior?.sectionHash === emptySectionHash(section)) emptyConfirmations[section.id] = clone(prior);
+    const oldSection = oldSections.get(section.id);
+    const prior = previous?.emptyConfirmations?.[oldSection?.id];
+    if (prior && !hasContent(section.blocks) && prior.sectionHash === emptySectionHash(oldSection)
+      && emptySectionHash({ ...oldSection, id: section.id }) === emptySectionHash(section)) {
+      emptyConfirmations[section.id] = { ...clone(prior), sectionHash: emptySectionHash(section) };
+    }
   }
   const result = { schemaVersion: 1, templateId: template.id, templateHash: template.templateHash, slug: species.slug,
     parentPath: input.parentPath, title: text(input.title, 300), introduction: normalizeBlocks(input.introduction),
-    sections, images, galleryRequested: input.galleryRequested, sources: input.sources.map(sourceBinding), emptyConfirmations, species: clone(species) };
+    sections, images, galleryRequested: input.galleryRequested, sources: input.sources.map(sourceBinding), emptyConfirmations, species: clone(species),
+    ...(presentation && { presentation }) };
   check(Buffer.byteLength(JSON.stringify(result)) <= 2 * 1024 * 1024, "document_too_large", "Der Seitenentwurf überschreitet die vorgesehene Größe."); return result;
 }
 export function editableDocument(document) {
   return { templateId: document.templateId, slug: document.slug, parentPath: document.parentPath, title: document.title,
     introduction: clone(document.introduction), sections: document.sections.map(({ id, title, requested, blocks, sources }) => ({ id, title, requested, blocks: clone(blocks), sources: clone(sources) })),
     images: document.images.map(({ id, assetId, alt, caption, decorative }) => ({ id, assetId, alt, caption, decorative })),
-    sources: clone(document.sources), galleryRequested: document.galleryRequested };
+    sources: clone(document.sources), galleryRequested: document.galleryRequested,
+    ...(document.presentation && { presentation: clone(document.presentation) }) };
+}
+
+export function upgradePageTemplate(document) {
+  const editable = editableDocument(document);
+  if (editable.templateId === CURRENT_PAGE_TEMPLATE_ID) return editable;
+  const previous = new Map(editable.sections.map(section => [currentPageSectionId(section), section]));
+  const template = getPageTemplate(CURRENT_PAGE_TEMPLATE_ID);
+  return { ...editable, templateId: template.id, sections: template.sections.map(({ id, title }) => {
+    const section = previous.get(id);
+    return section ? { ...section, id } : { id, title, requested: false, blocks: [], sources: [] };
+  }) };
 }

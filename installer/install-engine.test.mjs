@@ -7,10 +7,39 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { assertTestTempPath, tmpdir } from "../scripts/test-temp.mjs";
 import { installPackage, PRODUCT_ID, safeRelative } from "./install-engine.mjs";
-import { packageKind, sourceAllowed, packageIdentity, stageFfmpeg, stageFfmpegCompanion } from "./build.mjs";
+import { packageKind, sourceAllowed, packageIdentity, stageFfmpeg, stageFfmpegCompanion, stageWindowsUpdatePolicy } from "./build.mjs";
 import { collectMingitSources } from "./mingit-sources.mjs";
+import { probeInstalledLightroomPair } from "./lightroom-package-probe.mjs";
+import { readInstalledWindowsUpdatePolicy, WINDOWS_UPDATE_POLICY_PATH } from "../species-explorer/desktop/windows-update-policy.mjs";
 
 const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
+const updateFixtureKey = crypto.generateKeyPairSync("ed25519").publicKey.export({ format: "pem", type: "spki" });
+const updatePolicy = installedSequence => JSON.stringify({ schemaVersion: 1, productId: PRODUCT_ID, platform: "win32-x64", channel: "stable",
+  installedSequence, manifestUrl: "https://updates.example.invalid/release.json", signatureUrl: "https://updates.example.invalid/release.sig",
+  allowedPackageOrigin: "https://updates.example.invalid", publicKeyPem: updateFixtureKey });
+
+test("Das Windows-Setup öffnet den installierten Explorer nur auf Wunsch nach erfolgreicher Einrichtung", async () => {
+  const source = await fs.readFile(new URL("./Setup.cs", import.meta.url), "utf8");
+  assert.match(source, /new CheckBox \{ Text = "Arten-Explorer anschließend öffnen",[^}]*Checked = openAfterUpdate/);
+  assert.match(source, /openExplorer = false;[\s\S]*if \(args\.Length == 0\) return null/);
+  assert.match(source, /openExplorer = args\.Length == 7/);
+  assert.match(source, /form\.Controls\.AddRange\([^\n]*\bopenExplorer\b/);
+
+  const worker = source.match(/await Task\.Run\(\(\) => \{([\s\S]*?)\r?\n\s*\}\);/);
+  assert.ok(worker, "Installationsschritte werden abgewartet");
+  assert.match(source.slice(0, worker.index), /openRequested = updateTarget != null \? openAfterUpdate : openExplorer\.Checked/);
+  assert.match(worker[1], /Run\(node,[\s\S]*\bRun\(powershell, integrationCommand \+ "Install" \+ integrationTarget\)/);
+  assert.doesNotMatch(worker[1], /OpenInstalledExplorer/);
+  const completed = source.slice(worker.index + worker[0].length);
+  assert.match(completed, /updating\s*\? "Arten-Explorer wurde erfolgreich aktualisiert\."\s*: "Arten-Explorer wurde erfolgreich installiert\."/);
+  assert.match(completed, /if \(openRequested\) \{[\s\S]*closeAfterStart = await OpenInstalledExplorer\(basis, stage\)[\s\S]*if \(!closeAfterStart\)[^\n]+Startmenü/);
+  assert.match(completed, /finally \{\s*try \{ if \(Directory.Exists\(stage\)\) Directory.Delete\(stage, true\)[\s\S]*installing = false;[\s\S]*if \(closeAfterStart\) form.Close\(\)/);
+
+  const starter = source.match(/static async Task<bool> OpenInstalledExplorer\(string basis, string stage\) \{([\s\S]*?)\[STAThread\]/);
+  assert.ok(starter);
+  assert.match(starter[1], /Path\.Combine\(basis, "program", "Arten-Explorer\.exe"\)/);
+  assert.match(starter[1], /new ProcessStartInfo\(launcher\)\s*\{\s*UseShellExecute = false,\s*WorkingDirectory = Path\.Combine\(basis, "workspace"\)/);
+});
 
 test("Prüfpaketkennung unterscheidet Arbeitsstände und bindet Installer sowie Compiler bei gleichem Git-Ausgangspunkt", () => {
   const input = { revision: "a".repeat(40), preview: true, compilerSha256: sha("compiler"),
@@ -23,19 +52,28 @@ test("Prüfpaketkennung unterscheidet Arbeitsstände und bindet Installer sowie 
     { installerSourceBindings: [{ ...input.installerSourceBindings[0], sha256: sha("changed builder") }] }, { compilerSha256: sha("changed compiler") }])
     assert.notEqual(packageIdentity({ ...input, ...change }).packageId, first.packageId);
   assert.equal(packageIdentity({ ...input, preview: false }).packageId, `0.1.0-${"a".repeat(12)}`);
+  const firstReleasePolicy = { installedSequence: 4, sha256: sha(updatePolicy(4)) };
+  const secondReleasePolicy = { installedSequence: 5, sha256: sha(updatePolicy(5)) };
+  const release = packageIdentity({ ...input, preview: false, updatePolicy: firstReleasePolicy });
+  assert.match(release.packageId, /-u4-[a-f0-9]{16}$/);
+  const integrated = packageIdentity({ ...input, preview: false, updatePolicy: firstReleasePolicy, programRevision: "b".repeat(40) });
+  assert.match(integrated.packageId, /^0\.1\.0-a{12}-u4-[a-f0-9]{16}$/);
+  assert.notEqual(integrated.sourceSnapshotSha256, release.sourceSnapshotSha256);
+  assert.notEqual(packageIdentity({ ...input, preview: false, updatePolicy: secondReleasePolicy }).packageId, release.packageId);
+  assert.throws(() => packageIdentity({ ...input, updatePolicy: firstReleasePolicy }), /Paketkennung/);
   assert.throws(() => packageIdentity({ ...input, sourceBindings: [...input.sourceBindings, input.sourceBindings[0]] }));
 });
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(tmpdir(), "setup-"));
-  t.after(() => fs.rm(assertTestTempPath(root), { recursive: true, force: true }));
+  t.after(() => fs.rm(assertTestTempPath(root), { recursive: true, force: true, maxRetries: 4, retryDelay: 100 }));
   return { root, base: path.join(root, "Felix und Jörg", "Arten Explorer"),
-    async package(id = "v1", overrides = {}) {
+    async package(id = "v1", overrides = {}, { revision = id, preview = true } = {}) {
       const packageRoot = path.join(root, `payload-${id}`);
       const files = { "program/Arten-Explorer.exe": `launcher-${id}`, "program/install-engine.mjs": `engine-${id}`,
         "workspace/species-explorer/server.mjs": `server-${id}`, "workspace/runtime/node/node.exe": `node-${id}`,
         "workspace/species_list.json": `["species-${id}"]\n`, "workspace/species-assets/a/map.svg": `<svg>${id}</svg>`,
         "workspace/.git/HEAD": "ref: refs/heads/main\n", ...overrides };
-      const manifest = { schemaVersion: 1, productId: PRODUCT_ID, packageId: id, revision: id, preview: true, files: [] };
+      const manifest = { schemaVersion: 1, productId: PRODUCT_ID, packageId: id, revision, preview, files: [] };
       for (const [relative, contents] of Object.entries(files)) {
         const filename = path.join(packageRoot, relative);
         await fs.mkdir(path.dirname(filename), { recursive: true });
@@ -47,6 +85,230 @@ async function fixture(t) {
     },
   };
 }
+
+test("Paketbau übernimmt die Windows-Update-Richtlinie nur ausdrücklich ins stabile Paket", async t => {
+  const f = await fixture(t), payload = await f.package();
+  const filename = path.join(f.root, "Richtlinie mit Leerzeichen.json");
+  await fs.writeFile(filename, `${updatePolicy(4)}\r\n`);
+  assert.equal(await stageWindowsUpdatePolicy({ payload, preview: false }), null);
+  const policy = path.join(payload, WINDOWS_UPDATE_POLICY_PATH);
+  await assert.rejects(stageWindowsUpdatePolicy({ filename, payload, preview: true }), /reguläres Paket/);
+  await assert.rejects(stageWindowsUpdatePolicy({ filename: "relative.json", payload, preview: false }), /absoluten Pfad/);
+  await assert.rejects(fs.access(policy), { code: "ENOENT" });
+  assert.deepEqual(await stageWindowsUpdatePolicy({ filename, payload, preview: false }), {
+    installedSequence: 4, sha256: sha(`${updatePolicy(4)}\n`),
+  });
+  assert.equal(await fs.readFile(policy, "utf8"), `${updatePolicy(4)}\n`);
+  await assert.rejects(stageWindowsUpdatePolicy({ filename, payload, preview: false }), { code: "EEXIST" });
+});
+
+test("vorbereitete Aktualisierung akzeptiert ausschließlich die gebundene neuere Windows-Ausgabe", async t => {
+  const f = await fixture(t);
+  const stable = (id, sequence) => f.package(id, { [WINDOWS_UPDATE_POLICY_PATH]: updatePolicy(sequence) }, { preview: false });
+  const initial = await stable("initial", 4);
+  const newer = await stable("newer", 6);
+  const older = await stable("older", 3);
+  const preview = await f.package("preview", { [WINDOWS_UPDATE_POLICY_PATH]: updatePolicy(7) });
+  const stock = await f.package("stock");
+  await installPackage({ packageRoot: initial, base: f.base, testMode: true });
+  const receipt = path.join(f.base, "installation.json");
+  const pathPolicy = path.join(f.base, WINDOWS_UPDATE_POLICY_PATH);
+  const initialReceipt = JSON.parse(await fs.readFile(receipt, "utf8"));
+  const options = (packageRoot, expectedReleaseSequence, expectedInstallationSha256) => ({ packageRoot, base: f.base, testMode: true,
+    expectedReleaseSequence, expectedInstallationSha256 });
+  const unregistered = Buffer.from(JSON.stringify(initialReceipt));
+  await fs.writeFile(receipt, unregistered);
+  await assert.rejects(installPackage(options(newer, 6, sha(unregistered))), /bestätigten neueren/);
+  const registered = Buffer.from(JSON.stringify({ ...initialReceipt, nativeRegistration: "registered-current-user" }));
+  await fs.writeFile(receipt, registered);
+  const before = sha(registered);
+  assert.equal((await readInstalledWindowsUpdatePolicy({ installRoot: f.base })).installedSequence, 4);
+  for (const number of [0, -1, "6", Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(installPackage(options(newer, number, before)), /Versionsbindung/);
+  }
+  await assert.rejects(installPackage(options(newer, 6)), /Versionsbindung/);
+  await assert.rejects(installPackage(options(newer, null, before)), /Ausgabenummer/);
+  await assert.rejects(installPackage(options(newer, 7, before)), /bestätigten neueren/);
+  await assert.rejects(installPackage(options(older, 3, before)), /bestätigten neueren/);
+  await assert.rejects(installPackage(options(initial, 4, before)), /bestätigten neueren/);
+  await assert.rejects(installPackage(options(preview, 7, before)), /reguläre Installationspaket/);
+  await assert.rejects(installPackage(options(stock, 6, before)), /bestätigten neueren/);
+  assert.deepEqual(await fs.readFile(receipt), registered);
+  await fs.writeFile(pathPolicy, updatePolicy(1));
+  await assert.rejects(installPackage(options(newer, 6, before)), /Installationsnachweis/);
+  await fs.writeFile(pathPolicy, updatePolicy(4));
+  await installPackage(options(newer, 6, before));
+  assert.equal(await fs.readFile(pathPolicy, "utf8"), updatePolicy(6));
+  const updated = JSON.parse(await fs.readFile(receipt, "utf8"));
+  assert.equal(updated.files.find(entry => entry.path === WINDOWS_UPDATE_POLICY_PATH).sha256, sha(updatePolicy(6)));
+});
+
+test("entpackter Installationsmotor lädt den gebundenen Windows-Richtlinienleser aus seinem eigenen Workspace", async t => {
+  const f = await fixture(t);
+  const [engine, decoder, updatePaths] = await Promise.all([
+    fs.readFile(new URL("./install-engine.mjs", import.meta.url), "utf8"),
+    fs.readFile(new URL("../species-explorer/desktop/windows-update-policy.mjs", import.meta.url), "utf8"),
+    fs.readFile(new URL("../species-explorer/shared-project/windows-update-paths.mjs", import.meta.url), "utf8"),
+  ]);
+  const packageRoot = await f.package("bundled-policy", { "program/install-engine.mjs": engine,
+    "workspace/species-explorer/desktop/windows-update-policy.mjs": decoder,
+    "workspace/species-explorer/shared-project/windows-update-paths.mjs": updatePaths,
+    [WINDOWS_UPDATE_POLICY_PATH]: updatePolicy(6) }, { preview: false });
+  const optionsFile = path.join(f.root, "fixture-options.json");
+  await fs.writeFile(optionsFile, JSON.stringify({ packageRoot, base: f.base, testMode: true }));
+  const output = execFileSync(process.execPath, [path.join(packageRoot, "program/install-engine.mjs"), optionsFile], { encoding: "utf8", windowsHide: true });
+  assert.equal(JSON.parse(output).packageId, "bundled-policy");
+  const installed = JSON.parse(await fs.readFile(path.join(f.base, "installation.json"), "utf8"));
+  assert.equal(installed.files.find(entry => entry.path === WINDOWS_UPDATE_POLICY_PATH).sha256, sha(updatePolicy(6)));
+});
+
+const installedRevision = "a".repeat(40);
+const configFile = "workspace/.git/config";
+const mainRef = "workspace/.git/refs/heads/main";
+const originalGitConfig = '[core]\n\trepositoryformatversion = 0\n\tbare = false\n'
+  + '[remote "origin"]\n\turl = https://github.com/felixkfm90/iucn-species-data.git\n'
+  + '\tfetch = +refs/heads/*:refs/remotes/origin/*\n';
+const trackingGitConfig = originalGitConfig + '[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n';
+const publicCatalogDir = "workspace/mobile/catalog";
+const publicCatalogManifest = publicCatalogDir + "/manifest.json";
+const catalogPayload = '{"schemaVersion":1,"species":[{"id":"fixture-species"}]}\n';
+const catalogDigest = sha(catalogPayload);
+const publicCatalogPayload = publicCatalogDir + "/" + catalogDigest + ".json";
+const catalogPair = {
+  [publicCatalogManifest]: JSON.stringify({ schemaVersion: 1, kind: "fn-public-catalog", catalogSha256: catalogDigest,
+    catalogBytes: Buffer.byteLength(catalogPayload) }),
+  [publicCatalogPayload]: catalogPayload,
+};
+
+async function publicationFixture(t) {
+  const f = await fixture(t);
+  const previous = await f.package("legacy", { [configFile]: originalGitConfig, [mainRef]: installedRevision + "\n" },
+    { revision: installedRevision });
+  const current = await f.package("tracked", { [configFile]: trackingGitConfig, [mainRef]: installedRevision + "\n", ...catalogPair },
+    { revision: installedRevision });
+  await installPackage({ packageRoot: previous, base: f.base, testMode: true });
+  return { ...f, previous, current, at: relative => path.join(f.base, relative) };
+}
+
+test("Update ergänzt Git-Tracking und beide fehlenden Katalogdateien einer unveränderten alten Installation", async (t) => {
+  const f = await publicationFixture(t);
+  await fs.mkdir(f.at(publicCatalogDir), { recursive: true });
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true });
+  assert.equal(await fs.readFile(f.at(configFile), "utf8"), trackingGitConfig);
+  assert.equal(await fs.readFile(f.at(mainRef), "utf8"), installedRevision + "\n");
+  for (const [relative, contents] of Object.entries(catalogPair)) assert.equal(await fs.readFile(f.at(relative), "utf8"), contents);
+  const state = JSON.parse(await fs.readFile(f.at("installation.json"), "utf8"));
+  for (const relative of [configFile, ...Object.keys(catalogPair)]) {
+    assert.equal(state.files.find(entry => entry.path === relative)?.kind, "seed");
+  }
+});
+
+test("Eigene Git-Einstellungen und ein bereits angefangener Katalog bleiben beim Update erhalten", async (t) => {
+  const f = await publicationFixture(t);
+  const ownConfig = originalGitConfig + "[user]\n\tname = Eigener Name\n";
+  await fs.writeFile(f.at(configFile), ownConfig);
+  await fs.mkdir(f.at(publicCatalogDir), { recursive: true });
+  await fs.writeFile(f.at(publicCatalogManifest), "eigene Fassung");
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true });
+  assert.equal(await fs.readFile(f.at(configFile), "utf8"), ownConfig);
+  assert.equal(await fs.readFile(f.at(publicCatalogManifest), "utf8"), "eigene Fassung");
+  await assert.rejects(fs.access(f.at(publicCatalogPayload)), { code: "ENOENT" });
+});
+
+test("Update lässt Ausgangsdateien bei einer anderen tatsächlichen oder verpackten Git-Revision unverändert", async (t) => {
+  const different = "b".repeat(40);
+  for (const variant of ["local-main", "package-main", "detached-head"]) {
+    await t.test(variant, async (t) => {
+      const f = await publicationFixture(t);
+      let current = f.current;
+      if (variant === "local-main") await fs.writeFile(f.at(mainRef), different + "\n");
+      if (variant === "detached-head") await fs.writeFile(f.at("workspace/.git/HEAD"), installedRevision + "\n");
+      if (variant === "package-main") {
+        current = await f.package("other-revision", { [configFile]: trackingGitConfig, [mainRef]: different + "\n", ...catalogPair },
+          { revision: different });
+      }
+      await installPackage({ packageRoot: current, base: f.base, testMode: true });
+      assert.equal(await fs.readFile(f.at(configFile), "utf8"), originalGitConfig);
+      await assert.rejects(fs.access(f.at(publicCatalogDir)), { code: "ENOENT" });
+    });
+  }
+});
+
+test("Ein ungewöhnlicher origin wird auch aus unveränderten früheren Paketbytes nicht auf main umgestellt", async (t) => {
+  const f = await fixture(t);
+  const otherOrigin = originalGitConfig.replace("https://github.com/felixkfm90/iucn-species-data.git", "https://example.invalid/other");
+  const previous = await f.package("other-origin", { [configFile]: otherOrigin, [mainRef]: installedRevision + "\n" },
+    { revision: installedRevision });
+  const current = await f.package("other-tracking",
+    { [configFile]: trackingGitConfig.replace(originalGitConfig, otherOrigin), [mainRef]: installedRevision + "\n" },
+    { revision: installedRevision });
+  await installPackage({ packageRoot: previous, base: f.base, testMode: true });
+  await installPackage({ packageRoot: current, base: f.base, testMode: true });
+  assert.equal(await fs.readFile(path.join(f.base, configFile), "utf8"), otherOrigin);
+});
+
+test("Wiederholte Reparatur und spätere Updates holen eine gelöschte Katalogfassung nicht zurück", async (t) => {
+  const f = await publicationFixture(t);
+  await installPackage({ packageRoot: f.previous, base: f.base, testMode: true, operation: "repair" });
+  assert.equal(await fs.readFile(f.at(configFile), "utf8"), originalGitConfig);
+  await assert.rejects(fs.access(f.at(publicCatalogDir)), { code: "ENOENT" });
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true });
+  for (const relative of Object.keys(catalogPair)) await fs.unlink(f.at(relative));
+  await fs.unlink(f.at(configFile));
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true, operation: "repair" });
+  const withoutCatalog = await f.package("without-catalog", { [configFile]: trackingGitConfig, [mainRef]: installedRevision + "\n" },
+    { revision: installedRevision });
+  await installPackage({ packageRoot: withoutCatalog, base: f.base, testMode: true });
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true });
+  assert.deepEqual(await fs.readdir(f.at(publicCatalogDir)), []);
+  await assert.rejects(fs.access(f.at(configFile)), { code: "ENOENT" });
+});
+
+test("Abbruch nimmt Git-Tracking und schon kopierte Katalogdateien gemeinsam zurück", async (t) => {
+  const f = await publicationFixture(t);
+  const originalState = await fs.readFile(f.at("installation.json"));
+  await assert.rejects(installPackage({ packageRoot: f.current, base: f.base, testMode: true, failAfterWrites: 2 }), /Kopierabbruch/);
+  assert.equal(await fs.readFile(f.at(configFile), "utf8"), originalGitConfig);
+  assert.deepEqual(await fs.readdir(f.at(publicCatalogDir)), []);
+  assert.deepEqual(await fs.readFile(f.at("installation.json")), originalState);
+  await installPackage({ packageRoot: f.current, base: f.base, testMode: true });
+  assert.equal(await fs.readFile(f.at(publicCatalogPayload), "utf8"), catalogPayload);
+});
+
+test("Eine neue Revision unmittelbar vor der Setup-Sperre stoppt die vorbereitete Migration", async (t) => {
+  const f = await publicationFixture(t), originalOpen = fs.open;
+  const changed = "b".repeat(40) + "\n";
+  t.mock.method(fs, "open", async (filename, ...args) => {
+    if (filename === f.at(".installer.lock") && args[0] === "wx") await fs.writeFile(f.at(mainRef), changed);
+    return originalOpen(filename, ...args);
+  });
+  await assert.rejects(installPackage({ packageRoot: f.current, base: f.base, testMode: true }), /während der Vorbereitung geändert/);
+  assert.equal(await fs.readFile(f.at(mainRef), "utf8"), changed);
+  assert.equal(await fs.readFile(f.at(configFile), "utf8"), originalGitConfig);
+  await assert.rejects(fs.access(f.at(publicCatalogDir)), { code: "ENOENT" });
+});
+
+test("Der Paketprüfer weist ein fehlendes oder falsch gebundenes Startkatalogpaar vor dem Kopieren ab", async (t) => {
+  const f = await fixture(t);
+  const incomplete = await f.package("incomplete", { [publicCatalogManifest]: catalogPair[publicCatalogManifest] });
+  const wrongDigest = await f.package("wrong-digest", { ...catalogPair, [publicCatalogPayload]: "andere Daten" });
+  for (const packageRoot of [incomplete, wrongDigest]) {
+    await assert.rejects(installPackage({ packageRoot, base: f.base, testMode: true }), /Startkatalog/);
+    await assert.rejects(fs.access(f.base), { code: "ENOENT" });
+  }
+});
+
+test("Lightroom-Paketprobe bindet Erstinstallation und Suche an dasselbe synthetische Taxonomiepaar", async (t) => {
+  const { base } = await fixture(t);
+  await fs.mkdir(base, { recursive: true });
+  const workspace = fileURLToPath(new URL("../", import.meta.url));
+  const found = await probeInstalledLightroomPair({ root: base, workspace, node: process.execPath,
+    run: (command, args, options) => execFileSync(command, args, { ...options, encoding: "utf8", windowsHide: true }) });
+  assert.match(found.publicationId, /^publication-/);
+  assert.match(found.packageId, /^lightroom-/);
+  assert.equal(found.scientificName, "Calidris alpina");
+  assert.equal(sourceAllowed("installer/lightroom-package-probe.mjs"), false);
+});
 
 test("FFmpeg-Paketierung prüft die tatsächlich kopierten Binär- und Quellbytes", async (t) => {
   const { root } = await fixture(t);
@@ -70,7 +332,7 @@ test("FFmpeg-Paketierung prüft die tatsächlich kopierten Binär- und Quellbyte
   await assert.rejects(stageFfmpeg(root, path.join(root, "changed"), pin), /sources\/source\.tar\.gz/);
 });
 
-test("FFmpeg-Quellbeilage bindet Setup, Laufzeitquellen und Signaturbytes", async (t) => {
+test("FFmpeg-Quellbeilage bindet ein versioniertes Update-Setup, Laufzeitquellen und Signaturbytes", async (t) => {
   const { root } = await fixture(t);
   const source = path.join(root, "evidence");
   await fs.mkdir(source);
@@ -86,7 +348,7 @@ test("FFmpeg-Quellbeilage bindet Setup, Laufzeitquellen und Signaturbytes", asyn
     await fs.writeFile(path.join(source, entry.source), entry.component);
     await fs.writeFile(path.join(source, `${entry.source}.sig`), `${entry.component} signature`);
   }
-  const revision = "a".repeat(40), packageId = `0.1.0-${revision.slice(0, 12)}`;
+  const revision = "a".repeat(40), packageId = `0.1.0-${revision.slice(0, 12)}-u7-${"b".repeat(16)}`;
   const reportPath = path.join(root, `${packageId}-build.json`);
   const setup = path.join(root, `Arten-Explorer-Setup-${packageId}-x64.exe`);
   const files = Object.entries(pin.files).map(([relative, [, sha256]]) => ({ path: `workspace/local-tools/ffmpeg/${relative}`, sha256 }));
@@ -160,9 +422,12 @@ test("Windows-Registrierung prüft fremde Einträge und Verknüpfungen vor jeder
   skip: process.platform !== "win32",
 }, async (t) => {
   const { root, base } = await fixture(t);
-  const integration = fileURLToPath(new URL("./windows-integration.ps1", import.meta.url));
+  const integration = path.join(root, "windows-integration.ps1");
+  const integrationSource = await fs.readFile(new URL("./windows-integration.ps1", import.meta.url), "utf8");
+  // Match the generated package encoding read by Windows PowerShell 5.1.
+  await fs.writeFile(integration, `\uFEFF${integrationSource}`);
   const probe = path.join(root, "registration-probe.ps1");
-  await fs.writeFile(probe, `param([string]$Integration, [string]$Target)
+  await fs.writeFile(probe, `\uFEFFparam([string]$Integration, [string]$Target)
 $ErrorActionPreference = 'Stop'
 $global:fnRegistrationProbeOwner = [IO.Path]::GetFullPath($Target)
 function Get-ItemProperty {
@@ -197,8 +462,8 @@ function New-ItemProperty { throw 'Unexpected registry write.' }
 function Remove-Item { throw 'Unexpected removal.' }
 foreach ($global:fnRegistrationProbeCase in @('empty', 'owned', 'registry', 'shortcut', 'unreadable')) {
   $expected = switch ($global:fnRegistrationProbeCase) {
-    'registry' { 'anderer registrierter Arten-Explorer' }
-    'shortcut' { 'fremde Verknuepfung' }
+    'registry' { 'Arten-Explorer ist bereits in einem anderen Ordner installiert' }
+    'shortcut' { 'fremde Verknüpfung' }
     'unreadable' { 'Registry unavailable' }
   }
   try {
@@ -230,6 +495,45 @@ test("Update ersetzt Programme und erhält fachliche Dateien, private Daten, Ein
   assert.equal(result.packageId, "v2");
   assert.equal(await fs.readFile(path.join(f.base, "workspace/species-explorer/server.mjs"), "utf8"), "server-v2");
   for (const [relative, text] of Object.entries(originals)) assert.equal(await fs.readFile(path.join(f.base, relative), "utf8"), text);
+});
+
+test("Programmupdate erhält die Namenskorrekturen vorhandener Arbeitskopien", async t => {
+  const relative = "workspace/taxonomy-reference-corrections.json";
+  const corrections = germanName => `${JSON.stringify({ schemaVersion: 1, entries: [{ scientificName: "Calidris alpina", germanName }] })}\n`;
+  const original = corrections("Bisheriger Name"), bundled = corrections("Neuer Paketname"), edited = corrections("Eigene Namenswahl");
+  const f = await fixture(t), updated = await f.package("v2", { [relative]: bundled });
+  const legacy = await f.package("v1", { [relative]: original });
+  const legacyManifest = path.join(legacy, "manifest.json");
+  const manifest = JSON.parse(await fs.readFile(legacyManifest, "utf8"));
+  manifest.files.find(entry => entry.path === relative).kind = "program";
+  await fs.writeFile(legacyManifest, JSON.stringify(manifest));
+  const earlierWithoutFile = await f.package("without-corrections");
+
+  for (const [caseName, initial, local] of [
+    ["bearbeitete Datei aus älterem Setup", legacy, edited],
+    ["unveränderte Datei aus älterem Setup", legacy, original],
+    ["bewusst gelöschte Datei", legacy, null],
+    ["lokal ergänzte Datei ohne früheren Paketeintrag", earlierWithoutFile, edited],
+  ]) {
+    await t.test(caseName, async () => {
+      const base = path.join(f.base, caseName), filename = path.join(base, relative);
+      await installPackage({ packageRoot: initial, base, testMode: true });
+      if (local === null) await fs.unlink(filename);
+      else if (local !== original) await fs.writeFile(filename, local);
+      const result = await installPackage({ packageRoot: updated, base, testMode: true });
+      assert.equal(result.packageId, "v2");
+      assert.ok(result.preserved.includes(relative));
+      assert.equal(await fs.readFile(path.join(base, "workspace/species-explorer/server.mjs"), "utf8"), "server-v2");
+      if (local === null) await assert.rejects(fs.access(filename), { code: "ENOENT" });
+      else assert.equal(await fs.readFile(filename, "utf8"), local);
+      const receipt = JSON.parse(await fs.readFile(path.join(base, "installation.json"), "utf8"));
+      assert.equal(receipt.files.find(entry => entry.path === relative).kind, "seed");
+    });
+  }
+
+  const fresh = path.join(f.base, "Ersteinrichtung");
+  await installPackage({ packageRoot: updated, base: fresh, testMode: true });
+  assert.equal(await fs.readFile(path.join(fresh, relative), "utf8"), bundled);
 });
 
 test("veränderte Programmdatei stoppt ein Update vor dem ersten Kopieren", async (t) => {
@@ -329,6 +633,45 @@ test("Update entfernt nur unveränderte entfallene Programme und erhält abweich
   assert.ok(state.files.some((entry) => entry.path === "program/custom.exe"));
 });
 
+test("native Einrichtung lässt nur die eigene leere Sperrdatei im frischen Ziel zu", async t => {
+  const f = await fixture(t), packageRoot = await f.package(), gate = path.join(f.base, ".fn-explorer-installation-gate");
+  await fs.mkdir(f.base, { recursive: true });
+  await fs.writeFile(gate, "foreign contents");
+  const native = { packageRoot, base: f.base, testMode: true, nativeInstallationGate: true };
+  await assert.rejects(installPackage(native), /native Installationssperre/);
+  await fs.writeFile(gate, "");
+  await assert.rejects(installPackage({ ...native, nativeInstallationGate: false }), /bereits Dateien/);
+  const foreign = path.join(f.base, "private.txt");
+  await fs.writeFile(foreign, "retain");
+  await assert.rejects(installPackage(native), /bereits Dateien/);
+  assert.equal(await fs.readFile(foreign, "utf8"), "retain");
+  await fs.unlink(foreign);
+  assert.equal((await installPackage(native)).status, "installed");
+  assert.equal((await fs.lstat(gate)).size, 0);
+});
+
+test("gezielte Aktualisierung erfordert den vorher bestätigten installierten Stand", async (t) => {
+  const f = await fixture(t), v1 = await f.package(), v2 = await f.package("v2");
+  const receipt = path.join(f.base, "installation.json");
+  const update = (expectedInstallationSha256, operation = "install") => installPackage({
+    packageRoot: v2, base: f.base, operation, expectedInstallationSha256, testMode: true,
+  });
+  await assert.rejects(update("a".repeat(64)), /zuvor geprüfte Installation/);
+  await assert.rejects(fs.access(receipt), { code: "ENOENT" });
+  await installPackage({ packageRoot: v1, base: f.base, testMode: true });
+  const original = await fs.readFile(receipt);
+  const bound = crypto.createHash("sha256").update(original).digest("hex");
+  await assert.rejects(update(bound.toUpperCase()), /Ungültige Bindung/);
+  await assert.rejects(update(bound, "repair"), /Ungültige Bindung/);
+  await assert.rejects(update("a".repeat(64)), /zuvor geprüfte Installation/);
+  assert.deepEqual(await fs.readFile(receipt), original);
+  assert.equal((await update(bound)).status, "installed");
+  await assert.rejects(update(bound), /zuvor geprüfte Installation/);
+  await installPackage({ base: f.base, operation: "uninstall", testMode: true });
+  const removed = crypto.createHash("sha256").update(await fs.readFile(receipt)).digest("hex");
+  await assert.rejects(update(removed), /zuvor geprüfte Installation/);
+});
+
 test("gleich benanntes abweichendes Paket ist keine Reparatur desselben gebundenen Standes", async (t) => {
   const f = await fixture(t), packageRoot = await f.package();
   await installPackage({ packageRoot, base: f.base, testMode: true });
@@ -387,7 +730,20 @@ test("Pfadprüfung und Quellenauswahl schließen private, fremde und mehrdeutige
   for (const candidate of ["../outside", "workspace/../outside", "workspace/C:/file", "workspace/NUL.txt", "workspace/a.", "/root", "workspace/a\\b", "workspace/a//b"]) assert.throws(() => safeRelative(candidate));
   for (const candidate of ["data/a.mjs", "Daten/b.json", ".env", ".env.example", "storage-path.json", "species-explorer/local-settings.json", "species-explorer/logs/a.txt", "taxonomy-data/a.db", "installer/build/a.exe", "node_modules/electron/index.js"]) assert.equal(sourceAllowed(candidate), false, candidate);
   for (const candidate of ["species-explorer/server.mjs", "lightroom-plugin/FNWildlifeTaxonomy.lrplugin/Info.lua", "species_list.json", "docs/manual-map-overrides.md"]) assert.equal(sourceAllowed(candidate), true, candidate);
+  const catalog = ["mobile/catalog/manifest.json", `mobile/catalog/${"a".repeat(64)}.json`];
+  for (const candidate of [...catalog, "mobile/tool/stage-public-catalog.mjs", "mobile/tool/catalog-editorial.mjs", "species-public-aliases.json"]) {
+    assert.equal(sourceAllowed(candidate), true, candidate);
+  }
+  for (const candidate of ["mobile/assets/public-seed/catalog.json", "mobile/tool/arbitrary.mjs", "mobile/catalog/catalog.json", "mobile/catalog/20261121.json"]) {
+    assert.equal(sourceAllowed(candidate), false, candidate);
+  }
+  for (const candidate of [...catalog, "species-public-aliases.json"]) {
+    assert.equal(packageKind(`workspace/${candidate}`), "seed", candidate);
+  }
   assert.equal(packageKind("workspace/speciesData.json"), "seed");
+  assert.equal(packageKind("workspace/docs/project-status.md"), "seed");
+  assert.equal(sourceAllowed("scripts/project-status.mjs"), true);
   assert.equal(packageKind("workspace/species-assets/a/map.svg"), "seed");
+  assert.equal(packageKind("workspace/taxonomy-reference-corrections.json"), "seed");
   assert.equal(packageKind("workspace/runtime/node/node.exe"), "program");
 });

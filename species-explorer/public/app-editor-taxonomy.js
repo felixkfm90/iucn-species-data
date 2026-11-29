@@ -21,6 +21,8 @@
       loadData,
     } = dependencies;
     let previewToken = "";
+    const shared = species.source === "shared-project";
+    const api = `/api/${shared ? "shared-project/" : ""}species/${encodeURIComponent(species.id)}`;
 
     function setMessage(text = "", type = "") {
       if (!message) return;
@@ -79,7 +81,7 @@
       );
       try {
         const result = await fetchJson(
-          `/api/species/${encodeURIComponent(species.id)}/taxonomy/preview`,
+          shared ? `${api}/preview` : `${api}/taxonomy/preview`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -87,6 +89,7 @@
               fields: values(),
               reason: reasonInput?.value ?? "",
               restoreAutomatic,
+              ...(shared ? { mode: "taxonomy", sourceScope: species.sourceScope, expectedEditRevision: species.editRevision } : {}),
             }),
           },
         );
@@ -103,19 +106,25 @@
     saveButton?.addEventListener("click", async () => {
       if (!previewToken) return;
       setBusy(true);
-      setMessage("Taxonomieänderung wird lokal gespeichert …", "info");
+      setMessage(shared ? "Taxonomieänderung wird für den Abgleich vorgemerkt …" : "Taxonomieänderung wird lokal gespeichert …", "info");
       try {
         const result = await fetchJson(
-          `/api/species/${encodeURIComponent(species.id)}/taxonomy/save`,
+          shared ? `${api}/save` : `${api}/taxonomy/save`,
           {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ token: previewToken }),
+            body: JSON.stringify({ token: previewToken, ...(shared ? { mode: "taxonomy" } : {}) }),
           },
         );
-        state.notice = result.restoredAutomatic
-          ? `Automatische Taxonomie wurde wiederhergestellt. ${backupRetentionText(result.backupRetention)}`
-          : `Taxonomie wurde lokal gespeichert. ${backupRetentionText(result.backupRetention)} Veröffentlichung über „Änderungen übertragen“.`;
+        if (shared) {
+          state.notice = result.restoredAutomatic
+            ? "Automatische Taxonomie zur Wiederherstellung vorgemerkt. Bitte Änderungen abgleichen."
+            : "Taxonomieänderung vorgemerkt. Bitte Änderungen abgleichen.";
+        } else {
+          state.notice = result.restoredAutomatic
+            ? `Automatische Taxonomie wurde wiederhergestellt. ${backupRetentionText(result.backupRetention)}`
+            : `Taxonomie wurde lokal gespeichert. ${backupRetentionText(result.backupRetention)} Veröffentlichung über „Änderungen übertragen“.`;
+        }
         closeEditDialog();
         await loadData({ reload: true });
       } catch (error) {

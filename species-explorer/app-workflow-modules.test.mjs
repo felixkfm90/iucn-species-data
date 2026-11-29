@@ -12,6 +12,7 @@ const moduleDefinitions = [
   ],
   ["app-backup-workflow.js", "SpeciesExplorerBackupWorkflow", "createBackupWorkflowController"],
   ["app-new-species-workflow.js", "SpeciesExplorerNewSpeciesWorkflow", "createNewSpeciesWorkflowController"],
+  ["app-editor-rubrics.js", "SpeciesExplorerRubricsEditor", "setupRubricsEditor"],
   ["app-species-editor.js", "SpeciesExplorerSpeciesEditor", "createSpeciesEditorController"],
   ["app-editor-general.js", "SpeciesExplorerGeneralEditor", "createGeneralEditorController"],
   ["app-editor-taxonomy.js", "SpeciesExplorerTaxonomyEditor", "createTaxonomyEditorController"],
@@ -73,6 +74,7 @@ test("HTML lädt alle Fachmodule vor app.js in Abhängigkeitsreihenfolge", () =>
     "app-editor-portrait.js",
     "app-editor-general.js",
     "app-editor-taxonomy.js",
+    "app-editor-rubrics.js",
     "app-species-editor.js",
     "app-detail-view.js",
     "app-backup-workflow.js",
@@ -92,19 +94,154 @@ test("HTML lädt alle Fachmodule vor app.js in Abhängigkeitsreihenfolge", () =>
   }
 });
 
+function rubricsFixture({ previewGate = null, legacyOverview = false } = {}) {
+  const nodes = [];
+  const createElement = (tag) => {
+    const events = new Map(), children = [];
+    const node = { tag, children, value: "", dataset: {}, ownText: "", attributes: new Map(),
+      set textContent(value) { this.ownText = value; },
+      get textContent() { return this.ownText + children.map(child => child.textContent).join(""); },
+      append(...items) { children.push(...items); },
+      replaceChildren(...items) { children.splice(0, children.length, ...items); },
+      setAttribute(name, value) { this.attributes.set(name, value); },
+      addEventListener(name, listener) { events.set(name, listener); },
+      dispatch(name) { events.get(name)?.({ preventDefault() {} }); },
+    };
+    nodes.push(node); return node;
+  };
+  const host = createElement("div"), panel = createElement("section"), calls = [], reloads = [];
+  panel.querySelector = selector => selector === ".species-rubrics-inline" ? host : null;
+  panel.append(host);
+  panel.querySelectorAll = () => [];
+  const state = { editMode: true, workspace: "shared-project", workspaceEpoch: 0, selectedId: "fixture-art",
+    workspaceStatus: { sourceScope: "project-scope", permissions: { canEdit: true } } };
+  const row = (id, title, text = "") => ({ id, title, state: text ? "active" : "missing", text });
+  const species = { id: state.selectedId, germanName: "Testart", source: "shared-project", sourceScope: "project-scope",
+    editRevision: "1".repeat(64), canEdit: true, rubrics: [
+      row("appearance", "Aussehen", "Alter öffentlicher Text"), row("distribution", "Verbreitung"), row("habitat", "Lebensraum"),
+      row("migration", "Zugverhalten"), row("reproduction", "Fortpflanzung"), row("breeding", "Brut"),
+      row("development", "Entwicklung"), row("food", "Nahrung"), row("features", "Besonderheiten"), row("observation", "Beobachtungstipp"),
+    ] };
+  const context = vm.createContext({ document: { createElement } });
+  if (!legacyOverview) species.editorial = { rubrics: species.rubrics };
+  for (const file of ["app-editor-rubrics.js", "app-species-editor.js"]) new vm.Script(sources.get(file), { filename: file }).runInContext(context);
+  context.SpeciesExplorerSpeciesEditor.createSpeciesEditorController({ state, elements: { detailPanel: panel },
+    hasOpenDialog: () => false,
+    createMessageSetter: node => (message = "") => { node.textContent = message; },
+    loadData: async options => { reloads.push(options); },
+    fetchJson: async (path, options) => {
+      const payload = options ? JSON.parse(options.body) : null;
+      calls.push({ path, payload });
+      if (!payload) return structuredClone(species);
+      if (path.endsWith("/save")) return { mode: "rubrics", queued: true, externalPublication: "not-performed", species: structuredClone(species) };
+      await previewGate?.();
+      const changes = Object.entries(payload.values).map(([id, value]) => {
+        const old = species.rubrics.find(row => row.id === id), before = old.state === "active" ? old.text : null, after = value.state === "active" ? value.text : null;
+        return { key: id, field: old.title, before, after, beforeState: old.state, afterState: value.state,
+          publicationChange: before === after ? "unchanged" : before === null ? "added" : after === null ? "removed" : "updated" };
+      });
+      return { mode: "rubrics", source: "shared-project", species, token: "preview-token", changes, warnings: ["8 Rubriken fehlen"] };
+    } }).setupSpeciesEditor(species);
+  const button = text => nodes.find(node => node.tag === "button" && node.textContent === text);
+  const cards = () => nodes.filter(node => node.className === "rubric-card");
+  const rowControls = title => {
+    const card = cards().find(node => node.children[0].children[0].textContent === title);
+    return { toggle: card.children[0].children[2], status: card.children[0].children[1], text: card.children[2] };
+  };
+  return { host, cards, calls, reloads, state, button, rowControls,
+    preview: nodes.find(node => node.className === "rubric-preview") };
+}
+
+test("Fachrubriken lassen sich direkt am Text ändern, prüfen und ausdrücklich vormerken", async () => {
+  const fixture = rubricsFixture(), tick = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal(fixture.cards().length, 10);
+  const appearance = fixture.rowControls("Aussehen"), habitat = fixture.rowControls("Lebensraum");
+  assert.equal(appearance.status.dataset.rubricState, "active"); assert.equal(habitat.status.dataset.rubricState, "missing");
+  assert.equal(appearance.text.hidden, true); appearance.toggle.dispatch("click");
+  assert.equal(appearance.text.hidden, false); assert.equal(habitat.text.hidden, true);
+  appearance.status.value = "in-preparation"; appearance.status.dispatch("change");
+  appearance.text.value = "Privater Entwurf"; appearance.text.dispatch("input");
+  habitat.toggle.dispatch("click");
+  habitat.text.value = "Alter, baumreicher Wald"; habitat.text.dispatch("input");
+  habitat.status.value = "active"; habitat.status.dispatch("change");
+  assert.equal(appearance.text.value, "Privater Entwurf");
+  assert.equal(fixture.state.rubricDraft, true); assert.equal(fixture.calls.length, 0);
+  fixture.button("Vorschau prüfen").dispatch("click"); await tick();
+  assert.equal(fixture.calls.at(-1).path, "/api/shared-project/species/fixture-art/preview");
+  assert.deepEqual(fixture.calls.at(-1).payload.values, {
+    appearance: { state: "in-preparation", text: "Privater Entwurf" }, habitat: { state: "active", text: "Alter, baumreicher Wald" },
+  });
+  assert.match(fixture.preview.textContent, /Entfällt.*Alter öffentlicher Text/);
+  assert.match(fixture.preview.textContent, /Kommt hinzu.*Alter, baumreicher Wald/);
+  assert.match(fixture.preview.textContent, /Aktiv → In Vorbereitung/);
+  assert.match(fixture.preview.textContent, /8 Rubriken fehlen/);
+  assert.doesNotMatch(fixture.preview.textContent, /Privater Entwurf/);
+  const save = fixture.button("Änderungen vormerken");
+  assert.equal(save.disabled, false);
+  appearance.text.value = "Geänderter privater Entwurf"; appearance.text.dispatch("input");
+  assert.equal(save.disabled, true); save.dispatch("click");
+  assert.equal(fixture.calls.length, 1);
+  fixture.button("Vorschau prüfen").dispatch("click"); await tick(); save.dispatch("click"); await tick();
+  assert.deepEqual(fixture.calls.at(-1), { path: "/api/shared-project/species/fixture-art/save", payload: { mode: "rubrics", token: "preview-token" } });
+  assert.equal(fixture.reloads.length, 1); assert.equal(fixture.reloads[0].reload, true);
+  assert.equal(fixture.state.rubricDraft, false);
+  assert.match(fixture.state.notice, /lokal vorgemerkt/);
+});
+
+test("Fachrubriken-Vorschau mit fehlendem Aktivtext und verspätete Vorschau nach Projektwechsel sind keine Speicherfreigabe", async () => {
+  let resolvePreview;
+  const fixture = rubricsFixture({ previewGate: () => new Promise(resolve => { resolvePreview = resolve; }) });
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const appearance = fixture.rowControls("Aussehen"), review = fixture.button("Vorschau prüfen");
+  appearance.toggle.dispatch("click");
+  appearance.text.value = "  "; appearance.text.dispatch("input"); review.dispatch("click");
+  assert.equal(fixture.calls.length, 0);
+  appearance.text.value = "Guter Text"; appearance.text.dispatch("input"); review.dispatch("click");
+  assert.equal(fixture.calls.length, 1);
+  fixture.state.workspaceEpoch++;
+  resolvePreview(); await tick();
+  const save = fixture.button("Änderungen vormerken");
+  assert.equal(save.disabled, true);
+  assert.equal(fixture.preview.hidden, true);
+  save.dispatch("click");
+  assert.equal(fixture.calls.length, 1);
+});
+
+test("Direkte Rubriken werden auch aus der bisherigen Einzel-Art-Antwort derselben Fassung angezeigt", async () => {
+  const fixture = rubricsFixture({ legacyOverview: true });
+  assert.equal(fixture.cards().length, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(fixture.calls, [{ path: "/api/shared-project/species/fixture-art", payload: null }]);
+  assert.equal(fixture.cards().length, 10);
+  assert.equal(fixture.rowControls("Zugverhalten").status.dataset.rubricState, "missing");
+});
+
+test("Veraltete Textvorschau fordert eine aktualisierte Artfassung an und erhält die Eingabe", async () => {
+  const fixture = rubricsFixture({ previewGate: async () => { throw Object.assign(new Error("Artfassung geändert"), { code: "local_object_changed" }); } });
+  const { text, toggle } = fixture.rowControls("Aussehen");
+  toggle.dispatch("click"); text.value = "Noch zu übernehmender Text"; text.dispatch("input");
+  fixture.button("Vorschau prüfen").dispatch("click");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(text.value, "Noch zu übernehmender Text");
+  assert.equal(fixture.state.rubricDraft, false);
+  assert.equal(fixture.reloads.length, 1);
+});
+
 test("Datenbank-Aktionen zeigen Hauptaufgaben und bündeln alle Sonderwege einmalig unter Weitere Aktionen", () => {
   const chooser = htmlSource.slice(htmlSource.indexOf('id="pipeline-mode-choice"'), htmlSource.indexOf('class="edit-preview pipeline-preview"'));
   const split = chooser.indexOf('<details id="pipeline-more-actions"');
   assert.ok(split > 0);
   const main = chooser.slice(0, split), more = chooser.slice(split);
   assert.match(more, /^<details id="pipeline-more-actions" class="action-group database-more-actions">/);
-  assert.match(main, /Artdaten und Medien aktualisieren/);
-  for (const mode of ["all", "missing"]) assert.match(main, new RegExp(`data-pipeline-mode="${mode}"`));
+  assert.match(main, /Artdaten und Medien prüfen/);
+  for (const mode of ["all", "missing", "manual-maps", "nc-sounds"]) {
+    assert.match(main, new RegExp(`data-shared-pipeline-mode="${mode}"`));
+  }
+  assert.doesNotMatch(chooser, /data-pipeline-mode=|pipeline-local-species/);
   for (const action of ["pause-build", "resume-build", "update", "open"]) {
     assert.match(main, new RegExp(`data-taxonomy-database-action="${action}"`));
   }
   for (const [attribute, value] of [
-    ["data-pipeline-mode", "manual-maps"], ["data-pipeline-mode", "nc-sounds"], ["data-pipeline-mode", "cleanup"],
     ["data-taxonomy-database-action", "build-baseline"], ["data-taxonomy-database-action", "rollback"],
     ["data-taxonomy-database-action", "storage"], ["data-backup-action", "nas"], ["data-settings-action", "backup-path"],
   ]) {
@@ -118,7 +255,6 @@ test("Datenbank-Aktionen zeigen Hauptaufgaben und bündeln alle Sonderwege einma
   assert.match(main, /id="taxonomy-master-conflicts"[^>]*\bhidden\b/);
   assert.match(main, /id="taxonomy-maintenance-conflicts"[^>]*\bhidden\b/);
   assert.match(more, /data-taxonomy-database-action="build-baseline" hidden/);
-  assert.match(more, /<details class="action-group action-group-danger">/);
   assert.doesNotMatch(chooser, /id="shared-project-open"/);
   const settings = htmlSource.slice(htmlSource.indexOf('<dialog id="settings-dialog"'), htmlSource.indexOf('id="taxonomy-database-dialog"'));
   assert.match(settings, /id="shared-project-open" type="button"/);
@@ -142,7 +278,8 @@ test("Weitere Aktionen sind beim Wiederöffnen geschlossen; Navigation bleibt sc
   more.open = true;
   technical.open = true;
   dialog.querySelector = (selector) => selector === "#pipeline-more-actions" ? more
-    : selector === "#taxonomy-master-technical-details" ? technical : close;
+    : selector === "#taxonomy-master-technical-details" ? technical
+      : selector === "#shared-website-transfer-preview" ? null : close;
   dialog.querySelectorAll = () => [close];
   for (const name of ["pipelineButtons", "backupButtons", "settingsButtons", "taxonomyButtons"]) nodes.set(name, []);
   const modes = ["all", "missing", "manual-maps", "nc-sounds", "cleanup"];
@@ -215,6 +352,166 @@ test("Weitere Aktionen sind beim Wiederöffnen geschlossen; Navigation bleibt sc
   await state.openPipelineActions({ section: "transfer" });
   assert.equal(dialog.open, false);
   assert.equal(calls.length, requestCount);
+});
+
+function sharedDatabaseActionsFixture({
+  pendingChanges = { hasPendingChanges: true, manualChangeCount: 1, pendingFiles: [{ path: "speciesData.json", status: "M" }] },
+  preview = () => ({ mode: "transfer", targetCount: 1, hasWork: true, tokensAvailable: true, token: "reviewed",
+    pendingFiles: [{ path: "speciesData.json", status: "M" }] }),
+} = {}) {
+  const context = vm.createContext({ clearTimeout() {}, setTimeout() { return 1; } });
+  new vm.Script(sources.get("app-backup-workflow.js")).runInContext(context);
+  new vm.Script(sources.get("app-pipeline-workflow.js")).runInContext(context);
+  function node(dataset = {}) {
+    const listeners = new Map();
+    return { textContent: "", innerHTML: "", hidden: false, disabled: false, open: false, dataset, options: [],
+      addEventListener(type, fn) { listeners.set(type, fn); }, click() { if (!this.disabled) return listeners.get("click")?.(); },
+      submit() { return listeners.get("submit")?.({ preventDefault() {} }); },
+      focus() {}, replaceChildren(...options) { this.options = options; this.value = options[0]?.value || ""; } };
+  }
+  const nodes = new Map(), elements = new Proxy({}, { get(_, key) { if (!nodes.has(key)) nodes.set(key, node()); return nodes.get(key); } });
+  for (const name of ["pipelineButtons", "backupButtons", "settingsButtons", "taxonomyButtons"]) nodes.set(name, []);
+  const dialog = elements.pipelineDialog;
+  const selectors = new Map(["shared-database-actions", "shared-website-transfer-preview",
+    "pipeline-taxonomy-label", "pipeline-other-actions-label"].map(id => [`#${id}`, node()]));
+  const websiteReview = node();
+  const transfer = selectors.get("#shared-website-transfer-preview");
+  transfer.textContent = "Gesamte Website-Übertragung prüfen";
+  dialog.querySelector = selector => selectors.get(selector);
+  dialog.querySelectorAll = () => [];
+  const maps = node({ sharedPipelineMode: "manual-maps" }), refresh = node({ sharedWorkspaceAction: "refresh" }), sync = node({ sharedWorkspaceAction: "sync" });
+  selectors.get("#shared-database-actions").querySelector = selector => selector === "[data-shared-website-publication]" ? websiteReview : null;
+  selectors.get("#shared-database-actions").querySelectorAll = selector => selector === "[data-shared-pipeline-mode]" ? [maps]
+    : selector === "[data-shared-workspace-action]" ? [refresh, sync] : [maps, sync];
+  const batches = [], opened = [], calls = [];
+  dialog.ownerDocument = { createElement: () => node(), querySelector: selector => ({ click: () => opened.push(selector) }) };
+  const state = { workspace: "shared-project", editMode: true, workspaceStatus: { connection: "online", sourceScope: "fixture", permissions: { canEdit: true } },
+    openSharedSpeciesBatch(mode, trigger) { assert.equal(trigger, elements.pipelineMenuButton); batches.push(mode); } };
+  context.SpeciesExplorerPipelineWorkflow.createPipelineWorkflowController({
+    state, elements,
+    fetchJson: async (url, options) => {
+      calls.push(url);
+      if (url === "/api/pipeline/preview") {
+        assert.deepEqual(JSON.parse(options.body), { mode: "transfer", targetSlugs: [], sharedReleaseScope: "fixture" });
+        return preview();
+      }
+      assert.equal(options, undefined, "Erste gemeinsame Websiteprüfung muss lesend bleiben");
+      if (url === "/api/pending-changes") return pendingChanges;
+      return { status: "idle" };
+    },
+    createDialogController() { return { open() { dialog.open = true; }, close() { dialog.open = false; return true; } }; },
+    persistentStatusPresentation: () => null, pipelineStatusPresentation: () => null, backupStatusPresentation: () => null,
+    renderPipelinePreview: result => {
+      assert.equal(result.mode, "transfer");
+      return { html: result.pendingFiles[0]?.path ?? "", warning: "Normaler Übertragungsdialog" };
+    },
+    renderDatabaseStatus() {}, createBackupWorkflowController: () => ({ reset() {}, bind() {} }),
+  }).setupPipelineControl();
+  return { selectors, state, elements, dialog, websiteReview, transfer, batches, opened, calls, maps, refresh };
+}
+
+test("Gemeinsame Datenbank-Aktionen öffnen die Mehrartprüfung ohne lokalen Pipeline-Lauf", async () => {
+  const { selectors, state, elements, dialog, websiteReview, transfer, batches, opened, calls, maps, refresh } = sharedDatabaseActionsFixture();
+  await Promise.resolve();
+  elements.pipelineMenuButton.click();
+  assert.equal(selectors.get("#shared-database-actions").hidden, false);
+  assert.match(selectors.get("#pipeline-taxonomy-label").textContent, /auf diesem PC/);
+  assert.equal(websiteReview.hidden, true);
+  await websiteReview.click();
+  assert.ok(calls.every(url => url === "/api/pipeline/status"));
+  state.workspaceStatus.connection = "offline";
+  maps.click();
+  assert.deepEqual(batches, []);
+  state.workspaceStatus.connection = "online";
+  maps.click();
+  assert.deepEqual(batches, ["manual-maps"]);
+  assert.deepEqual(opened, []);
+  assert.equal(dialog.open, false);
+  await state.openPipelinePreview("all", { silent: true });
+  assert.ok(calls.every(url => url === "/api/pipeline/status"));
+  elements.pipelineMenuButton.click();
+  refresh.click();
+  assert.equal(opened.at(-1), "#species-workspace-refresh");
+  assert.equal(dialog.open, false);
+  state.workspaceStatus.permissions.canApprove = true;
+  elements.pipelineMenuButton.click();
+  assert.equal(websiteReview.hidden, false);
+  await websiteReview.click();
+  assert.equal(calls.at(-1), "/api/pending-changes");
+  assert.equal(elements.pipelineDialogTitle.textContent, "Website-Übernahme prüfen");
+  assert.equal(elements.pipelinePreviewContent.innerHTML, "speciesData.json");
+  assert.equal(elements.pipelinePreview.hidden, false);
+  assert.match(elements.pipelineWarning.textContent, /weitere lokale Änderungen/);
+  assert.equal(elements.pipelineStartButton.hidden, true);
+  assert.equal(elements.pipelineStartButton.disabled, true);
+  assert.equal(transfer.hidden, false);
+  await transfer.click();
+  assert.equal(calls.at(-1), "/api/pipeline/preview");
+  assert.equal(transfer.hidden, true);
+  assert.equal(elements.pipelineStartButton.disabled, false);
+  assert.match(elements.pipelineStartButton.textContent, /Website-Stand veröffentlichen/);
+});
+
+test("Bestätigte Website-Übertragung bleibt ohne Dateidiff prüfbar und lässt sich nicht erneut starten", async () => {
+  const f = sharedDatabaseActionsFixture({
+    pendingChanges: { hasPendingChanges: false, manualChangeCount: 0, pendingFiles: [], websitePublicationPending: true },
+    preview: () => ({ websitePublicationRecovered: true, token: "ausdrücklich nicht verwendbar" }),
+  });
+  f.state.workspaceStatus.permissions.canApprove = true;
+  f.elements.pipelineMenuButton.click();
+  await f.websiteReview.click();
+  assert.equal(f.transfer.hidden, false);
+  assert.equal(f.transfer.textContent, "Unterbrochene Übertragung prüfen");
+  assert.match(f.elements.pipelineMessage.textContent, /wartet auf Bestätigung/);
+
+  await f.transfer.click();
+  assert.equal(f.elements.pipelineDialogTitle.textContent, "Website-Übertragung abgeschlossen");
+  assert.match(f.elements.pipelineMessage.textContent, /abgeglichen/);
+  assert.match(f.elements.pipelineMessage.className, /success/);
+  assert.equal(f.elements.pipelineStartButton.hidden, true);
+  assert.equal(f.elements.pipelineStartButton.disabled, true);
+  await f.elements.pipelineForm.submit();
+  assert.ok(!f.calls.includes("/api/pipeline/start"));
+});
+
+test("Website-Übertragung mit unverändertem Git-Stand verlangt nach der Prüfung eine neue Bestätigung", async () => {
+  const f = sharedDatabaseActionsFixture({
+    pendingChanges: { hasPendingChanges: true, manualChangeCount: 1, pendingFiles: [], websitePublicationPending: true },
+    preview: () => ({ websitePublicationRetry: true, mode: "transfer", targetCount: 1,
+      pendingFiles: [], hasWork: true, tokensAvailable: true, token: "new-reviewed" }),
+  });
+  f.state.workspaceStatus.permissions.canApprove = true;
+  f.elements.pipelineMenuButton.click();
+  await f.websiteReview.click();
+  await f.transfer.click();
+  assert.equal(f.elements.pipelineStartButton.hidden, false);
+  assert.equal(f.elements.pipelineStartButton.disabled, false);
+  assert.match(f.elements.pipelineMessage.textContent, /bestätige die Veröffentlichung erneut/);
+  assert.ok(!f.calls.includes("/api/pipeline/start"));
+});
+
+test("Verspätete Website-Bestätigung verändert eine neu geöffnete Vorschau desselben Projekts nicht", async () => {
+  const delayed = Promise.withResolvers();
+  let previews = 0;
+  const f = sharedDatabaseActionsFixture({
+    pendingChanges: { hasPendingChanges: true, manualChangeCount: 1, pendingFiles: [], websitePublicationPending: true },
+    preview: () => ++previews === 1 ? delayed.promise : ({ mode: "transfer", targetCount: 1,
+      pendingFiles: [], hasWork: true, tokensAvailable: true, token: "new-reviewed" }),
+  });
+  f.state.workspaceStatus.permissions.canApprove = true;
+  f.elements.pipelineMenuButton.click();
+  await f.websiteReview.click();
+  const oldReview = f.transfer.click();
+  f.dialog.open = false;
+  f.elements.pipelineMenuButton.click();
+  await f.websiteReview.click();
+  await f.transfer.click();
+  assert.equal(f.elements.pipelineStartButton.disabled, false);
+
+  delayed.resolve({ websitePublicationRecovered: true });
+  await oldReview;
+  assert.equal(f.elements.pipelineDialogTitle.textContent, "Änderungen übertragen");
+  assert.equal(f.elements.pipelineMessage.textContent, "Vorschau ist bereit.");
 });
 
 function workflowStatusFixture({ backup = [{ status: "idle" }], pipeline = [{ status: "idle" }], reloadError } = {}) {
@@ -726,11 +1023,16 @@ test("Gemeinsamer Artbestand öffnet Einstellungen trotz lokaler Änderungen ohn
   }
 });
 
-test("Gemeinsamer Artbestand erhält laufende Statusfenster und den Abschlusszugang vor dem Einstellungsmenü", async () => {
+test("Gemeinsame Aktionen bleiben während eines lokalen Laufs erreichbar und der separate Statushinweis bleibt erhalten", async () => {
   for (const [kind, status] of [["pipeline", "running"], ["pipeline", "awaiting-review"], ["backup", "running"]]) {
     const f = workflowStatusFixture({ [kind]: [{ status }] }); await f.settle();
     Object.assign(f.state, { workspace: "shared-project", databaseNeedsUpdate: true });
     f.elements.pipelineMenuButton.click(); await f.settle();
+    assert.equal(f.elements.pipelineDialogTitle.textContent, "Datenbank-Aktionen");
+    assert.equal(f.elements.pipelineModeChoice.hidden, false);
+    assert.equal(f.elements.pipelineStartButton.hidden, true);
+    f.elements.pipelineDialog.open = false;
+    f.elements.pipelineRunNoticeOpen.click(); await f.settle();
     assert.equal(f.elements.pipelineDialogTitle.textContent, `${kind === "pipeline" ? "Pipeline" : "Backup"} ${status}`);
     assert.equal(f.elements.pipelineModeChoice.hidden, true);
     assert.equal(f.elements.pipelineStartButton.hidden, true);
@@ -743,4 +1045,16 @@ test("Gemeinsamer Artbestand erhält laufende Statusfenster und den Abschlusszug
     assert.equal(f.elements.pipelineModeChoice.hidden, false);
     assert.ok(f.calls.every(({ options }) => !options), "Auch nach einem Lauf keine Übertragung aus dem Kopfbutton starten");
   }
+});
+
+test("Ein lokaler Status-Lesefehler blockiert die gemeinsamen Datenbank-Aktionen nicht", async () => {
+  const f = workflowStatusFixture({ pipeline: [new Error("Lokaler Dienst nicht erreichbar")] });
+  await f.settle();
+  assert.ok(f.state.pipelineStatusReadError);
+  f.state.workspace = "shared-project";
+  f.elements.pipelineMenuButton.click(); await f.settle();
+  assert.equal(f.elements.pipelineDialogTitle.textContent, "Datenbank-Aktionen");
+  assert.equal(f.elements.pipelineModeChoice.hidden, false);
+  assert.equal(f.elements.pipelineStartButton.hidden, true);
+  assert.match(f.elements.pipelineRunNoticeTitle.textContent, /Pipeline-Status nicht verfügbar/);
 });

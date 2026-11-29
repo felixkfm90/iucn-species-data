@@ -2,8 +2,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
-// Same public snapshot used by Android. These are intentionally source-bound
-// bytes, not today's local unapproved editorial drafts or an arbitrary path.
+// The fixed public snapshot keeps prepared desktop imports reproducible.
+// Android's own seed can advance independently of this source binding.
 export const BUNDLED_SPECIES_SOURCE = Object.freeze({
   relativePath: "mobile/assets/catalog.json", bytes: 733442, speciesCount: 63,
   sha256: "dec3aff4835a75ce7c11585e5b838381f82eb29bc83be041646557fe32a016f3",

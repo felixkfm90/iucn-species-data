@@ -8,6 +8,8 @@ import { tmpdir, assertTestTempPath } from "../../scripts/test-temp.mjs";
 import { loadLocalDeviceProfile } from "./device-profile.mjs";
 import { createDesktopUpdateCompletionOwner, readTrustedCompletionPresentation } from "./update-completion-owner.mjs";
 import { createDesktopProjectImportOptions, startManagedExplorerServer, stopManagedExplorerServer } from "./server-lifecycle.mjs";
+import { createSquarespaceBrowserAdapter, readSquarespacePilotPath } from "./squarespace-browser.mjs";
+import { createSquarespaceGalleryDriver } from "./squarespace-gallery-driver.mjs";
 import { createEditableFixture, createTestWebp, registerFixtureCleanup, withServerFixtureStorageEnvironment } from "../server-test-fixtures.mjs";
 import { fixture as createProjectFixture } from "../shared-project/test-fixtures.mjs";
 import { createSharedProjectHttp } from "../shared-project/http.mjs";
@@ -18,6 +20,25 @@ import { normalMediaBinding } from "../shared-project/normal-media.mjs";
 import { buildSpeciesContent } from "../species-content/export.mjs";
 
 const sha = (value) => createHash("sha256").update(value).digest("hex");
+
+test("Der Artseiten-Prüfstart schaltet nur mit einem eindeutigen Ziel den echten Desktop-Treiber frei", async () => {
+  const expected = "/wildlife/heimische-tierwelt/fn-artseitenpruefung";
+  for (const [args, available] of [
+    [[], false],
+    [["--squarespace-pilot-path=/nicht-verlinkt"], false],
+    [[`--squarespace-pilot-path=${expected}`], true],
+  ]) {
+    const pilotPath = readSquarespacePilotPath(args);
+    const adapter = createSquarespaceBrowserAdapter({ pilotPath,
+      BrowserWindow: class { constructor() { throw new Error("A desktop launch argument must not open a Squarespace window"); } },
+      driver: createSquarespaceGalleryDriver({ enablePageAuthoring: pilotPath !== null }) });
+    assert.equal(adapter.pageAuthoringAvailable, available);
+    assert.equal(typeof adapter.recheckUnpublishedPage, available ? "function" : "undefined");
+    await assert.rejects(adapter.createUnpublishedPage({ target: { path: expected } }),
+      { code: available ? "SQUARESPACE_LOGIN_REQUIRED" : "SQUARESPACE_PAGE_AUTHORING_UNAVAILABLE" });
+    await adapter.close();
+  }
+});
 
 async function desktopImportFixture(t, { withMedia = false } = {}) {
   const repoRoot = await createEditableFixture(), register = registerFixtureCleanup(t, repoRoot), profileRoot = path.join(repoRoot, "personal-import-fixture");
@@ -50,6 +71,7 @@ async function desktopImportFixture(t, { withMedia = false } = {}) {
   const importOptions = createDesktopProjectImportOptions(profileRoot);
   async function start() {
     const managed = await withServerFixtureStorageEnvironment(repoRoot, () => startManagedExplorerServer({ repoRoot, preferredPort: 0,
+      retireLocalWorkspace: false,
       sharedProjectOptions: { filename: path.join(profileRoot, "project-cache.sqlite"), localStorageConfirmed: true, allowLoopbackHttp: true, ...imageOptions },
       sharedProjectImportOptions: { ...importOptions, readWorkingCatalog: async () => { catalogReads++; return catalogBytes; } },
     }));
@@ -113,10 +135,14 @@ test("der verwaltete Desktopserver öffnet die festen Bildtext- und Artseitenjou
   assert.equal(shared.available, true); assert.equal(shared.permissions.canEdit, false); assert.deepEqual(shared.pages, []);
   assert.match(shared.message, /Projektanmeldung/);
   const importer = await (await fetch(`${managed.baseUrl}/api/shared-project/import`)).json();
-  assert.equal(importer.available, true); assert.equal(importer.source.kind, "working-records"); assert.equal(importer.plan, null);
+  assert.equal(importer.available, false);
+  assert.equal((await fetch(`${managed.baseUrl}/api/shared-project/import/prepare`, {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: managed.baseUrl,
+      "X-Species-Explorer-Session": (await (await fetch(`${managed.baseUrl}/api/session`)).json()).token }, body: "{}",
+  })).status, 410);
   const pages = await (await fetch(`${managed.baseUrl}/api/page-authoring`)).json();
   assert.equal(pages.available, false); assert.equal(pages.permissions.canEdit, false); assert.deepEqual(pages.drafts, []);
-  assert.equal(pages.templates.length, 2);
+  assert.equal(pages.templates.length, 3);
   const backup = await (await fetch(`${managed.baseUrl}/api/settings`)).json();
   assert.equal(backup.deviceProfilesConfigured, true);
   assert.equal((await fs.stat(filename)).isFile(), true);
@@ -221,9 +247,12 @@ test("Desktop deutet einen begonnenen öffentlichen Import weder um noch führt 
 test("Countdown-Schließprüfung liest nur das eigene sichtbare Explorerfenster und blockiert unbekannte Eingaben", async () => {
   let reads = 0;
   const window = { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false,
-    webContents: { getURL: () => "http://127.0.0.1:4311/", executeJavaScript: async () => { reads++; return { uiDrafts: false, countdownVisible: true }; } } };
+    webContents: { getURL: () => "http://127.0.0.1:4311/", executeJavaScript: async () => {
+      reads++; return { uiDrafts: false, countdownVisible: true, workspace: "shared-project" };
+    } } };
   const context = { selectionId: "selection", updateRunId: "run" };
-  assert.deepEqual(await readTrustedCompletionPresentation(window, "http://127.0.0.1:4311", context), { known: true, uiDrafts: false, countdownVisible: true });
+  assert.deepEqual(await readTrustedCompletionPresentation(window, "http://127.0.0.1:4311", context),
+    { known: true, uiDrafts: false, countdownVisible: true, workspace: "shared-project" });
   assert.equal((await readTrustedCompletionPresentation(window, "http://127.0.0.1:4312", context)).known, false);
   window.isMinimized = () => true;
   assert.equal((await readTrustedCompletionPresentation(window, "http://127.0.0.1:4311", context)).known, false);

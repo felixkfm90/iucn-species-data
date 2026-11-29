@@ -116,6 +116,25 @@ test("a fact proposal preserves all manual and unknown input, generated, overrid
   assert.deepEqual(output.data.assessmentBinding, before.data.assessmentBinding); assert.deepEqual(source, before);
 });
 
+test("a source refresh after a scientific rename keeps its stable ID, media bindings and manual taxonomy", () => {
+  const source = fixture();
+  source.data.input.species = "renamed";
+  Object.assign(source.data.generated, { URLSlug: "strixrenamed", Species: "renamed", "Wissenschaftlicher Name": "Strix renamed" });
+  const refreshed = project(source);
+  assert.equal(refreshed.complete, true);
+  assert.equal(refreshed.data.id, "strixfixture");
+  assert.equal(refreshed.data.generated.URLSlug, "strixrenamed");
+  assert.equal(refreshed.data.generated.Family, "Manual Family");
+  assert.equal(refreshed.data.taxonomyOverride.automaticFields.Family, "New Automatic Family");
+  assert.deepEqual(refreshed.data.assets, source.data.assets);
+
+  const previousIdentity = resultFor(source);
+  previousIdentity.generated.URLSlug = "strixfixture";
+  const refused = project(source, previousIdentity);
+  assert.equal(refused.complete, false);
+  assert.ok(refused.issues.some(issue => issue.code === "species_enrichment_name_review" && issue.field === "URLSlug"));
+});
+
 test("asset-only null or byte-identical generated results do not normalize or change any fact or taxonomy field", () => {
   const source = fixture();
   for (const generated of [null, clone(source.data.generated)]) {
@@ -210,6 +229,8 @@ test("new sound data requires exact actual credits text and a paired spectrogram
   assert.equal(output.complete, true); assert.deepEqual(output.data.assets.credits, JSON.parse(result.credits.text));
   assert.deepEqual(output.data.assets.credits.retainedUnknown, source.data.assets.credits.retainedUnknown);
   for (const name of ["sound.mp3", "spectrogram.webp", "credits.json"]) assert.equal(output.data.assets.files[name].id, source.data.assets.files[name].id);
+  assert.deepEqual(output.data.assets.overrides.spectrogram, { stale: false,
+    soundSha256: result.files["sound.mp3"].sha256, spectrogramSha256: result.files["spectrogram.webp"].sha256 });
   assert.deepEqual(source, before); assert.ok(Object.isFrozen(ENRICHMENT_CREDIT_FIELDS)); assert.ok(ENRICHMENT_CREDIT_FIELDS.includes("rejectionKey"));
   for (const absent of ["spectrogram.webp", "credits"]) {
     const partial = soundResult(source);
@@ -243,6 +264,25 @@ test("manual sound care and previously rejected sources cannot be bypassed by a 
   const rejected = soundResult(source), credits = JSON.parse(rejected.credits.text); credits.rejectionKey = " XENO-CANTO:99 "; withCredits(rejected, credits);
   const blocked = project(source, rejected); assert.equal(blocked.complete, false); assert.ok(blocked.issues.some(issue => issue.code === "species_enrichment_rejected_sound"));
   assert.deepEqual(blocked.data.assets.overrides, source.data.assets.overrides);
+});
+
+test("a verified alternative can replace an explicitly rejected current source without weakening protection for another media slot", () => {
+  const source = fixture();
+  source.data.assets.overrides.sound.manual = true;
+  source.data.assets.overrides.sound.rejectedSources.push({ key: "xeno-canto:1" });
+  const sound = soundResult(source);
+  sound.generated = null;
+  const result = project(source, sound);
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.data.assets.overrides.sound.rejectedSources, source.data.assets.overrides.sound.rejectedSources);
+  assert.equal(result.data.assets.overrides.sound.manual, false);
+  assert.equal(result.data.assets.overrides.spectrogram.soundSha256, sound.files["sound.mp3"].sha256);
+  assert.deepEqual(result.data.assets.files["map.jpg"], source.data.assets.files["map.jpg"]);
+  const partial = clone(sound);
+  delete partial.files["spectrogram.webp"];
+  assert.equal(project(source, partial).complete, false);
+  const rejected = withCredits(clone(sound), { ...source.data.assets.credits });
+  assert.equal(project(source, rejected).complete, false);
 });
 
 test("new assets receive only a stable slot ID and bound metadata, without inventing public availability", () => {
@@ -312,7 +352,9 @@ test("accessors, proxies, inherited and hidden request members cannot manufactur
 
 test("the projection does not grant the generic manual-edit path permission to change protected fields", () => {
   const source = fixture(), output = project(source); assert.equal(output.complete, true);
-  assert.throws(() => guardSpeciesRecordTransition({ objectId: source.id, before: source.data, next: output.data }), denied("species_record_protected"));
+  assert.throws(() => guardSpeciesRecordTransition({ objectId: source.id, before: source.data, next: output.data }), denied("invalid_species_taxonomy"));
+  const factsOnly = { ...source.data, generated: { ...source.data.generated, "Assessment ID": output.data.generated["Assessment ID"] } };
+  assert.throws(() => guardSpeciesRecordTransition({ objectId: source.id, before: source.data, next: factsOnly }), denied("species_record_protected"));
   assert.equal("approval" in output.data, false); assert.equal("permission" in output, false); assert.equal("queue" in output, false);
   assert.equal(canonicalJson(source.data.input), canonicalJson(output.data.input));
 });

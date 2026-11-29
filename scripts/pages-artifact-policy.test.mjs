@@ -97,7 +97,8 @@ test("Pages-Pfadregeln erlauben nur Laufzeitdateien", () => {
   assert.equal(isAllowedArtifactPath(".nojekyll"), true);
   assert.equal(isAllowedArtifactPath("species-explorer/local-settings.json"), false);
   for (const filename of ["data/taxonomy/active.json", "Daten/taxonomy/active.json", "temp/tests/a.sqlite", "storage-path.json",
-    "lightroom-plugin/FNWildlifeTaxonomy.lrplugin/temp/request.json"]) {
+    "lightroom-plugin/FNWildlifeTaxonomy.lrplugin/temp/request.json",
+    "mobile/assets/public-seed/catalog.json", "mobile/assets/public-seed/catalog-manifest.json"]) {
     assert.equal(isPublishableSourcePath(filename), false);
     assert.equal(isAllowedArtifactPath(filename), false);
   }
@@ -112,6 +113,42 @@ test("Pages-Artefakt entspricht exakt der freigegebenen Quelle", async (context)
   const result = await validatePagesArtifact({ repoRoot: root, artifactRoot });
   assert.equal(result.ok, true, result.errors.join("\n"));
   assert.equal(result.actualFileCount, result.expectedFileCount);
+});
+
+test("Pages übernimmt das öffentliche Adressenregister nur mit den passenden eindeutigen Artdaten", async (context) => {
+  const root = await createFixture();
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const file = "species-public-aliases.json";
+  const entry = { slug: "sylvianeu", aliases: [],
+    url: "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/sylvianeu",
+    catalogUrl: "https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/sylviaalt" };
+  await writeFile(path.join(root, file), JSON.stringify({ version: 1, species: { sylviaalt: entry } }));
+  const writeRows = rows => writeFile(path.join(root, "speciesData.json"), JSON.stringify(rows.map(URLSlug => ({ URLSlug }))));
+  await writeRows(["sylvianeu"]);
+  assert.ok((await listPublishableSourceFiles(root)).includes(file));
+  await writeRows(["sylviaalt", "sylvianeu"]);
+  await assert.rejects(listPublishableSourceFiles(root), /nicht eindeutig/);
+});
+
+test("Pages prüft frühere Bildpfade vom Quellenordner bis zum fertigen Artefakt", async (context) => {
+  const root = await createFixture();
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const prior = Buffer.from("gebundenes früheres Bild");
+  const filename = "species-assets/Frueherer Vogel/map.jpg";
+  await mkdir(path.dirname(path.join(root, filename)), { recursive: true });
+  await writeFile(path.join(root, filename), prior);
+  await writeFile(path.join(root, "speciesData.json"), JSON.stringify([{ URLSlug: "avisnova", "Deutscher Name": "Neuer Vogel" }]));
+  const media = { "Frueherer Vogel": { folder: "Neuer Vogel", files: { "map.jpg": {
+    bytes: prior.length, sha256: createHash("sha256").update(prior).digest("hex"),
+  } } } };
+  await writeFile(path.join(root, "species-public-aliases.json"), JSON.stringify({ version: 1, species: {}, media }));
+  const artifactRoot = path.join(root, "_site");
+  await copyFixtureArtifact(root, artifactRoot);
+  assert.equal((await validatePagesArtifact({ repoRoot: root, artifactRoot })).ok, true);
+  await writeFile(path.join(artifactRoot, filename), Buffer.alloc(prior.length, 1));
+  const result = await validatePagesArtifact({ repoRoot: root, artifactRoot });
+  assert.equal(result.ok, false);
+  assert.match(result.errors.join("\n"), /weicht von ihrer geprüften Fassung ab/);
 });
 
 test("Pages-Artefakt weist unerwartete Dateien zurück", async (context) => {
@@ -139,6 +176,63 @@ test("Pages kopiert nur die exakt gebundene öffentliche App-Katalogfassung", as
   assert.match(tampered.errors.join("\n"), /weicht von ihrer Freigabedatei ab/);
   await writeFile(path.join(directory, "private-check.json"), "{}");
   await assert.rejects(listPublishableSourceFiles(root), /genau die Freigabedatei/);
+});
+
+test("Pages stoppt mit aktueller Online-Prüfung einen älteren Katalog oder das Verschwinden einer veröffentlichten Art", async context => {
+  const amsel = publicSpecies(), lion = {
+    id: "pantheraleo", scientificName: "Panthera leo", commonName: "Löwe", taxonomy: [], sections: [],
+    websiteUrl: "https://www.fnwildlifetravel.de/wildlife/afrika/pantheraleo", media: { sounds: [], gallery: [] },
+  };
+  const published = [amsel, lion], publishedAt = "2026-11-21T12:00:00.000Z";
+  for (const [label, species, date, expected] of [
+    ["alter Katalog", [amsel], "2026-11-15T12:00:00.000Z", /älter/],
+    ["abweichender Katalog mit derselben Zeit", [amsel], publishedAt, /gleich alt/],
+    ["Art fehlt bei neuerem Stand", [amsel], "2026-11-22T12:00:00.000Z", /pantheraleo/],
+    ["unveränderter Katalog", published, publishedAt, null],
+    ["neuer Stand mit vorhandenen Arten", [...published, { ...lion, id: "hippotragusniger", scientificName: "Hippotragus niger",
+      websiteUrl: "https://www.fnwildlifetravel.de/wildlife/afrika/hippotragusniger", commonName: "Rappenantilope" }], "2026-11-22T12:00:00.000Z", null],
+    ["Katalog fehlt im Kandidaten", null, publishedAt, /fehlt/],
+  ]) {
+    await context.test(label, async subtest => {
+      const root = await createFixture();
+      subtest.after(() => rm(root, { recursive: true, force: true }));
+      const artifactRoot = path.join(root, "_site"), publishedRoot = path.join(root, "published-fixture");
+      const { filename } = await writePublicCatalogFixture(publishedRoot, published, {}, publishedAt);
+      if (species) await writePublicCatalogFixture(path.join(root, "mobile", "catalog"), species, {}, date);
+      await copyFixtureArtifact(root, artifactRoot);
+      const fetchImpl = async (url, options) => {
+        const name = url.pathname.split("/").at(-1);
+        assert.equal(url.origin, "https://felixkfm90.github.io");
+        assert.equal(options.credentials, "omit");
+        assert.equal(options.cache, "no-store");
+        assert.ok(["manifest.json", filename].includes(name));
+        return new Response(await readFile(path.join(publishedRoot, name)), { headers: { "Content-Type": "application/json" } });
+      };
+      const result = await validatePagesArtifact({ repoRoot: root, artifactRoot, verifyPublishedCatalog: true, fetchImpl });
+      assert.equal(result.ok, !expected, result.errors.join("\n"));
+      if (expected) assert.match(result.errors.join("\n"), expected);
+    });
+  }
+});
+
+test("Pages stoppt die Veröffentlichung bei nicht abrufbarer oder nicht bestätigter Ausgangsfassung", async context => {
+  const root = await createFixture();
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const artifactRoot = path.join(root, "_site");
+  const catalogDirectory = path.join(root, "mobile", "catalog");
+  await writePublicCatalogFixture(catalogDirectory, publicSpecies());
+  await copyFixtureArtifact(root, artifactRoot);
+  const manifestBytes = await readFile(path.join(catalogDirectory, "manifest.json"));
+  for (const fetchImpl of [
+    async () => new Response("", { status: 404 }),
+    async () => new Response("", { status: 503 }),
+    async () => { throw new TypeError("network unavailable"); },
+    async url => new Response(url.pathname.endsWith("/manifest.json") ? manifestBytes : "{}"),
+  ]) {
+    const result = await validatePagesArtifact({ repoRoot: root, artifactRoot, verifyPublishedCatalog: true, fetchImpl });
+    assert.equal(result.ok, false);
+    assert.match(result.errors.join("\n"), /veröffentlichte App-Katalog|öffentliche Katalogdatei/);
+  }
 });
 
 test("Pages sperrt private oder fremde Medien auch bei gültiger App-Katalog-Prüfsumme", async context => {
@@ -224,8 +318,8 @@ function publicSpecies() {
     } };
 }
 
-async function writePublicCatalogFixture(directory, speciesEntry, manifestChanges = {}) {
-  const species = [speciesEntry], generatedAt = "2026-11-12T12:00:00.000Z";
+async function writePublicCatalogFixture(directory, speciesEntry, manifestChanges = {}, generatedAt = "2026-11-12T12:00:00.000Z") {
+  const species = Array.isArray(speciesEntry) ? speciesEntry : [speciesEntry];
   const revision = createHash("sha256").update(`${JSON.stringify(species)}\n`).digest("hex");
   const content = JSON.stringify({ schemaVersion: 1, revision, generatedAt, species });
   const catalogSha256 = createHash("sha256").update(content).digest("hex"), filename = `${catalogSha256}.json`;

@@ -32,7 +32,7 @@ export function createReaderCatalogService({ db, actor, transaction, imageMedia,
   }
   function snapshot(user) {
     const images = db.prepare("SELECT count(*) AS n,count(blob_sha256) AS complete FROM image_media_assets").get();
-    return digest(canonicalJson({ projectId: projectId(), revision: revision(),
+    return digest(canonicalJson({ projectId: projectId(), revision: revision(), projectionVersion: 2,
       user: user.id, version: user.version, role: user.role, scope: user.scope, session: user.session_hash,
       images: { count: images.n, complete: images.complete },
       normalMedia: db.prepare("SELECT value FROM meta WHERE key='reader_media_generation'").get()?.value ?? "0" }));

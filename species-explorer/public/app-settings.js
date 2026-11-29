@@ -40,6 +40,8 @@
     const form = elements.settingsForm;
     if (!dialog || !form) return null;
 
+    let bound = false, loading = false, saving = false;
+
     const cancelButtons = [...dialog.querySelectorAll(".settings-cancel")];
     const footerCloseButton = cancelButtons.find((button) => !button.classList?.contains("edit-close"));
     const dialogController = createDialogController({
@@ -50,17 +52,17 @@
         renderCloseLabel();
       },
     });
-    let bound = false, loading = false, saving = false;
-
     function savedBackupRoot() {
       return String(state.settingsSnapshot?.backupRoot || "");
     }
 
-    function renderCloseLabel() {
-      if (!footerCloseButton) return;
-      const dirty = canEdit() && !loading && !saving
+    function hasUnsavedBackupPath() {
+      return canEdit() && !loading && !saving
         && String(elements.backupRootInput.value || "").trim() !== savedBackupRoot().trim();
-      footerCloseButton.textContent = dirty ? "Änderungen verwerfen" : "Fenster schließen";
+    }
+
+    function renderCloseLabel() {
+      if (footerCloseButton) footerCloseButton.textContent = hasUnsavedBackupPath() ? "Änderungen verwerfen" : "Fenster schließen";
     }
 
     function editingModeChanged() {

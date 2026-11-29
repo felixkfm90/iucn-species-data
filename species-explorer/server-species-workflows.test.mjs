@@ -86,6 +86,7 @@ test("Bearbeiten braucht Vorschau, validiert und legt vor dem Speichern ein Back
   const baseUrl = `http://${app.host}:${address.port}`;
   const speciesListPath = join(repoRoot, "species_list.json");
   const beforeText = await readFile(speciesListPath, "utf8");
+  const lifeExpectancy = "Männchen: ca. 4 Jahre; Weibchen: ca. 18 Monate";
 
   const invalidPreview = await fetch(`${baseUrl}/api/species/turdusmerula/preview`, {
     method: "POST",
@@ -104,7 +105,7 @@ test("Bearbeiten braucht Vorschau, validiert und legt vor dem Speichern ein Back
       values: {
         size: "ca. 24-30 cm",
         weight: "ca. 81-111 g",
-        lifeExpectancy: "ca. 4 Jahre",
+        lifeExpectancy,
       },
     }),
   });
@@ -141,7 +142,7 @@ test("Bearbeiten braucht Vorschau, validiert und legt vor dem Speichern ein Back
   const afterList = JSON.parse(await readFile(speciesListPath, "utf8"));
   assert.equal(afterList[0].size, "ca. 24-30 cm");
   assert.equal(afterList[0].weight, "ca. 81-111 g");
-  assert.equal(afterList[0].life_expectancy, "ca. 4 Jahre");
+  assert.equal(afterList[0].life_expectancy, lifeExpectancy);
   assert.equal(
     await readFile(join(repoRoot, ...saved.backup.split("/")), "utf8"),
     beforeText,

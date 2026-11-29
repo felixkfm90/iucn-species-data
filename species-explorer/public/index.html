@@ -8,20 +8,20 @@
     <link rel="stylesheet" href="/website-alt-texts.css">
     <link rel="stylesheet" href="/website-alt-sync.css">
     <link rel="stylesheet" href="/shared-project.css">
+    <link rel="stylesheet" href="/lightroom-handoff.css">
     <link rel="stylesheet" href="/page-authoring.css">
     <link rel="stylesheet" href="/workspace.css">
     <link rel="stylesheet" href="/local-ai.css">
     <link rel="stylesheet" href="/language-check.css">
     <link rel="stylesheet" href="/header.css">
   </head>
-  <body>
+  <body class="shared-species-workspace" data-workspace="shared-project">
     <div class="app-shell">
       <header class="app-header">
         <div class="header-brand">
           <h1>Arten-Explorer</h1>
           <div class="header-workspace" role="group" aria-label="Artbestand">
-            <label for="species-workspace">Artbestand</label>
-            <select id="species-workspace"><option value="local">Lokaler Bestand</option><option value="shared-project">Gemeinsamer FN-Bestand</option></select>
+            <span class="header-workspace-label">Artbestand</span>
             <span class="header-species-count"><strong id="species-count">–</strong> Arten</span>
           </div>
         </div>
@@ -31,12 +31,13 @@
             <span id="pipeline-status" class="pipeline-status-text">Datenstatus wird geprüft</span>
           </div>
           <button id="database-transfer-button" class="database-status outdated database-transfer-button" type="button"
-            aria-haspopup="dialog" aria-controls="pipeline-dialog" aria-label="Änderungen offen – Übertragungsvorschau öffnen" hidden>Änderungen offen <span aria-hidden="true">›</span></button>
+            aria-haspopup="dialog" aria-controls="pipeline-dialog" aria-label="Änderungen offen – Übertragungsvorschau öffnen" hidden><span data-database-action-label>Änderungen offen</span> <span aria-hidden="true">›</span></button>
           <div class="header-menu-group">
             <button id="website-menu-button" class="header-action" type="button" aria-haspopup="menu" aria-controls="website-menu" aria-expanded="false" disabled>FN-Website ▾</button>
             <div id="website-menu" class="header-menu website-pages-overview" role="menu" aria-label="FN-Website" hidden>
               <span id="website-pages-summary" class="header-menu-note" role="status">FN-Website wird geprüft …</span>
               <button id="website-pages-check" class="edit-only" type="button" role="menuitem">Website prüfen</button>
+              <button id="website-alt-shared-open" type="button" role="menuitem">Bildtexte im Artbestand</button>
               <button id="website-alt-texts-open" class="edit-only" type="button" role="menuitem">Website-Bildtexte</button>
               <p class="header-menu-note">Artseiten bereitest du bei der ausgewählten Art vor.</p>
             </div>
@@ -58,6 +59,12 @@
       <div id="validation-issue-notice" class="validation-issue-notice" role="status" hidden></div>
 
       <section id="update-completion-notice" class="pipeline-run-notice" role="status" hidden></section>
+      <section id="program-update-notice" class="pipeline-run-notice" hidden>
+        <div>
+          <strong role="status"></strong>
+          <progress max="100" aria-label="Fortschritt der Programmaktualisierung"></progress>
+        </div>
+      </section>
 
       <section
         id="pipeline-run-notice"
@@ -99,7 +106,7 @@
                   <option value="manual-map">Geschützte Karte</option>
                   <option value="nc">NC-Sound</option>
                   <option value="sound-care">Sound fehlt/manuell gepflegt</option>
-                  <option value="website-missing">FN-Website fehlt</option>
+                  <option value="website-missing">FN-Artseite unbestätigt</option>
                 </select>
               </label>
             </div>
@@ -109,7 +116,8 @@
             <span id="visible-count">0 Arten</span>
             <div class="list-actions">
               <button id="new-species-button" class="edit-only" type="button">Neue Art</button>
-              <button id="reload-button" type="button" title="Daten erneut vom lokalen Projekt laden">
+              <button id="shared-archives-open" class="edit-only edit-control" type="button" hidden>Archivierte Arten</button>
+              <button id="reload-button" type="button" title="Gespeicherten Artbestand auf diesem Gerät laden">
                 Aktualisieren
               </button>
             </div>
@@ -133,9 +141,9 @@
           <button id="inspection-close" class="edit-close" type="button" aria-label="Prüfung und Hinweise schließen">×</button>
         </header>
         <div class="species-workspace" role="group" aria-label="Artbestand">
-          <span id="species-workspace-status" role="status">Lokaler Bestand auf diesem PC</span>
-          <button id="species-workspace-refresh" type="button" hidden>Serverstand lesen</button>
-          <button id="species-workspace-sync" class="edit-only" type="button" hidden>Änderungen abgleichen</button>
+          <span id="species-workspace-status" role="status">Artbestand wird geladen …</span>
+          <button id="species-workspace-refresh" class="edit-control edit-preview-button" type="button">Serverstand lesen</button>
+          <button id="species-workspace-sync" class="edit-only edit-control edit-save-button" type="button" disabled>Änderungen abgleichen</button>
         </div>
       <section class="summary-bar" aria-label="Projektübersicht">
         <div><strong id="asset-issues">–</strong><span>Assetprobleme</span></div>
@@ -152,7 +160,7 @@
         </div>
         <div class="validation-grid">
           <article id="validation-data-card" class="validation-card">
-            <span id="validation-data-label">Arten ↔ Artdaten</span>
+            <span id="validation-data-label">Artbestand</span>
             <strong id="validation-data">–</strong>
             <small id="validation-data-detail">Wird geprüft</small>
           </article>
@@ -179,11 +187,11 @@
       </div>
     </dialog>
 
-    <dialog id="website-alt-texts-dialog" class="website-alt-dialog" aria-label="Website-Bildtexte"></dialog>
-    <dialog id="shared-project-dialog" class="edit-dialog shared-project-dialog" aria-label="Gemeinsames Projekt">
-      <button id="shared-project-close" class="shared-project-close" type="button">Fenster schließen</button>
+    <dialog id="website-alt-shared-dialog" class="edit-dialog website-alt-dialog" aria-label="Bildtexte im Artbestand"></dialog>
+    <dialog id="website-alt-texts-dialog" class="edit-dialog website-alt-dialog" aria-label="Website-Bildtexte"></dialog>
+    <dialog id="shared-project-dialog" class="edit-dialog shared-project-dialog" aria-label="Projektverbindung">
+      <button id="shared-project-close" class="edit-close shared-project-close" type="button" aria-label="Fenster schließen">×</button>
       <div id="shared-project-root"></div>
-      <div id="shared-project-import-root" hidden></div>
     </dialog>
 
     <dialog id="new-species-dialog" class="edit-dialog new-species-dialog" aria-labelledby="new-species-title">
@@ -379,18 +387,50 @@
               </div>
             </div>
 
-            <label data-field="lifeExpectancy">
-              <span>Lebenserwartung</span>
-              <span class="new-species-value-unit age-unit">
-                <span aria-hidden="true">ca.</span>
-                <input name="lifeExpectancy" type="text" maxlength="80" autocomplete="off" placeholder="3">
-                <select name="lifeExpectancyUnit" aria-label="Alterseinheit">
-                  <option value="Tage">Tage</option>
-                  <option value="Monate">Monate</option>
-                  <option value="Jahre" selected>Jahre</option>
-                </select>
-              </span>
-            </label>
+            <div class="new-species-measurement" data-measurement="lifeExpectancy">
+              <label class="new-species-sex-toggle">
+                <input type="checkbox" name="lifeExpectancySexed">
+                <span>Lebenserwartung nach Männchen/Weibchen unterscheiden</span>
+              </label>
+              <label data-field="lifeExpectancy">
+                <span>Lebenserwartung</span>
+                <span class="new-species-value-unit age-unit">
+                  <span aria-hidden="true">ca.</span>
+                  <input name="lifeExpectancy" type="text" maxlength="80" autocomplete="off" placeholder="3">
+                  <select name="lifeExpectancyUnit" aria-label="Alterseinheit">
+                    <option value="Tage">Tage</option>
+                    <option value="Monate">Monate</option>
+                    <option value="Jahre" selected>Jahre</option>
+                  </select>
+                </span>
+              </label>
+              <div class="new-species-sexed-fields" data-sexed-fields="lifeExpectancy" hidden>
+                <label data-field="lifeExpectancyMale">
+                  <span>Lebenserwartung Männchen</span>
+                  <span class="new-species-value-unit age-unit">
+                    <span aria-hidden="true">ca.</span>
+                    <input name="lifeExpectancyMale" type="text" maxlength="80" autocomplete="off">
+                    <select name="lifeExpectancyMaleUnit" aria-label="Alterseinheit Männchen">
+                      <option value="Tage">Tage</option>
+                      <option value="Monate">Monate</option>
+                      <option value="Jahre" selected>Jahre</option>
+                    </select>
+                  </span>
+                </label>
+                <label data-field="lifeExpectancyFemale">
+                  <span>Lebenserwartung Weibchen</span>
+                  <span class="new-species-value-unit age-unit">
+                    <span aria-hidden="true">ca.</span>
+                    <input name="lifeExpectancyFemale" type="text" maxlength="80" autocomplete="off">
+                    <select name="lifeExpectancyFemaleUnit" aria-label="Alterseinheit Weibchen">
+                      <option value="Tage">Tage</option>
+                      <option value="Monate">Monate</option>
+                      <option value="Jahre" selected>Jahre</option>
+                    </select>
+                  </span>
+                </label>
+              </div>
+            </div>
           </div>
 
           <p class="edit-message new-species-message">Bitte Eingaben ausfüllen und auf „Eingaben prüfen“ klicken.</p>
@@ -402,12 +442,14 @@
               <div><dt>URL-Slug</dt><dd data-derived="slug"></dd></div>
               <div><dt>Assetordner</dt><dd data-derived="assetDirectory"></dd></div>
             </dl>
+            <ul class="new-species-general-changes" hidden></ul>
             <p class="new-species-json-label">Neuer Arteintrag</p>
             <pre class="new-species-json"></pre>
             <p class="edit-warning">
               Nach dem Artportrait-Schritt wird die Art lokal angelegt und der Suchlauf gestartet.
             </p>
           </section>
+          <button type="button" class="new-species-restore-archived" hidden>Archivierte Art wiederherstellen</button>
         </section>
 
         <section class="new-species-step new-species-portrait" data-new-species-step="2" hidden>
@@ -441,7 +483,7 @@
 
           <details class="portrait-prompt-details new-species-portrait-prompt-details" hidden>
             <summary>Prompt anzeigen</summary>
-            <pre class="new-species-portrait-prompt"></pre>
+            <pre class="new-species-portrait-prompt portrait-prompt-preview"></pre>
           </details>
 
           <label class="asset-file-field portrait-file-field new-species-portrait-file-field">
@@ -502,12 +544,18 @@
           <section class="new-species-done" hidden></section>
         </section>
 
+        <section class="new-species-shared-media" hidden></section>
+        <p class="edit-message new-species-shared-abort-message" role="status" hidden></p>
+        <p class="edit-message new-species-shared-name-message" role="status" hidden></p>
+
           <div class="edit-actions">
             <button class="new-species-cancel" type="button">Abbrechen</button>
+            <button class="new-species-shared-name-retry" type="button" hidden>Namenswahl auf diesem PC erneut speichern</button>
             <button class="danger new-species-abort-button" type="button" hidden>Artanlage abbrechen</button>
           <button class="new-species-back-button" type="button" hidden>Zurück</button>
           <button class="edit-preview-button new-species-preview-button" type="submit">Eingaben prüfen</button>
           <button class="edit-preview-button new-species-next-button" type="button" disabled hidden>Nächster Schritt</button>
+          <button class="edit-save-button new-species-page-button" type="button" hidden>Artseite vorbereiten</button>
           <button class="edit-save-button new-species-save-button" type="button" disabled hidden>Fenster schließen</button>
         </div>
       </form>
@@ -526,26 +574,25 @@
 
         <p class="edit-message pipeline-message" hidden></p>
         <div id="pipeline-mode-choice" class="pipeline-mode-choice">
-          <details class="action-group" open>
+          <details id="shared-database-actions" class="action-group" hidden>
             <summary>
-              <strong>Artdaten und Medien aktualisieren</strong>
-              <span>Daten aktualisieren: Umfang wählen, danach Vorschau prüfen</span>
+              <strong>Artdaten und Medien prüfen</strong>
+              <span>Arten auswählen, Vorschläge prüfen und ausgewählte Änderungen abgleichen</span>
             </summary>
             <div class="action-group-buttons">
-              <button type="button" data-pipeline-mode="all">
-                <strong>Alle Arten aktualisieren</strong>
-                <span>Vollständiger Lauf über die gesamte Artenliste</span>
-              </button>
-              <button type="button" data-pipeline-mode="missing">
-                <strong>Neue/Unvollständige Arten aktualisieren</strong>
-                <span>Nur Arten mit fehlenden Daten oder Assets</span>
-              </button>
+              <button type="button" data-shared-pipeline-mode="all"><strong>Alle Arten aktualisieren</strong><span>Fachdaten und Medien im Artbestand prüfen</span></button>
+              <button type="button" data-shared-pipeline-mode="missing"><strong>Unvollständige Arten</strong><span>Arten mit fehlenden Daten oder Medien</span></button>
+              <button type="button" data-shared-pipeline-mode="manual-maps"><strong>Karten prüfen</strong><span>Arten mit geschützten oder fehlenden Karten</span></button>
+              <button type="button" data-shared-pipeline-mode="nc-sounds"><strong>Tierstimmen prüfen</strong><span>Arten mit NC-Aufnahmen oder ohne Ton</span></button>
+              <button type="button" data-shared-workspace-action="refresh"><strong>Serverstand lesen</strong><span>Artbestand auf diesem PC aktualisieren</span></button>
+              <button type="button" data-shared-workspace-action="sync"><strong>Änderungen abgleichen</strong><span>Vorgemerkte Änderungen dieser Anmeldung übertragen</span></button>
+              <button type="button" data-shared-website-publication hidden><strong>Website-Übernahme prüfen</strong><span>Offene FN-Daten und Dateien auf diesem PC anzeigen</span></button>
             </div>
           </details>
 
           <details class="action-group taxonomy-maintenance-group" open>
             <summary>
-              <strong>Taxonomiedatenbank</strong>
+              <strong id="pipeline-taxonomy-label">Taxonomiedatenbank</strong>
               <span>Aktualität, Umfang und Konflikte verwalten</span>
             </summary>
             <div class="taxonomy-maintenance-panel">
@@ -584,6 +631,7 @@
                 hidden
               ></progress>
               <p id="taxonomy-master-progress-detail" class="taxonomy-master-progress-detail" hidden></p>
+              <p id="taxonomy-bootstrap-status" class="taxonomy-master-progress-detail" role="status" hidden></p>
               <div id="taxonomy-master-diff" class="taxonomy-master-diff" hidden></div>
               <div id="taxonomy-master-conflicts" class="taxonomy-master-conflicts" hidden></div>
               <details id="taxonomy-master-technical-details" class="taxonomy-master-technical-details" hidden>
@@ -605,6 +653,10 @@
                   <strong>Datenbank aktualisieren</strong>
                   <span id="taxonomy-database-current-version">Aktueller Stand wird geprüft…</span>
                 </button>
+                <button type="button" id="taxonomy-catalog-usage-confirm" disabled>
+                  <strong>FN-Nutzung bestätigen …</strong>
+                  <span id="taxonomy-catalog-usage-feedback" aria-live="polite">In Lightroom erfasste Kataloge prüfen und registrieren</span>
+                </button>
                 <button type="button" data-taxonomy-database-action="open">
                   <strong>In Datenbank suchen und Namen korrigieren</strong>
                   <span>Offene Prüfungen und gezielte Namenskorrekturen</span>
@@ -624,22 +676,9 @@
 
           <details id="pipeline-more-actions" class="action-group database-more-actions">
             <summary>
-              <strong>Weitere Aktionen</strong>
+              <strong id="pipeline-other-actions-label">Weitere Aktionen</strong>
               <span>Gezielte Medienprüfung, Einrichtung, Sicherung und Wiederherstellung</span>
             </summary>
-            <section class="action-subgroup">
-              <h4>Gezielte Karten- und Soundsuche</h4>
-              <div class="action-group-buttons">
-                <button type="button" data-pipeline-mode="manual-maps">
-                  <strong>Geschützte und fehlende Karten erneut suchen</strong>
-                  <span>Geschützte und fehlende Karten erneut bei IUCN prüfen</span>
-                </button>
-                <button type="button" data-pipeline-mode="nc-sounds">
-                  <strong>NC- und fehlende Sounds erneut suchen</strong>
-                  <span>NC-Sounds auf freie Alternativen prüfen und fehlende Sounds suchen</span>
-                </button>
-              </div>
-            </section>
             <section class="action-subgroup">
               <h4>Taxonomie: Einrichtung und Wiederherstellung</h4>
               <div class="action-group-buttons taxonomy-database-actions">
@@ -678,24 +717,13 @@
                 </button>
               </div>
             </section>
-            <details class="action-group action-group-danger">
-              <summary>
-                <strong>Wartung</strong>
-                <span>Dauerhafte Bereinigung verwaister Daten</span>
-              </summary>
-              <div class="action-group-buttons">
-                <button class="danger" type="button" data-pipeline-mode="cleanup">
-                  <strong>Bereinigen</strong>
-                  <span>Verwaiste Daten und Assets dauerhaft löschen</span>
-                </button>
-              </div>
-            </details>
           </details>
         </div>
         <section class="edit-preview pipeline-preview" hidden>
           <h4 id="pipeline-preview-title">Vorschau</h4>
           <div id="pipeline-preview-content"></div>
           <p id="pipeline-warning" class="edit-warning"></p>
+          <button type="button" id="shared-website-transfer-preview" class="edit-preview-button" hidden>Gesamte Website-Übertragung prüfen</button>
         </section>
         <p id="pipeline-status-detail" class="pipeline-dialog-status">Kein Lauf aktiv.</p>
         <details id="pipeline-log-details" class="pipeline-log-details" hidden>
@@ -769,15 +797,16 @@
           <div>
             <p class="edit-eyebrow">Einstellungen</p>
             <h3 id="settings-dialog-title">Einstellungen</h3>
-            <p>Projektverbindung und lokaler Sicherungspfad</p>
+            <p>Projektverbindung und Sicherungspfad</p>
           </div>
           <button class="edit-close settings-cancel" type="button" aria-label="Dialog schließen">×</button>
         </header>
 
         <section class="settings-project-connection">
-          <h4>Gemeinsames Projekt</h4>
-          <p>Persönlich anmelden und den gemeinsamen FN-Bestand lesen. Bearbeitungen benötigen zusätzlich den Bearbeitungsmodus und passende Projektrechte.</p>
-          <button id="shared-project-open" type="button">Projektverbindung und Anmeldung</button>
+          <h4>Projektverbindung</h4>
+          <p>Melde dich persönlich an, um den Artbestand zu laden. Zum Bearbeiten brauchst du den Bearbeitungsmodus und passende Projektrechte.</p>
+          <button id="shared-project-open" type="button" class="edit-control edit-preview-button">Projektverbindung und Anmeldung</button>
+          <button id="lightroom-handoff-open" type="button" class="edit-control edit-preview-button" hidden>Lightroom-Katalog</button>
         </section>
         <div class="edit-fields settings-fields">
           <label>
@@ -805,6 +834,84 @@
           <button class="edit-save-button settings-save-button" type="submit">Speichern</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="lightroom-handoff-dialog" class="edit-dialog lightroom-handoff-dialog" aria-labelledby="lightroom-handoff-title">
+      <div class="edit-form">
+        <header class="edit-dialog-header">
+          <h3 id="lightroom-handoff-title">Gemeinsamer Lightroom-Katalog</h3>
+          <button class="edit-close" type="button" data-lightroom-close aria-label="Dialog schließen">×</button>
+        </header>
+
+        <section class="lightroom-handoff-overview" aria-labelledby="lightroom-handoff-status">
+          <h4 id="lightroom-handoff-status" role="status">Katalogstand wird geladen …</h4>
+          <p id="lightroom-handoff-summary" hidden></p>
+          <label id="lightroom-handoff-working-copy" hidden>
+            Deine Arbeitskopie
+            <input id="lightroom-handoff-working-path" type="text" readonly spellcheck="false">
+          </label>
+          <button type="button" class="edit-control edit-preview-button" data-lightroom-action="open" hidden>In Lightroom öffnen</button>
+          <p id="lightroom-handoff-hint" hidden></p>
+          <button id="lightroom-handoff-enable-editing" type="button" class="edit-control edit-preview-button" hidden>Bearbeitungsmodus einschalten</button>
+        </section>
+
+        <section id="lightroom-handoff-recovery-review" class="lightroom-handoff-setup" aria-labelledby="lightroom-handoff-recovery-review-title" hidden>
+          <h4 id="lightroom-handoff-recovery-review-title">Wiederanlauf nach PC-Ausfall</h4>
+          <p id="lightroom-handoff-recovery-status" class="lightroom-handoff-recovery-detail" role="status"></p>
+          <p class="lightroom-handoff-recovery-detail">Zwei unterschiedliche Admin-Konten bestätigen den zuletzt geprüften NAS-Stand. Prüft vorher, ob neuere Änderungen vom bisherigen PC gesichert werden können.</p>
+          <div class="edit-actions lightroom-handoff-actions">
+            <button type="button" class="edit-preview-button" data-lightroom-action="recovery-propose" hidden>Wiederanlauf anfragen</button>
+            <button type="button" data-lightroom-action="recovery-cancel" hidden>Anfrage zurückziehen</button>
+            <button type="button" class="edit-save-button" data-lightroom-action="recovery-approve" hidden>NAS-Stand freigeben</button>
+          </div>
+        </section>
+
+        <section id="lightroom-handoff-retired" class="lightroom-handoff-overview lightroom-handoff-setup" aria-labelledby="lightroom-handoff-retired-title" hidden>
+          <h4 id="lightroom-handoff-retired-title">Frühere Arbeitskopie</h4>
+          <p id="lightroom-handoff-retired-note" role="status"></p>
+          <label id="lightroom-handoff-retired-copy" hidden>
+            Aufbewahrter Katalog
+            <input id="lightroom-handoff-retired-path" type="text" readonly spellcheck="false">
+          </label>
+          <button type="button" class="edit-control edit-preview-button" data-lightroom-action="recovery-check-local" hidden>Frühere Arbeitskopie prüfen</button>
+        </section>
+
+        <details id="lightroom-handoff-setup" class="lightroom-handoff-setup" hidden>
+          <summary>Ordner auf diesem PC einrichten</summary>
+          <div class="lightroom-handoff-choice">
+            <div><strong>Gemeinsame Ablage auf dem NAS</strong><span id="lightroom-handoff-archive-choice"></span></div>
+            <button type="button" class="edit-control edit-preview-button" data-lightroom-pick="archiveRoot">NAS-Ordner auswählen</button>
+          </div>
+          <div class="lightroom-handoff-choice">
+            <div><strong>Arbeitskopien auf diesem PC</strong><span id="lightroom-handoff-work-choice"></span></div>
+            <button type="button" class="edit-control edit-preview-button" data-lightroom-pick="workRoot">Lokalen Ordner auswählen</button>
+          </div>
+          <div class="edit-actions"><button type="button" class="edit-save-button" data-lightroom-action="configure">Ordner speichern</button></div>
+        </details>
+
+        <section id="lightroom-handoff-first" class="lightroom-handoff-setup" aria-labelledby="lightroom-handoff-first-title" hidden>
+          <h4 id="lightroom-handoff-first-title">Ersten Katalogstand bereitstellen</h4>
+          <div class="lightroom-handoff-choice">
+            <span id="lightroom-handoff-source-choice"></span>
+            <button type="button" class="edit-control edit-preview-button" data-lightroom-pick="catalogPath">Katalogdatei auswählen</button>
+          </div>
+          <label class="lightroom-handoff-legacy" id="lightroom-handoff-legacy-wrap" hidden>
+            <input id="lightroom-handoff-legacy" type="checkbox">
+            Der ältere Katalog hat nachweislich keine Lightroom-Begleitdatei.
+          </label>
+          <div class="edit-actions"><button type="button" class="edit-save-button" data-lightroom-action="register">Ersten Stand bereitstellen</button></div>
+        </section>
+
+        <p id="lightroom-handoff-message" class="edit-message" role="status" hidden></p>
+        <footer class="edit-actions lightroom-handoff-actions">
+          <button type="button" data-lightroom-close>Schließen</button>
+          <button type="button" class="edit-preview-button" data-lightroom-action="refresh">Stand neu laden</button>
+          <button type="button" class="edit-save-button" data-lightroom-action="take" hidden>Katalog übernehmen</button>
+          <button type="button" class="edit-save-button" data-lightroom-action="resume" hidden>Übergabe fortsetzen</button>
+          <button type="button" class="edit-save-button" data-lightroom-action="reconnect" hidden>Arbeitskopie wieder verbinden</button>
+          <button type="button" class="edit-save-button" data-lightroom-action="return" hidden>Katalog zurückgeben</button>
+        </footer>
+      </div>
     </dialog>
 
     <dialog
@@ -958,6 +1065,7 @@
     <script src="/app-editor-portrait.js" defer></script>
     <script src="/app-editor-general.js" defer></script>
     <script src="/app-editor-taxonomy.js" defer></script>
+    <script src="/app-editor-rubrics.js" defer></script>
     <script src="/app-species-editor.js" defer></script>
     <script src="/app-settings.js" defer></script>
     <script src="/app-media.js" defer></script>
@@ -966,11 +1074,13 @@
     <script src="/app-language-check.js" defer></script>
     <script src="/app-website-alt-texts.js" defer></script>
     <script src="/app-website-alt-sync.js" defer></script>
+    <script src="/app-website-alt-adoption.js" defer></script>
     <script src="/app-local-ai.js" defer></script>
     <script src="/app-species-conflicts.js" defer></script>
+    <script src="/app-shared-species-lifecycle.js" defer></script>
     <script src="/vendor/qrcode-generator-2.0.4.js" defer></script>
     <script src="/app-shared-project.js" defer></script>
-    <script src="/app-shared-import.js" defer></script>
+    <script src="/app-lightroom-handoff.js" defer></script>
     <script src="/app-detail-view.js" defer></script>
     <script src="/app-selection.js" defer></script>
     <script src="/app-asset-review.js" defer></script>

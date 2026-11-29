@@ -4,18 +4,31 @@ import { SPECIES_RECORD_TYPE, validateSpeciesRecord, validateSharedSpecies, guar
 import { canonicalJson, objectJson, transportJson, digest, tokenHash } from "./security.mjs";
 import { validateWebsiteAltObject, WEBSITE_ALT_TYPE } from "./website-alt-sync.mjs";
 import { PAGE_AUTHORING_TYPE, validatePageAuthoringServerEvidence } from "../page-authoring/shared.mjs";
+import { CURRENT_PAGE_TEMPLATE_ID } from "../page-authoring/templates.mjs";
 import { check, ProjectError } from "./errors.mjs";
+import { EDITOR_PROTOCOL, EDITOR_PROTOCOL_HEADER, EDITOR_UPDATE_MESSAGE, EDITOR_UPDATE_REQUIRED,
+  isEditorProtocol, LEGACY_EDITOR_PROTOCOL } from "./editor-protocol.mjs";
 import { createClientImageMedia } from "./client-image-media.mjs";
-import { buildPageEditorialAdoption } from "./species-editorial-adoption.mjs";
+import { buildPageEditorialAdoption, isPageEditorialAdoptionChange } from "./species-editorial-adoption.mjs";
 import { createClientNormalMedia } from "./client-normal-media.mjs";
 import { validateReaderApprovalPreview } from "./reader-approval.mjs";
 import { speciesEnrichmentSourceBindings, SPECIES_ENRICHMENT_MARKER, SPECIES_ENRICHMENT_REQUEST_BYTES } from "./species-enrichment.mjs";
 import { normalMediaBinding, NORMAL_MEDIA_SLOTS } from "./normal-media.mjs";
 import { SHARED_MEDIA_LIMITS } from "./shared-media-budget.mjs";
+import { validateWebsiteTextReservationInput } from "./website-text-reservations.mjs";
+import { lightroomHandoffData, lightroomHandoffPath, readLightroomHandoffRequest } from "./client-lightroom-handoff.mjs";
 
 const EDITORIAL_PREVIEW_TTL = 10 * 60 * 1000, EDITORIAL_PREVIEW_LIMIT = 64;
 const EDITORIAL_ROLES = ["admin", "publisher", "contributor"];
 const editorialChangedMessage = "Seite, Artgrundlage, Projekt, Person oder Rolle wurden seit der Vorschau geändert. Bitte den aktuellen Stand erneut prüfen.";
+const websiteReservationPath = "website-text-reservation";
+const websiteReservationBindingChanged = "website_text_reservation_binding_changed";
+
+function confirmedMinimumEditorProtocol(response) {
+  const minimum = Object.hasOwn(response, "minimumEditorProtocol") ? response.minimumEditorProtocol : LEGACY_EDITOR_PROTOCOL;
+  check(isEditorProtocol(minimum), 502, "invalid_response", "Die Mindestanforderung des Projektdiensts ist ungültig. Gespeicherte Entwürfe bleiben erhalten.");
+  return minimum;
+}
 
 export function createMemoryCredentialStore() {
   const values = new Map();
@@ -62,30 +75,54 @@ function conflictData(value) {
     "createdAt", "resolvedAt", "resolvedBy", "resolution", "resultingRevision"].map((key) => [key, value[key] ?? null]));
 }
 
-/** Desktop facade. Returned values never contain credentials. No legacy-file writes. */
+function websiteReservationData(value, input) {
+  const state = { acquire: "reserved", mark: "writing", assert: "writing", cancel: "cancelled", finish: input.outcome }[input.action];
+  check(value && !Array.isArray(value) && Object.keys(value).length === 4 && value.operationId === input.operationId
+    && value.collectionId === input.collectionId && value.path === input.path && value.state === state,
+  502, "invalid_response", "Der Dienst hat die Website-Reservierung nicht eindeutig bestätigt.");
+  return { operationId: value.operationId, collectionId: value.collectionId, path: value.path, state: value.state };
+}
+
+/** Desktop facade. Only the native update callback can obtain a project session token. */
 export function createSharedProjectClient({ filename, localStorageConfirmed = false, credentialStore = createMemoryCredentialStore(),
   fetchImpl = globalThis.fetch, allowLoopbackHttp = false, requestTimeoutMs = 15000, imageRequestTimeoutMs = 150000, imageDecode, imageDecodeOptions, mediaBudgetReader,
-  editorialClock = () => performance.now(), audioDecode, audioDecodeOptions } = {}) {
+  lightroomVerificationTimeoutMs = 300000, editorialClock = () => performance.now(), audioDecode, audioDecodeOptions } = {}) {
   check(credentialStore && ["get", "set", "delete"].every((key) => typeof credentialStore[key] === "function"),
     400, "invalid_credentials", "Ein sicherer Anmeldespeicher ist erforderlich.");
   check(Number.isSafeInteger(imageRequestTimeoutMs) && imageRequestTimeoutMs > 0 && imageRequestTimeoutMs <= 180000,
     400, "invalid_timeout", "Der Bildtransfer benötigt eine begrenzte eigene Zeitgrenze.");
+  check(Number.isSafeInteger(lightroomVerificationTimeoutMs) && lightroomVerificationTimeoutMs > 0 && lightroomVerificationTimeoutMs <= 900000,
+    400, "invalid_timeout", "Die Lightroom-Paketprüfung benötigt eine begrenzte eigene Zeitgrenze.");
   check(typeof editorialClock === "function", 400, "invalid_clock", "Die redaktionelle Vorschau benötigt eine lokale Zeitprüfung.");
   const store = createSharedProjectClientStore({ filename, localStorageConfirmed });
   let active = store.active(), credentials = null, connection = "disconnected", lastError = null, closing = false, closed = false;
+  let minimumEditorProtocol = active ? store.minimumEditorProtocol(active.id) : LEGACY_EDITOR_PROTOCOL;
+  let editorWriteRejected = false;
   let chain = Promise.resolve();
   const requests = new Set();
   const editorialPreviews = new Map();
+  const supportsDesktopRenewal = credentialStore.supportsDesktopRenewal === true;
   const credentialKey = (binding) => `fn-shared-project:${binding.id}`;
   const ready = (async () => {
     if (active) {
       try { credentials = await credentialStore.get(credentialKey(active)); }
       catch { lastError = "credential_store_error"; credentials = null; }
       if (credentials && (credentials.projectId !== active.projectId || credentials.userId !== active.userId || credentials.baseUrl !== active.baseUrl)) credentials = null;
+      if (!supportsDesktopRenewal && tokenHash(credentials?.deviceToken, "w")) credentials = null;
       connection = credentials ? "offline" : "authentication-required";
     }
   })();
   function ensureOpen() { check(!closing && !closed, 409, "client_closed", "Die Projektverbindung wird geschlossen."); }
+  function rememberEditorProtocol(minimum, previousBindingId = active.id) {
+    if (minimum !== minimumEditorProtocol || previousBindingId !== active.id) store.saveMinimumEditorProtocol(active.id, minimum);
+    minimumEditorProtocol = minimum;
+    editorWriteRejected = false;
+  }
+  function editorUpdateRequired() {
+    return Boolean(active && credentials?.scope === "full" && EDITORIAL_ROLES.includes(active.user?.role)
+      && (minimumEditorProtocol > EDITOR_PROTOCOL || editorWriteRejected));
+  }
+  const assertEditorCompatible = () => check(!editorUpdateRequired(), 409, EDITOR_UPDATE_REQUIRED, EDITOR_UPDATE_MESSAGE);
   function run(fn) {
     if (closing || closed) return Promise.reject(new ProjectError(409, "client_closed", "Die Projektverbindung ist geschlossen."));
     const operation = chain.then(async () => { await ready; ensureOpen(); return fn(); });
@@ -114,15 +151,16 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
     }
     credentials = next;
   }
-  async function request(baseUrl, pathname, { method = "GET", token, data, buffer, headers = {}, responseType = "json", maxResponseBytes, apiVersion = 1, signal } = {}) {
+  async function request(baseUrl, pathname, { method = "GET", token, data, buffer, headers = {}, responseType = "json", maxResponseBytes, apiVersion = 1, signal, timeoutMs } = {}) {
     ensureOpen();
     check([1, 2].includes(apiVersion) && (apiVersion === 1 || /^species\/[a-z0-9-]+\/approval-preview$/.test(pathname))
       && (signal === undefined || signal instanceof AbortSignal), 400, "invalid_request", "Die Anfrage benötigt ihren vorgesehenen Dienstweg und ein gültiges Abbruchsignal.");
     const controller = new AbortController(); requests.add(controller);
-    const timeout = setTimeout(() => controller.abort(), buffer !== undefined || responseType === "buffer" ? imageRequestTimeoutMs : requestTimeoutMs);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs ?? (buffer !== undefined || responseType === "buffer" ? imageRequestTimeoutMs : requestTimeoutMs));
     try {
       const response = await fetchImpl(`${baseUrl}/api/v${apiVersion}/${pathname}`, { method, redirect: "manual", signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
-        headers: { ...headers, ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
+        headers: { ...headers, [EDITOR_PROTOCOL_HEADER]: String(EDITOR_PROTOCOL),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(data !== undefined ? { "Content-Type": "application/json" } : {}),
           ...([WEBSITE_ALT_TYPE, PAGE_AUTHORING_TYPE].includes(data?.data?.type) ? { "X-Shared-Object-Type": data.data.type }
             : data?.data?.type === SPECIES_RECORD_TYPE && data.data.schemaVersion === 2 ? { "X-Shared-Object-Type": "fn-species-record-v2" } : {}) },
         body: buffer ?? (data === undefined ? undefined : pathname === "changes" && headers["X-Shared-Object-Type"] === SPECIES_ENRICHMENT_MARKER
@@ -131,7 +169,8 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       check(response.url === "" || new URL(response.url).origin === baseUrl, 502, "redirect_rejected", "Eine fremde Antwortadresse wurde abgewiesen.");
       const binaryLimit = /^normal-media\/normal-[a-f0-9]{64}\/content$/.test(pathname) ? 50 * 1024 * 1024 : 20 * 1024 * 1024;
       const limit = responseType === "buffer" ? Math.min(maxResponseBytes ?? binaryLimit, binaryLimit) : pathname.startsWith("objects/page") ? 4 * 1024 * 1024 + 32 * 1024
-        : /^conflicts\/[a-f0-9-]+(?:\/resolve)?$/.test(pathname) ? 13 * 1024 * 1024 : 8 * 1024 * 1024;
+        : /^conflicts\/[a-f0-9-]+(?:\/resolve)?$/.test(pathname) ? 13 * 1024 * 1024
+        : [websiteReservationPath, lightroomHandoffPath].includes(pathname) ? 4096 : 8 * 1024 * 1024;
       const length = Number(response.headers.get("content-length") ?? 0);
       check(length <= limit, 502, "response_too_large", "Die Dienstantwort ist zu groß.");
       const reader = response.body?.getReader();
@@ -169,26 +208,58 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
     check(active && credentials, 401, "authentication_required", "Bitte am Projektdienst anmelden.");
     let result = await request(active.baseUrl, pathname, { ...options, token: credentials.sessionToken });
     if (result.status === 401 && credentials.deviceToken) {
-      const refreshed = await request(active.baseUrl, "auth/refresh", { method: "POST", token: credentials.deviceToken });
+      const refreshed = await request(active.baseUrl, "auth/refresh", { method: "POST", token: credentials.deviceToken, signal: options.signal });
       if (refreshed.status === 200) {
+        const expectedScope = tokenHash(credentials.deviceToken, "w") ? "full" : "read";
+        check(refreshed.value.scope === expectedScope, 502, "invalid_response", "Die erneuerte Projektanmeldung hat einen unerwarteten Sitzungsumfang.");
         await persist(refreshed.value);
         result = await request(active.baseUrl, pathname, { ...options, token: credentials.sessionToken });
-      } else { await forget(); throw responseError(401); }
+      } else if ([401, 403].includes(refreshed.status)) {
+        await forget(); throw responseError(401);
+      } else throw responseError(refreshed.status);
     }
     if (result.status === 401) { await forget(); throw responseError(401); }
     if (result.status === 403) { connection = "forbidden"; throw responseError(403); }
     connection = "online";
+    if (result.status === 409 && result.value?.error?.code === EDITOR_UPDATE_REQUIRED) {
+      editorWriteRejected = true;
+      throw new ProjectError(409, EDITOR_UPDATE_REQUIRED, EDITOR_UPDATE_MESSAGE);
+    }
     return result;
   }
-  async function identity() {
-    const result = await authenticated("auth/me");
+  async function identity({ signal } = {}) {
+    const result = await authenticated("auth/me", { signal });
     if (result.status !== 200) throw responseError(result.status);
     if (result.value.projectId !== active.projectId || result.value.id !== active.userId) {
       await forget(); throw new ProjectError(409, "project_changed", "Der Dienst gehört zu einem anderen Projekt. Lokale Änderungen wurden nicht gesendet.");
     }
     if (result.value.role !== active.user.role) editorialPreviews.clear();
+    rememberEditorProtocol(confirmedMinimumEditorProtocol(result.value));
     store.updateUser(active.id, result.value); active = store.active();
     return result.value;
+  }
+  function lightroomBinding() {
+    check(active && credentials?.scope === "full" && active.user.role === "admin", 403, "forbidden",
+      "Für die Lightroom-Übergabe ist eine volle Admin-Anmeldung erforderlich.");
+    check(credentials.deviceId, 403, "lightroom_handoff_device_required", "Für die Lightroom-Übergabe ist eine gebundene Desktop-Anmeldung erforderlich.");
+    const current = store.active();
+    const { id, baseUrl, projectId, userId, user } = active;
+    check(current?.id === id && current.user.version === user.version && current.user.role === user.role,
+      409, "lightroom_handoff_binding_changed", "Die Anmeldung für die Lightroom-Übergabe wurde geändert. Bitte neu laden.");
+    const serverScope = digest(transportJson([baseUrl, projectId, userId]));
+    return { projectId, userId, userVersion: user.version, serverScope,
+      deviceBinding: digest(transportJson([baseUrl, projectId, userId, credentials.deviceId])) };
+  }
+  function assertLightroomBinding(expected) {
+    const current = lightroomBinding();
+    check(Object.keys(current).every(key => expected[key] === current[key]), 409, "lightroom_handoff_binding_changed",
+      "Die Anmeldung für die Lightroom-Übergabe wurde geändert. Bitte neu laden.");
+  }
+  async function lightroomAvailable() {
+    const response = await authenticated("capabilities", { headers: { "Cache-Control": "no-cache" } });
+    if (response.status === 404) return false;
+    if (response.status !== 200) throw actionError(response);
+    return capabilityData(response.value).lightroomHandoff === 1;
   }
   async function pull() {
     let pullId = null, snapshot, cursor = null, totalCount, count = 0;
@@ -255,6 +326,8 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
   function safeStatus() {
     return { connection, baseUrl: active?.baseUrl ?? null, projectId: active?.projectId ?? null,
       user: active?.user ?? null, readOnlySession: credentials ? credentials.scope !== "full" : true,
+      editorUpdateRequired: editorUpdateRequired(),
+      supportsDesktopRenewal, desktopRenewal: Boolean(tokenHash(credentials?.deviceToken, "w")),
       ...(active ? store.counts(active.id) : { pending: 0, conflicts: 0, otherProjectPending: 0 }),
       lastError, closed };
   }
@@ -265,16 +338,40 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
     502, "invalid_response", "Die Fähigkeiten des Projektdiensts sind nicht eindeutig bestätigt.");
     const editorial = Object.hasOwn(value, "pageEditorialAdoption"), versions = Object.hasOwn(value, "speciesRecordVersions");
     check(!editorial || value.pageEditorialAdoption === 1, 502, "invalid_response", "Die redaktionelle Übernahmefähigkeit ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "pageEditorialRubricChoices") || value.pageEditorialRubricChoices === 1, 502, "invalid_response",
+      "Die Auswahl abweichender Rubriktexte ist nicht gültig bestätigt.");
     check(!versions || Array.isArray(value.speciesRecordVersions) && value.speciesRecordVersions.length === 2
       && value.speciesRecordVersions[0] === 1 && value.speciesRecordVersions[1] === 2,
     502, "invalid_response", "Die unterstützten Artfassungen sind nicht gültig bestätigt.");
     check(!Object.hasOwn(value, "speciesCreation") || value.speciesCreation === 1, 502, "invalid_response", "Die gemeinsame Artanlage ist nicht gültig bestätigt.");
     check(!Object.hasOwn(value, "speciesEnrichment") || value.speciesEnrichment === 1, 502, "invalid_response", "Die Übernahme von Artvorschlägen ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "speciesLocalMediaReplacement") || value.speciesLocalMediaReplacement === 1, 502, "invalid_response",
+      "Der Austausch geprüfter lokaler Artdateien ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "speciesRubrics") || value.speciesRubrics === 1, 502, "invalid_response", "Die Unterstützung für Arttextrubriken ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "speciesPageRubrics") || value.speciesPageRubrics === 1, 502, "invalid_response", "Die Unterstützung für die erweiterten Artseitenrubriken ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "websiteTextReservations") || value.websiteTextReservations === 1, 502, "invalid_response", "Die Unterstützung für Website-Reservierungen ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "lightroomHandoff") || value.lightroomHandoff === 1, 502, "invalid_response", "Die Unterstützung für die Lightroom-Übergabe ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "websiteGalleryPartialReorder") || value.websiteGalleryPartialReorder === 1 && value.websiteTextReservations === 1,
+      502, "invalid_response", "Die Unterstützung für belegte Galerie-Zwischenstände ist nicht gültig bestätigt.");
     check(!Object.hasOwn(value, "normalMedia") || [0, 1].includes(value.normalMedia), 502, "invalid_response", "Die Artdateibereitstellung ist nicht gültig bestätigt.");
+    check(!Object.hasOwn(value, "speciesMediaMaintenance") || value.speciesMediaMaintenance === 1, 502, "invalid_response", "Die Medienpflege ist nicht gültig bestätigt.");
     return { schemaVersion: 1, projectId: value.projectId, user: { id: value.user.id, role: value.user.role }, speciesRecordVersion: 1, adminBoundImport: true,
       ...(editorial ? { pageEditorialAdoption: 1 } : {}), ...(versions ? { speciesRecordVersions: [1, 2] } : {}),
+      ...(value.pageEditorialRubricChoices === 1 ? { pageEditorialRubricChoices: 1 } : {}),
+      ...(value.pageEditorialWebsiteUrl === 1 ? { pageEditorialWebsiteUrl: 1 } : {}),
       ...(value.speciesCreation === 1 ? { speciesCreation: 1 } : {}), ...(value.speciesEnrichment === 1 ? { speciesEnrichment: 1 } : {}),
+      ...(value.speciesLocalMediaReplacement === 1 ? { speciesLocalMediaReplacement: 1 } : {}),
+      ...(value.speciesLifecycle === 1 ? { speciesLifecycle: 1 } : {}),
+      ...(value.speciesCreationCancellation === 1 ? { speciesCreationCancellation: 1 } : {}),
+      ...(value.speciesRename === 1 ? { speciesRename: 1 } : {}),
+      ...(value.speciesRubrics === 1 ? { speciesRubrics: 1 } : {}),
+      ...(value.speciesPageRubrics === 1 ? { speciesPageRubrics: 1 } : {}),
+      ...(value.websiteTextReservations === 1 ? { websiteTextReservations: 1 } : {}),
+      ...(value.lightroomHandoff === 1 ? { lightroomHandoff: 1 } : {}),
+      ...(value.websiteGalleryPartialReorder === 1 ? { websiteGalleryPartialReorder: 1 } : {}),
       ...(value.normalMedia === 1 ? { normalMedia: 1 } : {}),
+      ...(value.speciesMediaMaintenance === 1 ? { speciesMediaMaintenance: 1 } : {}),
+      ...(value.speciesIssueReports === 1 ? { speciesIssueReports: 1 } : {}),
       ...(value.devicePairing === 1 ? { devicePairing: 1 } : {}) };
   }
   function editorialNow() {
@@ -289,11 +386,13 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
   }
   function editorialScope() {
     ensureOpen(); check(active && credentials, 401, "authentication_required", "Bitte zuerst am gemeinsamen Projekt anmelden.");
+    assertEditorCompatible();
     check(credentials.scope === "full" && EDITORIAL_ROLES.includes(active.user.role), 403, "forbidden", "Die redaktionelle Übernahme benötigt eine volle redaktionelle Anmeldung.");
     return { bindingId: active.id, baseUrl: active.baseUrl, projectId: active.projectId, userId: active.userId, role: active.user.role };
   }
   function assertEditorialScope(expected) {
     ensureOpen();
+    assertEditorCompatible();
     const current = store.active();
     const matches = active && credentials && current && credentials.scope === "full"
       && [active, current].every(binding => binding.id === expected.bindingId && binding.baseUrl === expected.baseUrl
@@ -315,6 +414,11 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       && value.pageEditorialAdoption === 1 && Array.isArray(value.speciesRecordVersions) && value.speciesRecordVersions.length === 2
       && value.speciesRecordVersions[0] === 1 && value.speciesRecordVersions[1] === 2,
     409, "editorial_adoption_server_required", "Der Projektdienst bestätigt die geprüfte redaktionelle Artübernahme noch nicht. Es wurde nichts übernommen.");
+    return capabilityData(value);
+  }
+  function requireEditorialRubricSupport(supported) {
+    check(supported, 409, "editorial_rubric_choices_server_required",
+      "Der Projektdienst benötigt ein Update, bevor du abweichende Rubriktexte übernehmen kannst. Gespeicherte Entwürfe bleiben erhalten.");
   }
   async function editorialCandidate(pageId, speciesId, expectedBinding) {
     check(typeof pageId === "string" && /^fn-species-page-[a-f0-9]{64}$/.test(pageId)
@@ -327,7 +431,8 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
     // also bind the capability response after the potentially multi-page pull.
     await editorialSupport(binding);
     await pull(); assertEditorialScope(binding);
-    await editorialSupport(binding);
+    const support = await editorialSupport(binding);
+    const rubricChoicesAvailable = support.pageEditorialRubricChoices === 1;
     await identity(); assertEditorialScope(binding);
     const pageObject = store.get(binding.bindingId, "page", pageId, { serverOnly: true });
     const speciesObject = store.get(binding.bindingId, "species", speciesId, { serverOnly: true });
@@ -335,15 +440,16 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       && !store.conflicts(binding.bindingId).some(conflict => conflict.kind === "page" && conflict.objectId === pageId
         || conflict.kind === "species" && conflict.objectId === speciesId),
     409, "pending_review", "Bitte lokale Änderungen oder Konflikte dieser Seite und Art zuerst klären. Alle Entwürfe bleiben erhalten.");
+    const sources = { pageObject, speciesObject, projectId: binding.projectId, adoptWebsiteUrl: support.pageEditorialWebsiteUrl === 1,
+      actor: { id: binding.userId, projectId: binding.projectId, role: binding.role } };
     let candidate;
-    try { candidate = buildPageEditorialAdoption({ pageObject, speciesObject, projectId: binding.projectId,
-      actor: { id: binding.userId, projectId: binding.projectId, role: binding.role } }); }
+    try { candidate = buildPageEditorialAdoption(sources); }
     catch (error) {
       if (expectedBinding && error instanceof ProjectError && error.status === 409)
         throw new ProjectError(409, "editorial_adoption_changed", editorialChangedMessage);
       throw error;
     }
-    return { binding, candidate, beforeEditorial: speciesObject.data.editorial };
+    return { binding, candidate, sources, beforeEditorial: speciesObject.data.editorial, rubricChoicesAvailable };
   }
   function editorialCandidateHash(candidate) {
     // Hash each bounded object separately: no aggregate record/history limit.
@@ -424,8 +530,49 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       approval_review_changed: "Artfassung, Projekt, Person oder Rolle wurden seit der Freigabevorschau geändert. Bitte neu prüfen; alle Entwürfe bleiben erhalten.",
       editorial_adoption_changed: "Seite oder Artgrundlage haben sich seit der redaktionellen Übernahme geändert. Der lokale Entwurf bleibt erhalten; bitte vor einer neuen Übernahme erneut prüfen.",
       editorial_adoption_review_required: "Die redaktionelle Übernahme benötigt eine neue ausdrückliche Prüfung. Der lokale Entwurf bleibt erhalten und wird nicht automatisch ersetzt.",
+      invalid_website_text_reservation: "Die Website-Reservierung ist ungültig. Bitte die Artseite erneut prüfen.",
+      website_text_reservation_binding_changed: "Projekt, Person oder Berechtigung für die Website-Reservierung wurden geändert.",
+      website_text_reservation_busy: "Für diese Website-Artseite ist bereits eine Aktualisierung reserviert.",
+      website_text_reservation_changed: "Die Reservierung oder die freigegebene Artfassung wurde geändert. Bitte den aktuellen Stand prüfen.",
+      website_text_reservation_not_found: "Diese Website-Reservierung wurde nicht gefunden.",
+      website_gallery_partial_reorder_server_required: "Der Projektdienst braucht ein Update, um einen belegten Galerie-Zwischenstand abzuschließen.",
+      lightroom_handoff_invalid_input: "Katalogfassung, Zuteilung und Bestätigung müssen eindeutig sein.",
+      lightroom_handoff_invalid_state: "Die gespeicherte Lightroom-Übergabe ist widersprüchlich.",
+      lightroom_handoff_uninitialized: "Zuerst einen geprüften Lightroom-Katalogstand registrieren.",
+      lightroom_handoff_already_initialized: "Für das Projekt ist bereits ein gemeinsamer Lightroom-Katalog registriert.",
+      lightroom_handoff_closed: "Diese Lightroom-Zuteilung wurde bereits zurückgegeben.",
+      lightroom_handoff_head_changed: "Der gemeinsame Lightroom-Katalogstand wurde inzwischen geändert. Bitte neu laden.",
+      lightroom_handoff_in_use: "Der Lightroom-Katalog ist bereits einem PC zugeteilt.",
+      lightroom_handoff_receipt_changed: "Die gespeicherte Rückgabe entspricht einer anderen Anmeldung oder Fassung.",
+      lightroom_handoff_not_holder: "Nur der PC mit der aktuellen Zuteilung kann die Fassung zurückgeben.",
+      lightroom_handoff_package_reused: "Die Rückgabe benötigt eine neue Fassung in einem eigenen Übergabeordner.",
+      lightroom_handoff_verifying: "Ein Lightroom-Übergabepaket wird bereits geprüft. Bitte danach erneut versuchen.",
+      lightroom_handoff_package_unavailable: "Der Projektdienst konnte die Dateien des Übergabepakets nicht verifizieren.",
+      lightroom_handoff_package_changed: "Das Übergabepaket gehört nicht zum gebundenen Katalog oder Ausgangsstand.",
+      lightroom_handoff_companion_missing: "Die bisherigen Lightroom-Begleitdaten fehlen im Rückgabepaket.",
+      lightroom_handoff_checkout_changed: "Die gespeicherte Zuteilung hat einen anderen Wiederverbindungsnachweis.",
+      lightroom_handoff_reconnect_denied: "Diese Anmeldung konnte die gespeicherte Lightroom-Zuteilung nicht wieder verbinden.",
+      lightroom_handoff_reconnect_unavailable: "Der Dienst kann diese Geräteanmeldung derzeit nicht wieder mit der Lightroom-Arbeitskopie verbinden.",
+      lightroom_handoff_return_recovery_denied: "Der Dienst konnte die Bestätigung für genau diese Rückgabe nicht abrufen.",
+      lightroom_handoff_return_recovery_unavailable: "Die bisherige Geräteanmeldung erlaubt den Abruf dieser Rückgabebestätigung derzeit nicht.",
+      lightroom_handoff_recovery_ineligible: "Die aktuelle Zuteilung erfüllt die Voraussetzungen für diesen Wiederanlauf nicht mehr.",
+      lightroom_handoff_recovery_changed: "Der Wiederanlauf oder der geprüfte Katalogstand hat sich geändert. Bitte neu laden.",
+      lightroom_handoff_recovery_pending: "Für diese Zuteilung wartet bereits ein Antrag auf die zweite Bestätigung.",
+      lightroom_handoff_recovery_second_admin: "Eine zweite Person mit einem eigenen Admin-Konto muss den Wiederanlauf bestätigen.",
+      lightroom_handoff_recovery_not_proposer: "Nur das Admin-Konto, das den Antrag gestellt hat, kann ihn zurücknehmen.",
+      lightroom_handoff_retired: "Diese frühere Lightroom-Zuteilung wurde beim Wiederanlauf aufgehoben.",
+      lightroom_handoff_retirement_unknown: "Für genau diese frühere Zuteilung liegt keine bestätigte Aufhebung vor.",
       species_enrichment_changed: "Die Artfassung oder Benutzerbindung wurde geändert. Der gespeicherte Vorschlag bleibt erhalten und muss erneut geprüft werden.",
       species_enrichment_review_changed: "Der Dienst konnte die geprüfte Zielfassung nicht bestätigen. Der Vorschlag bleibt erhalten und muss erneut geprüft werden.",
+      species_media_maintenance_changed: "Die gemeinsame Artfassung wurde inzwischen geändert. Bitte die Art erneut öffnen.",
+      species_media_no_backup: "Für diese Artdatei liegt noch keine frühere Fassung vor.",
+      species_media_backup_unavailable: "Geprüfte Originaldateien fehlen im Projektdienst. Die Artfassung bleibt erhalten.",
+      species_media_history_changed: "Diese frühere Dateifassung gehört zu einer anderen Artablage.",
+      species_media_gallery_changed: "Die Dateikennung wird bereits mit einer anderen Fassung in der Galerie verwendet.",
+      species_media_already_missing: "Diese Artdatei ist bereits entfernt.",
+      species_media_confirmation_expired: "Bitte die aktuelle Dateivorschau erneut prüfen und bestätigen.",
+      species_sound_source_unavailable: "Die aktuelle Tonquelle ist nicht eindeutig vorhanden oder wurde bereits abgelehnt.",
+      species_sound_no_rejections: "Für diese Art wurden keine Tonquellen abgelehnt.",
       reader_catalog_version_required: "Der Projektdienst benötigt zuerst die aktuelle Unterstützung der redaktionellen Artinhalte. Der lokale Entwurf bleibt erhalten.",
       media_binding_changed: "Projekt, Person oder Rolle wurde während der Bildübernahme geändert. Bilddatei und Entwurf bleiben erhalten.",
       image_media_changed: "Der unveränderliche Bildquellenbeleg wurde nicht bestätigt. Bilddatei und Entwurf bleiben erhalten.",
@@ -438,9 +585,31 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       normal_media_too_large: "Die Artdatei überschreitet die zulässige Bereitstellungsgröße. Das Original bleibt erhalten.",
       invalid_normal_media: "Die Artdatei stimmt nicht vollständig mit ihrem geprüften Originalbeleg überein.",
       reader_media_required: "Die Leserfassung benötigt zuerst ihre fehlenden Dateien und eine neue Vorschau.",
+      invalid_species_issue: "Bitte die Art und den Text deiner Meldung prüfen.",
+      issue_contact_required: "Bitte eine gültige Kontakt-E-Mail für Rückfragen eingeben.",
+      species_issue_revision_changed: "Die veröffentlichte Artfassung wurde geändert. Bitte die Art und deinen Hinweis erneut prüfen.",
+      species_issue_request_changed: "Diese Meldungskennung gehört zu einem anderen Hinweis. Bitte die Meldung erneut prüfen.",
+      review_required: "Die Vorschau ist ungültig oder abgelaufen. Bitte die Aktion erneut prüfen.",
+      species_lifecycle_conflict: "Bitte zuerst den offenen Artkonflikt entscheiden. Alle Fassungen bleiben erhalten.",
+      species_archive_changed: "Das Archiv hat sich geändert. Bitte die Archivliste neu laden.",
+      species_archived: "Die Art ist gelöscht. Vorgemerkte Änderungen bleiben bis zur Wiederherstellung auf diesem PC gespeichert.",
+      species_lifecycle_pending: "Für diese Art sind noch Änderungen auf diesem Gerät offen. Bitte zuerst abgleichen.",
+      species_creation_not_abortable: "Diese Artanlage kann nicht mehr zurückgezogen werden. Sie gehört einer anderen Person, wurde weiterbearbeitet, intern freigegeben oder ist mit einer Artseite verbunden.",
+      scientific_name_locked: "Bitte den wissenschaftlichen Namen vor der Vorschau bewusst entsperren.",
+      invalid_species_rename_target: "Aus dem gewählten Namen konnte keine eindeutige Artadresse oder Medienablage abgeleitet werden.",
+      invalid_species_rename: "Bitte die geprüfte Artfassung mit den neuen Namen erneut ansehen.",
+      public_preview_approval_required: "Für diese Prüfung ist die aktuelle intern freigegebene Artfassung erforderlich.",
+      public_identity_history_limit: "Die Art hat zu viele Namensfassungen für einen automatischen Adressabgleich.",
+      public_identity_history_incomplete: "Eine frühere Artfassung hat keine überprüfbaren Grunddaten.",
       unsupported_audio_tag: "Diese MP3-Metadatenform wird derzeit nicht unterstützt. Die Originaldatei bleibt erhalten." };
     const code = result.value?.error?.code;
     return messages[code] ? new ProjectError(result.status, code, messages[code]) : responseError(result.status);
+  }
+  async function requirePageRubricSupport() {
+    const support = await authenticated("capabilities", { method: "GET" });
+    if (support.status !== 200 && support.status !== 404) throw responseError(support.status);
+    check(support.status === 200 && capabilityData(support.value).speciesPageRubrics === 1, 409,
+      "page_rubrics_server_required", "Der Projektdienst benötigt ein Update für die erweiterten Artseitenrubriken. Der Entwurf bleibt gespeichert.");
   }
   function assertActionBinding(requiredBinding, code = "import_project_changed") {
     if (requiredBinding !== undefined) check(requiredBinding && active && requiredBinding.baseUrl === active.baseUrl && requiredBinding.projectId === active.projectId
@@ -448,12 +617,47 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       && (requiredBinding.userVersion === undefined || requiredBinding.userVersion === active.user.version),
     409, code, "Projekt, angemeldete Person oder Berechtigung wurden während der Prüfung gewechselt. Der Schreibschritt wurde angehalten.");
   }
+  function issueResult(result) {
+    check(result.status !== 404 || result.value?.error?.code !== "route_not_found", 409, "species_issue_server_required",
+      "Der Projektdienst benötigt ein Update für Fehlermeldungen zu Arten.");
+    if (![200, 201].includes(result.status)) throw actionError(result);
+    return result.value;
+  }
+  async function lifecycleAction(pathname, options, requiredBinding) {
+    try { return await onlineAction(pathname, options, undefined, requiredBinding); }
+    catch (error) {
+      if (error.status !== 404) throw error;
+      const support = await authenticated("capabilities", { method: "GET" });
+      check(support.status === 200 && capabilityData(support.value).speciesLifecycle === 1, 409,
+        "species_lifecycle_server_required", "Der Projektdienst benötigt ein Update für gemeinsame Bearbeitungsstände und gelöschte Arten.");
+      throw error;
+    }
+  }
+  function cleanCachedSpeciesForRename(id) {
+    const cached = store.get(active?.id, "species", id);
+    check(!cached.localPending && !cached.localConflict, 409, "species_lifecycle_pending", "Bitte zuerst die offenen Bearbeitungen dieser Art abgleichen.");
+    return cached;
+  }
   async function onlineAction(pathname, options, roles = ["admin", "publisher", "contributor"], requiredBinding) {
     await identity(); assertActionBinding(requiredBinding);
     check(credentials.scope === "full" && roles.includes(active.user.role), 403, "forbidden", "Für diese Aktion fehlt eine volle berechtigte Anmeldung.");
     const result = await authenticated(pathname, options);
     if (![200, 201].includes(result.status)) throw actionError(result);
     return result.value;
+  }
+  function readCurrentObject(kind, id, requiredBinding) {
+    return run(async () => {
+      check(typeof id === "string" && id.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id), 400, "invalid_object",
+        kind === "page" ? "Die Prüfung benötigt eine eindeutige Seitenkennung." : "Die Prüfung benötigt eine eindeutige Artkennung.");
+      try {
+        const value = objectData(await onlineAction(`objects/${kind}/${id}`, { headers: { "Cache-Control": "no-cache" } },
+          ["admin", "publisher"], requiredBinding));
+        assertActionBinding(requiredBinding);
+        check(value.kind === kind && value.id === id, 502, "invalid_response",
+          kind === "page" ? "Die Dienstantwort gehört nicht zur gewählten Seite." : "Die Dienstantwort gehört nicht zur gewählten Art.");
+        return value;
+      } catch (error) { throw record(error); }
+    });
   }
   const imageMedia = createClientImageMedia({ run: (fn) => run(async () => { try { return await fn(); } catch (error) { throw record(error); } }),
     store, ensureOpen, authenticated, actionError, mediaBudgetReader,
@@ -479,6 +683,7 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
 
   function assertEnrichmentWriter(expected = active) {
     ensureOpen();
+    assertEditorCompatible();
     const current = store.active();
     check(expected && current?.id === expected.id && active?.id === expected.id && credentials?.scope === "full"
       && credentials.baseUrl === expected.baseUrl && credentials.projectId === expected.projectId && credentials.userId === expected.userId
@@ -494,16 +699,35 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
     check(value.kind === "species" && value.id === id, 502, "invalid_response", "Die Dienstantwort gehört nicht zur gewählten Art.");
     return value;
   }
-  async function assertEnrichmentSupport(owner) {
+  async function assertEnrichmentSupport(owner, { manualAssetSlot, manualSoundTrim, manualPortraitMetadata, localSourceHash, manualMapLink, protectedMapReview, replaceMediaGroup }) {
     const support = await authenticated("capabilities");
     assertEnrichmentWriter(owner);
     if (support.status !== 200 && support.status !== 404) throw actionError(support);
     check(support.status === 200 && capabilityData(support.value).speciesEnrichment === 1 && support.value.normalMedia === 1,
       409, "species_enrichment_server_required", "Der Projektdienst benötigt zuerst die Unterstützung für Artvorschläge und deren Dateien. Der Vorschlag bleibt erhalten.");
+    const supported = support.value.manualSpeciesMedia;
+    check(!manualAssetSlot || supported === 2 || supported === 1 && manualAssetSlot !== "sound.mp3", 409, "species_manual_media_server_required",
+      "Der Projektdienst benötigt zuerst das Update für manuell ausgewählte Artdateien. Der geprüfte Vorschlag bleibt auf diesem PC gespeichert.");
+    check(!manualSoundTrim || support.value.speciesSoundTrim === 1, 409, "species_sound_trim_server_required",
+      "Der Projektdienst benötigt zuerst das Update für den Soundschnitt. Der geprüfte Schnitt bleibt auf diesem PC gespeichert.");
+    check(!manualPortraitMetadata || support.value.speciesPortraitPromptMetadata === 1, 409, "species_portrait_metadata_server_required",
+      "Der Projektdienst benötigt zuerst das Update für Artporträts mit Bildvorgaben. Der geprüfte Vorschlag bleibt auf diesem PC gespeichert.");
+    check(!localSourceHash || support.value.speciesLocalAdoption === 1, 409, "species_local_adoption_server_required",
+      "Der Projektdienst benötigt zuerst das Update für die geprüfte Übernahme dieses lokalen Artstands.");
+    check(!replaceMediaGroup || support.value.speciesLocalMediaReplacement === 1, 409, "species_local_media_replacement_server_required",
+      "Der Projektdienst benötigt zuerst das Update für den geprüften Austausch lokaler Artdateien.");
+    check(!manualMapLink || support.value.speciesMapLink === 1, 409, "species_map_link_server_required",
+      "Der Projektdienst benötigt zuerst das Update für Kartenlinks. Der geprüfte Kartenvorschlag bleibt auf diesem PC gespeichert.");
+    check(!protectedMapReview || support.value.speciesProtectedMapReview === 1, 409, "species_protected_map_server_required",
+      "Der Projektdienst benötigt zuerst das Update für geprüfte IUCN-Karten. Der Kartenvorschlag bleibt auf diesem PC gespeichert.");
   }
   async function syncEnrichment({ change, data, media, resultRevision }, owner) {
     const { changeId, id } = change;
-    await assertEnrichmentSupport(owner);
+    const { manualAsset, localAdoption } = change.enrichment.result;
+    await assertEnrichmentSupport(owner, { manualAssetSlot: manualAsset?.slot, manualSoundTrim: Boolean(manualAsset?.edit),
+      manualPortraitMetadata: Boolean(manualAsset?.portraitDetails),
+      localSourceHash: localAdoption?.sourceHash, manualMapLink: manualAsset?.acquisition === "url",
+      protectedMapReview: manualAsset?.acquisition === "pipeline", replaceMediaGroup: localAdoption?.replaceMediaGroup });
     let head = resultRevision ? await enrichmentHead(id, owner) : null;
     if (!head || head.revision !== resultRevision) {
       check(!head || head.revision !== change.baseRevision, 409, "species_enrichment_changed",
@@ -568,6 +792,40 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
   const client = {
     media: imageMedia.api,
     normalMedia: Object.freeze(normalMedia),
+    speciesMediaMaintenance(id, phase, data, { requiredBinding } = {}) { return run(async () => {
+      try {
+        check(typeof id === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id) && id.length <= 120
+          && ["status", "preview", "save"].includes(phase), 400, "invalid_species_media_maintenance", "Ungültige Aktion für gemeinsame Artdateien.");
+        await identity(); assertActionBinding(requiredBinding, "species_media_maintenance_changed");
+        const owner = active;
+        check(!readOnly() && EDITORIAL_ROLES.includes(owner.user.role), 403, "forbidden", "Für gemeinsame Artdateien ist eine Bearbeitungsanmeldung erforderlich.");
+        const current = store.get(owner.id, "species", id);
+        check(current.revision === data.expectedRevision && !current.localPending && !current.localConflict, 409,
+          "species_media_maintenance_changed", "Bitte zuerst offene Artänderungen abgleichen und die Art erneut öffnen.");
+        if (data.action === "reject-proposed-source") {
+          const support = await authenticated("capabilities");
+          assertActionBinding(requiredBinding, "species_media_maintenance_changed");
+          check(support.status === 200 && support.value.speciesProposedSoundRejection === 1, 409,
+            "species_proposed_sound_rejection_server_required", "Der Projektdienst benötigt das Update zum Ablehnen vorgeschlagener Tonaufnahmen.");
+        }
+        const response = await authenticated(`species/${id}/media-maintenance/${phase}`, { method: "POST", data });
+        assertActionBinding(requiredBinding, "species_media_maintenance_changed");
+        check(response.status !== 404 || response.value?.error?.code !== "route_not_found", 409,
+          "species_media_maintenance_server_required", "Der Projektdienst benötigt ein Update für das Löschen und Wiederherstellen von Artdateien.");
+        if (response.status !== 200) throw actionError(response);
+        const value = response.value;
+        if (phase !== "save") {
+          check(value?.revision === current.revision, 502, "invalid_response", "Die Dateivorschau gehört zu einer anderen Artfassung.");
+          return value;
+        }
+        check(value?.applied === true && value.speciesId === id && value.type === data.type && value.action === data.action
+          && typeof value.revision === "string" && /^[a-f0-9-]{36}$/.test(value.revision) && value.revision !== current.revision, 502,
+        "invalid_response", "Die neue Artdateifassung konnte nicht eindeutig bestätigt werden.");
+        try { await pull(); }
+        catch (error) { record(error); return { ...value, refreshRequired: true }; }
+        return value;
+      } catch (error) { throw record(error); }
+    }); },
     checkSpeciesEnrichmentSource(id) { return run(async () => {
       try {
         check(typeof id === "string" && id.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id), 400, "invalid_species_enrichment", "Bitte eine gemeinsame Art wählen.");
@@ -581,26 +839,39 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
           role: owner.user.role, userVersion: owner.user.version } };
       } catch (error) { throw record(error); }
     }); },
-    speciesEnrichmentStatus(id) { return run(() => {
+    speciesEnrichmentStatus(id, latestModes) { return run(() => {
       check(active && !readOnly() && EDITORIAL_ROLES.includes(active.user.role), 403, "forbidden", "Der Artvorschlag benötigt eine volle Bearbeitungsberechtigung.");
       const pending = store.pendingEnrichment(active.id, id);
       const object = store.get(active.id, "species", id, { serverOnly: true });
       const hasPendingChanges = object.localPending || object.localConflict;
-      return { pending, hasPendingChanges, candidate: hasPendingChanges ? null : store.speciesEnrichment.read(active.id, null, { latestSpecies: id, includeMedia: false }) };
+      const staleManualFiles = store.speciesEnrichment.staleManualFiles(active.id, id);
+      return { pending, hasPendingChanges, ...(staleManualFiles.length ? { staleManualFiles } : {}),
+        candidate: hasPendingChanges ? null : store.speciesEnrichment.read(active.id, null, { latestSpecies: id, latestModes, includeMedia: false }) };
     }); },
     // Node-only prepared provider output. The HTTP and renderer facades do not expose this store.
-    savePreparedSpeciesEnrichment(prepared, expectedActor, { signal } = {}) { return run(async () => {
+    savePreparedSpeciesEnrichment(prepared, expectedActor, { signal, cachedManualFile = false } = {}) { return run(async () => {
       check(!signal?.aborted, 409, "species_enrichment_cancelled", "Die Artvorbereitung wurde abgebrochen.");
-      await identity();
+      if (!cachedManualFile) await identity();
       check(active && credentials?.scope === "full" && !readOnly() && ["admin", "publisher", "contributor"].includes(active.user.role),
         403, "forbidden", "Der persönliche Artvorschlag benötigt eine volle Bearbeitungsberechtigung.");
+      assertActionBinding(expectedActor, "species_enrichment_changed");
       const speciesId = prepared?.sourceBindings?.speciesId;
       check(typeof speciesId === "string" && speciesId.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(speciesId),
         400, "invalid_species_enrichment", "Der Artvorschlag benötigt eine eindeutig gebundene gemeinsame Art.");
-      const fresh = await authenticated(`objects/species/${speciesId}`, { signal });
-      if (fresh.status !== 200) throw actionError(fresh);
-      const { kind, id, revision, data } = objectData(fresh.value);
-      const source = speciesEnrichmentSourceBindings({ kind, id, revision, data }, active.projectId);
+      let source;
+      if (cachedManualFile) {
+        const manual = prepared.sourceResult?.manualAsset;
+        check(connection === "offline" && prepared.mode === "manual-media" && manual && !manual.acquisition
+          && (!manual.edit || manual.slot === "sound.mp3"),
+          409, "online_required", "Offline lassen sich nur vorhandene lokale Dateien als persönlicher Vorschlag vorbereiten.");
+        assertEnrichmentWriter();
+        source = speciesEnrichmentSourceBindings(store.get(active.id, "species", speciesId, { serverOnly: true }), active.projectId);
+      } else {
+        const fresh = await authenticated(`objects/species/${speciesId}`, { signal });
+        if (fresh.status !== 200) throw actionError(fresh);
+        const { kind, id, revision, data } = objectData(fresh.value);
+        source = speciesEnrichmentSourceBindings({ kind, id, revision, data }, active.projectId);
+      }
       check(canonicalJson(source) === canonicalJson(prepared.sourceBindings), 409, "species_enrichment_changed",
         "Die gemeinsame Artfassung wurde seit der Vorbereitung geändert. Bitte erneut prüfen.");
       let remaining = SHARED_MEDIA_LIMITS.profileBytes;
@@ -612,16 +883,18 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
         remaining = Math.max(0, remaining - profile.totalBytes);
       }
       check(!signal?.aborted, 409, "species_enrichment_cancelled", "Die Artvorbereitung wurde abgebrochen.");
-      return store.speciesEnrichment.save(active.id, prepared, expectedActor, remaining);
+      return store.speciesEnrichment.save(active.id, prepared, expectedActor, remaining, { cachedManualFile });
     }); },
-    readPreparedSpeciesEnrichment(candidateId) { return run(() => {
+    readPreparedSpeciesEnrichment(candidateId, { expectedSpecies, includeMedia = true, includeSourceResult = false } = {}) { return run(() => {
       check(active && credentials?.scope === "full" && !readOnly() && ["admin", "publisher", "contributor"].includes(active.user.role),
         403, "forbidden", "Der persönliche Artvorschlag benötigt eine volle Bearbeitungsberechtigung.");
-      return store.speciesEnrichment.read(active.id, candidateId);
+      return store.speciesEnrichment.read(active.id, candidateId, { expectedSpecies, includeMedia, includeSourceResult });
     }); },
     readPreparedSpeciesEnrichmentFile(id, candidateId, slot) { return run(() => {
       check(active && !readOnly() && EDITORIAL_ROLES.includes(active.user.role), 403, "forbidden", "Der Artvorschlag benötigt eine volle Bearbeitungsberechtigung.");
       check(NORMAL_MEDIA_SLOTS.includes(slot), 404, "species_enrichment_original_missing", "Diese Artdatei ist im Vorschlag nicht verfügbar.");
+      const stale = store.speciesEnrichment.readStaleManualFile(active.id, id, candidateId, slot);
+      if (stale) return stale;
       const { media } = store.speciesEnrichment.read(active.id, candidateId, { expectedSpecies: id, onlySlot: slot });
       const file = media.find(value => value.slot === slot);
       check(file?.buffer, 404, "species_enrichment_original_missing", "Diese Artdatei ist im Vorschlag nicht verfügbar.");
@@ -634,9 +907,11 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
         assertEnrichmentWriter();
         const owner = active;
         const candidate = store.speciesEnrichment.read(owner.id, candidateId, { includeMedia: false });
-        await assertEnrichmentSupport(owner);
+        await assertEnrichmentSupport(owner, candidate);
         const { kind, id, revision, data } = await enrichmentHead(candidate.sourceBindings.speciesId, owner);
         const source = speciesEnrichmentSourceBindings({ kind, id, revision, data }, owner.projectId);
+        check(canonicalJson(source) === canonicalJson(candidate.sourceBindings), 409, "species_enrichment_candidate_changed",
+          "Die gemeinsame Artfassung wurde inzwischen geändert. Der gespeicherte Vorschlag bleibt auf diesem PC. Bitte die Auswahl am aktuellen Stand neu prüfen.");
         await identity(); assertEnrichmentWriter(owner);
         return store.speciesEnrichment.stage(owner.id, candidateId, expectedTargetDataHash, source);
       } catch (error) { throw record(error); }
@@ -646,18 +921,29 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       let accepted = false;
       try {
         const baseUrl = serverIdentity(input.baseUrl, allowLoopbackHttp);
-        const reuseDevice = active?.baseUrl === baseUrl && active.user.username === input.username?.toLowerCase()
-          && credentials?.deviceToken && Date.parse(credentials.deviceExpiresAt) > Date.now();
+        check(input.rememberDesktop === undefined || typeof input.rememberDesktop === "boolean", 400,
+          "invalid_input", "Die Einstellung für die Desktop-Anmeldung ist ungültig.");
+        const rememberDesktop = input.rememberDesktop === true;
+        check(!rememberDesktop || supportsDesktopRenewal, 409, "desktop_renewal_unavailable",
+          "Die erneuerbare Anmeldung benötigt den geschützten Anmeldespeicher des Windows-Explorers.");
+        const sameAccount = active?.baseUrl === baseUrl && typeof input.username === "string"
+          && active.user.username === input.username.trim().toLowerCase();
+        const priorDevice = sameAccount && Date.parse(credentials?.deviceExpiresAt) > Date.now() ? credentials?.deviceToken : null;
+        const previousDeviceToken = tokenHash(priorDevice, "d") || tokenHash(priorDevice, "w") ? priorDevice : null;
+        const reuseLegacy = !rememberDesktop && tokenHash(previousDeviceToken, "d");
         const result = await request(baseUrl, "auth/login", { method: "POST", data: { username: input.username, password: input.password,
-          ...(reuseDevice ? {} : { deviceLabel: "Arten-Explorer Desktop" }), scope: "full" } });
+          ...(reuseLegacy ? {} : { deviceLabel: "Arten-Explorer Desktop" }), ...(previousDeviceToken && { previousDeviceToken }),
+          ...(rememberDesktop && { deviceRenewal: "desktop" }), scope: "full" } });
         if (result.status !== 200) throw responseError(result.status);
         check(result.value.user && typeof result.value.projectId === "string" && typeof result.value.token === "string", 502, "invalid_response", "Die Anmeldung ist unvollständig.");
+        const minimum = confirmedMinimumEditorProtocol(result.value);
         accepted = true;
         editorialPreviews.clear();
         const prior = active;
         active = store.bind({ baseUrl, projectId: result.value.projectId, user: result.value.user });
         if (prior?.id !== active.id) credentials = null;
         await persist(result.value);
+        rememberEditorProtocol(minimum, prior?.id ?? null);
         connection = "online"; lastError = null;
         await pull();
         return safeStatus();
@@ -672,11 +958,14 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       let remoteLogoutConfirmed = false;
       if (active && credentials) {
         try {
-          if (credentials.deviceId && credentials.scope === "full") {
+          const remembered = Boolean(tokenHash(credentials.deviceToken, "w"));
+          if (credentials.deviceId && credentials.scope === "full" && !remembered) {
             const revoked = await request(active.baseUrl, `auth/devices/${credentials.deviceId}`, { method: "DELETE", token: credentials.sessionToken });
             remoteLogoutConfirmed = revoked.status === 200;
           }
-          const response = await request(active.baseUrl, "auth/logout", { method: "POST", token: credentials.sessionToken, data: { revokeDevice: true } });
+          const logout = { method: "POST", data: { revokeDevice: true } };
+          const response = remembered ? await authenticated("auth/logout", logout)
+            : await request(active.baseUrl, "auth/logout", { ...logout, token: credentials.sessionToken });
           remoteLogoutConfirmed = response.status === 200 || remoteLogoutConfirmed;
         }
         catch { /* Local logout must remain possible while offline. */ }
@@ -686,6 +975,113 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       return { ...safeStatus(), remoteLogoutConfirmed };
     }); },
     status() { return run(() => safeStatus()); },
+    getWindowsUpdateAccess(expectedOrigin, { signal } = {}) { return run(async () => {
+      if (signal?.aborted || !credentials || active?.baseUrl !== expectedOrigin || !expectedOrigin?.startsWith("https://")) return null;
+      try {
+        await identity({ signal });
+        ensureOpen();
+        return !signal?.aborted && tokenHash(credentials?.sessionToken, "s") ? credentials.sessionToken : null;
+      } catch (error) {
+        if (signal?.aborted || [401, 403, 409, 503].includes(error.statusCode)) return null;
+        throw error;
+      }
+    }); },
+    submitSpeciesIssue(speciesId, input, { requiredBinding } = {}) { return run(async () => {
+      try {
+        check(typeof speciesId === "string" && speciesId.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(speciesId),
+          400, "invalid_species_issue", "Bitte eine Art für die Fehlermeldung auswählen.");
+        await identity(); assertActionBinding(requiredBinding, "species_issue_binding_changed");
+        const result = issueResult(await authenticated(`species/${speciesId}/issues`, { method: "POST", data: input }));
+        const { id, reportedRevision, receivedAt } = result ?? {};
+        check(id === input?.requestId && typeof id === "string" && result.speciesId === speciesId
+          && reportedRevision === input.expectedRevision && typeof reportedRevision === "string" && Number.isFinite(Date.parse(receivedAt)),
+        502, "invalid_response", "Der Dienst hat diese Fehlermeldung nicht eindeutig bestätigt.");
+        return { id, speciesId, reportedRevision, receivedAt };
+      } catch (error) { throw record(error); }
+    }); },
+    listSpeciesIssues({ after = null, limit = 30 } = {}, { requiredBinding } = {}) { return run(async () => {
+      try {
+        check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100 && (after === null || /^[A-Za-z0-9_-]{98}$/.test(after)),
+          400, "invalid_issue_cursor", "Die Fortsetzung der Fehlermeldungen ist ungültig.");
+        await identity(); assertActionBinding(requiredBinding, "species_issue_binding_changed");
+        check(!readOnly(), 403, "forbidden", "Für Fehlermeldungen wird eine volle redaktionelle Anmeldung benötigt.");
+        const query = new URLSearchParams({ limit, ...(after && { after }) });
+        const value = issueResult(await authenticated(`species/issues?${query}`));
+        check(Array.isArray(value?.reports) && value.reports.length <= limit && (value.next === null || /^[A-Za-z0-9_-]{98}$/.test(value.next)),
+          502, "invalid_response", "Der Projektdienst hat die Fehlermeldungen nicht vollständig bestätigt.");
+        const reports = value.reports.map(report => {
+          const keys = ["id", "speciesId", "reportedRevision", "receivedAt", "reporterId", "contactEmail", "message"];
+          check(report && keys.every(key => typeof report[key] === "string"), 502, "invalid_response", "Der Projektdienst hat eine unvollständige Fehlermeldung geliefert.");
+          return Object.fromEntries(keys.map(key => [key, report[key]]));
+        });
+        return { reports, next: value.next };
+      } catch (error) { throw record(error); }
+    }); },
+    readSpeciesLifecycle(id, pagination, { requiredBinding } = {}) { return run(async () => {
+      try {
+        const query = id ? { before: pagination } : { after: pagination };
+        const suffix = pagination === undefined ? "" : `?${new URLSearchParams(query)}`;
+        return await lifecycleAction(`${id ? `species/${id}/history` : "species-archives"}${suffix}`, { method: "GET" }, requiredBinding);
+      } catch (error) { throw record(error); }
+    }); },
+    previewSpeciesLifecycle(id, input, { requiredBinding } = {}) { return run(async () => {
+      try {
+        return await lifecycleAction(`species/${id}/lifecycle/preview`, { method: "POST", data: input }, requiredBinding);
+      } catch (error) { throw record(error); }
+    }); },
+    applySpeciesLifecycle(id, confirmation, { requiredBinding, action } = {}) { return run(async () => {
+      try {
+        const result = await lifecycleAction(`species/${id}/lifecycle/apply`, { method: "POST", data: { confirmation } }, requiredBinding);
+        check(result.id === id && result.action === action, 502, "invalid_response", "Die bestätigte Artaktion passt nicht zur Vorschau.");
+        if (!["archive", "abort-creation"].includes(action)) objectData(result.object);
+        try {
+          await pull();
+          return { ...result, refreshConfirmed: true };
+        } catch (error) {
+          record(error);
+          return { ...result, refreshConfirmed: false, warning: "Der Dienst hat die Artaktion gespeichert. Der Bestand auf diesem PC konnte noch nicht neu geladen werden." };
+        }
+      } catch (error) { throw record(error); }
+    }); },
+    previewSpeciesRename(id, input, { requiredBinding } = {}) { return run(async () => {
+      try {
+        assertActionBinding(requiredBinding);
+        check(cleanCachedSpeciesForRename(id).revision === input.expectedRevision, 409, "object_changed",
+          "Die Artfassung hat sich geändert. Bitte die Umbenennung erneut prüfen.");
+        return await onlineAction(`species/${id}/rename/preview`, { method: "POST", data: input }, undefined, requiredBinding);
+      } catch (error) { throw record(error); }
+    }); },
+    readSpeciesPublicLineage(id, { requiredBinding } = {}) { return run(async () => {
+      try {
+        await identity(); assertActionBinding(requiredBinding);
+        check(credentials.scope === "full" && ["admin", "publisher"].includes(active.user.role),
+          403, "forbidden", "Der Adressabgleich benötigt eine volle Anmeldung mit Freigaberecht.");
+        const result = await authenticated(`species/${id}/rename/public-lineage`, { method: "GET" });
+        if (result.status === 404 && result.value?.error?.code === "route_not_found") return null;
+        if (result.status !== 200) throw actionError(result);
+        assertActionBinding(requiredBinding);
+        return result.value;
+      } catch (error) { throw record(error); }
+    }); },
+    applySpeciesRename(id, confirmation, { requiredBinding } = {}) { return run(async () => {
+      try {
+        assertActionBinding(requiredBinding);
+        cleanCachedSpeciesForRename(id);
+        const result = await onlineAction(`species/${id}/rename/apply`, { method: "POST", data: { confirmation } }, undefined, requiredBinding);
+        const object = objectData(result.object);
+        check(result.applied === true && result.id === id && result.revision === object.revision && object.kind === "species" && object.id === id,
+          502, "invalid_response", "Die Umbenennungsbestätigung gehört nicht zur geprüften Art.");
+        const accepted = { applied: true, id, revision: object.revision, externalPublication: "not-performed" };
+        try {
+          await pull();
+          lastError = null;
+          return { ...accepted, refreshConfirmed: true };
+        } catch (error) {
+          record(error);
+          return { ...accepted, refreshConfirmed: false, warning: "Die Umbenennung wurde gespeichert. Der aktuelle gemeinsame Bestand konnte noch nicht geladen werden." };
+        }
+      } catch (error) { throw record(error); }
+    }); },
     capabilities() { return run(async () => {
       try {
         await identity();
@@ -704,32 +1100,108 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
         return value;
       } catch (error) { throw record(error); }
     }); },
+    readLightroomHandoff() { return run(async () => {
+      try {
+        await identity();
+        const binding = lightroomBinding();
+        const available = await lightroomAvailable();
+        assertLightroomBinding(binding);
+        if (!available) return { available: false };
+        const result = await authenticated(lightroomHandoffPath, { headers: { "Cache-Control": "no-cache" } });
+        if (result.status !== 200) throw actionError(result);
+        assertLightroomBinding(binding);
+        lastError = null;
+        return { available: true, binding, ...lightroomHandoffData(result.value, binding) };
+      } catch (error) { throw record(error); }
+    }); },
+    async applyLightroomHandoff(payload) {
+      const { binding, input } = readLightroomHandoffRequest(payload);
+      return run(async () => {
+        try {
+          await identity();
+          assertLightroomBinding(binding);
+          check(await lightroomAvailable(), 409, "lightroom_handoff_unavailable", "Der Projektdienst stellt die Lightroom-Übergabe derzeit nicht bereit.");
+          assertLightroomBinding(binding);
+          const { deviceId, sessionToken } = credentials;
+          const result = await request(active.baseUrl, lightroomHandoffPath, { method: "POST", token: sessionToken, data: input,
+            timeoutMs: lightroomVerificationTimeoutMs });
+          if (result.status === 401) { await forget(); throw responseError(401); }
+          if (result.status !== 200) throw actionError(result);
+          assertLightroomBinding(binding);
+          lastError = null;
+          return { available: true, binding, ...lightroomHandoffData(result.value, binding, input, deviceId) };
+        } catch (error) {
+          if (error.code === "offline") throw record(new ProjectError(503, "offline",
+            "Die Lightroom-Übergabe wurde nicht bestätigt. Bitte zuerst den aktuellen Stand neu laden."));
+          throw record(error);
+        }
+      });
+    },
+    async websiteTextReservation(input, { requiredBinding } = {}) {
+      const data = validateWebsiteTextReservationInput(input), binding = requiredBinding && { ...requiredBinding };
+      return run(async () => {
+        try {
+          check(binding && [binding.baseUrl, binding.projectId, binding.userId, binding.role].every(value => typeof value === "string" && value.length > 0)
+            && Number.isSafeInteger(binding.userVersion) && binding.userVersion > 0,
+          400, "invalid_website_text_reservation_binding", "Die Website-Reservierung benötigt ihre bestätigte Projekt-, Personen- und Rollenfassung.");
+          await identity();
+          function assertBinding() {
+            assertActionBinding(binding, websiteReservationBindingChanged);
+            check(credentials.scope === "full" && ["admin", "publisher"].includes(active.user.role),
+              403, "forbidden", "Die Website-Reservierung benötigt eine volle Anmeldung mit Veröffentlichungsrecht.");
+          }
+          assertBinding();
+          const support = await authenticated("capabilities");
+          assertBinding();
+          if (support.status !== 200 && support.status !== 404) throw actionError(support);
+          const capabilities = support.status === 200 ? capabilityData(support.value) : null;
+          check(capabilities?.websiteTextReservations === 1,
+            409, "website_text_reservation_server_required", "Der Projektdienst benötigt ein Update für die gemeinsame Website-Reservierung.");
+          check(data.action !== "finish" || data.outcome !== "partial" || capabilities.websiteGalleryPartialReorder === 1,
+            409, "website_gallery_partial_reorder_server_required", "Der Projektdienst braucht ein Update, um einen belegten Galerie-Zwischenstand abzuschließen.");
+          const result = await authenticated(websiteReservationPath, { method: "POST", data, headers: {
+            "X-Shared-Project-Id": binding.projectId, "X-Shared-User-Id": binding.userId, "X-Shared-Role": binding.role,
+            "X-Shared-User-Version": String(binding.userVersion),
+          } });
+          if (result.status !== 200) throw actionError(result);
+          const value = websiteReservationData(result.value, data);
+          lastError = null;
+          return value;
+        } catch (error) { throw record(error); }
+      });
+    },
     previewPageEditorial(pageId, speciesId) { return run(async () => {
       try {
         pruneEditorialPreviews();
         check(editorialPreviews.size < EDITORIAL_PREVIEW_LIMIT, 429, "editorial_preview_limit", "Es sind bereits 64 redaktionelle Vorschauen offen. Bitte eine übernehmen oder den Ablauf abwarten.");
-        const { binding, candidate, beforeEditorial } = await editorialCandidate(pageId, speciesId);
+        const { binding, candidate, beforeEditorial, rubricChoicesAvailable } = await editorialCandidate(pageId, speciesId);
         const now = pruneEditorialPreviews(), token = randomUUID(), expiresAt = new Date(Date.now() + EDITORIAL_PREVIEW_TTL).toISOString();
         const copy = value => JSON.parse(canonicalJson(value, { maxBytes: 2 * 1024 * 1024, maxNodes: 300000 }));
         const result = { token, expiresAt, sourceBindings: copy(candidate.intent.sourceBindings), beforeEditorial: copy(beforeEditorial),
-          proposedEditorial: copy(candidate.data.editorial), readerApproved: false, externalPublication: "not-performed" };
+          proposedEditorial: copy(candidate.data.editorial),
+          ...(candidate.rubricComparisons.length && { rubricComparisons: structuredClone(candidate.rubricComparisons), rubricChoicesAvailable }),
+          readerApproved: false, externalPublication: "not-performed" };
         editorialPreviews.set(token, { binding, pageId, speciesId, hash: editorialCandidateHash(candidate), createdAt: now, deadline: now + EDITORIAL_PREVIEW_TTL });
         lastError = null; return result;
       } catch (error) { throw record(error); }
     }); },
-    adoptPageEditorial(token) { return run(async () => {
+    adoptPageEditorial(token, rubricChoices) { return run(async () => {
       try {
         pruneEditorialPreviews();
         const preview = typeof token === "string" ? editorialPreviews.get(token) : null;
         check(preview, 409, "editorial_preview_required", "Bitte die aktuelle redaktionelle Übernahme zuerst erneut ansehen und bestätigen.");
-        const { candidate } = await editorialCandidate(preview.pageId, preview.speciesId, preview.binding);
+        const { candidate, sources, rubricChoicesAvailable } = await editorialCandidate(preview.pageId, preview.speciesId, preview.binding);
         assertEditorialScope(preview.binding);
         const now = pruneEditorialPreviews();
         check(editorialPreviews.get(token) === preview && now < preview.deadline, 409, "editorial_preview_required", "Die redaktionelle Vorschau ist abgelaufen. Bitte erneut prüfen.");
         check(editorialCandidateHash(candidate) === preview.hash, 409, "editorial_adoption_changed", editorialChangedMessage);
+        check(rubricChoices !== undefined || !candidate.rubricComparisons.some(row => row.requiresChoice),
+          409, "editorial_rubric_choices_required", "Bitte für jede abweichende aktive Rubrik einen Text zur Übernahme auswählen.");
+        if (rubricChoices !== undefined) requireEditorialRubricSupport(rubricChoicesAvailable);
+        const chosen = rubricChoices === undefined ? candidate : buildPageEditorialAdoption({ ...sources, rubricChoices });
         // Synchronous transaction rechecks both source heads and own queue. A
         // failed stage retains the preview; it never silently supersedes work.
-        const result = store.stageEditorialAdoption(preview.binding.bindingId, { data: candidate.data, intent: candidate.intent });
+        const result = store.stageEditorialAdoption(preview.binding.bindingId, { data: chosen.data, intent: chosen.intent });
         editorialPreviews.delete(token); lastError = null;
         return { ...result, readerApproved: false, externalPublication: "not-performed" };
       } catch (error) { throw record(error); }
@@ -738,13 +1210,27 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
       try { return await cancelEditorial(changeId); } catch (error) { throw record(error); }
     }); },
     backupProjectIds() { return run(() => store.projectIds()); },
-    listObjects() { return run(() => active && credentials ? store.list(active.id, { readOnly: readOnly() }) : []); },
+    listObjects({ serverOnly = false } = {}) { return run(() => active && credentials
+      ? store.list(active.id, { readOnly: readOnly(), serverOnly: serverOnly === true }) : []); },
+    readSpeciesCreation(requiredBinding) { return run(() => {
+      assertActionBinding(requiredBinding);
+      return store.readSpeciesCreation(active.id);
+    }); },
+    writeSpeciesCreation(requiredBinding, expected, next) { return run(() => {
+      assertActionBinding(requiredBinding);
+      assertEditorCompatible();
+      check(credentials && !readOnly(), 403, "forbidden", "Die gemeinsame Artanlage benötigt eine volle Projektanmeldung.");
+      return store.writeSpeciesCreation(active.id, expected, next);
+    }); },
     getObject(kind, id, { serverOnly = false, requiredBinding } = {}) { return run(() => {
       check(active && credentials, 401, "authentication_required", "Bitte zuerst am Projekt anmelden.");
       assertActionBinding(requiredBinding);
       return store.get(active.id, kind, id, { readOnly: readOnly(), serverOnly });
     }); },
+    readCurrentPage(id, { requiredBinding } = {}) { return readCurrentObject("page", id, requiredBinding); },
+    readCurrentSpecies(id, { requiredBinding } = {}) { return readCurrentObject("species", id, requiredBinding); },
     editExistingObject(kind, id, data, { baseRevision, expectedDataHash, expectedLocalReview, requiredBinding } = {}) { return run(() => {
+      assertEditorCompatible();
       check(active && credentials && !readOnly() && ["admin", "publisher", "contributor"].includes(active.user.role),
         403, "forbidden", "Für diese lokale Bearbeitung fehlt eine passende Anmeldung.");
       assertActionBinding(requiredBinding);
@@ -763,11 +1249,13 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
         assertActionBinding(requiredBinding);
         await identity(); assertActionBinding(requiredBinding);
         const pending = store.pending(active.id).filter((entry) => kind === undefined || entry.kind === kind && entry.object_id === id);
+        if (pending.length) assertEditorCompatible();
         if (pending.length && (credentials.scope !== "full" || !["admin", "publisher", "contributor"].includes(active.user.role))) {
           await pull();
           connection = "forbidden"; throw responseError(403);
         }
-        const blocked = new Set(), speciesEnrichmentResults = [];
+        const blocked = new Set(), archived = new Set(), speciesEnrichmentResults = [];
+        let rubricsSupported = false, presentationSupported = false, pageRubricsSupported = false, editorialRubricChoicesSupported = false;
         for (const row of pending) {
           const key = `${row.kind}/${row.object_id}`;
           if (row.state === "conflict") {
@@ -785,8 +1273,42 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
             if (result.conflict) blocked.add(key);
             continue;
           }
+          if (!editorialRubricChoicesSupported && row.kind === "species" && row.request_json
+            && JSON.parse(row.request_json).intent?.schemaVersion === 2) {
+            requireEditorialRubricSupport((await editorialSupport(editorialScope())).pageEditorialRubricChoices === 1);
+            editorialRubricChoicesSupported = true;
+          }
+          if (!rubricsSupported && row.kind === "species" && Object.hasOwn(JSON.parse(row.data_json), "editorialRubrics")) {
+            const support = await authenticated("capabilities", { method: "GET" });
+            if (support.status !== 200 && support.status !== 404) throw responseError(support.status);
+            check(support.status === 200 && capabilityData(support.value).speciesRubrics === 1, 409,
+              "species_rubrics_server_required", "Der Projektdienst benötigt ein Update für Arttextrubriken. Deine Änderungen bleiben auf diesem PC gespeichert.");
+            rubricsSupported = true;
+          }
+          if (row.kind === "page" && (!presentationSupported || !pageRubricsSupported)) {
+            const data = JSON.parse(row.data_json);
+            if (!pageRubricsSupported && data.type === PAGE_AUTHORING_TYPE && data.document?.templateId === CURRENT_PAGE_TEMPLATE_ID) {
+              await requirePageRubricSupport();
+              pageRubricsSupported = true;
+            }
+            if (!presentationSupported && data.type === PAGE_AUTHORING_TYPE && data.document?.presentation) {
+              const support = await authenticated("capabilities", { method: "GET" });
+              if (support.status !== 200 && support.status !== 404) throw responseError(support.status);
+              if (support.status === 200) capabilityData(support.value);
+              check(support.status === 200 && support.value.speciesPagePresentation === 1, 409,
+                "page_presentation_server_required", "Der Projektdienst benötigt ein Update für Titelbild und Regionskachel. Dein Entwurf mit Fotos und Fokuspunkten bleibt gespeichert.");
+              presentationSupported = true;
+            }
+          }
           const change = store.prepare(row.change_id);
-          if (Object.hasOwn(change, "candidateId")) { speciesEnrichmentResults.push(await syncEnrichment(change, active)); continue; }
+          if (Object.hasOwn(change, "candidateId")) {
+            try { speciesEnrichmentResults.push(await syncEnrichment(change, active)); }
+            catch (error) {
+              if (error.code !== "species_archived") throw error;
+              blocked.add(key); archived.add(row.object_id);
+            }
+            continue;
+          }
           await imageMedia.ensureReferences(change.data);
           const result = await authenticated("changes", { method: "POST", data: change });
           if (result.status === 200 && result.value.status === "applied") store.acknowledge(active.id, row.change_id,
@@ -800,10 +1322,12 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
             const conflict = await authenticated(`conflicts/${result.value.conflictId}`);
             if (conflict.status !== 200) throw responseError(conflict.status);
             store.saveConflict(active.id, row.change_id, change.intent ? reviewedEditorialConflict(change, conflict.value, result.value.conflictId) : conflictData(conflict.value)); blocked.add(key);
-          } else throw change.intent ? actionError(result) : responseError(result.status);
+          } else if (result.status === 409 && result.value?.error?.code === "species_archived" && row.kind === "species") {
+            blocked.add(key); archived.add(row.object_id);
+          } else throw change.intent || result.value?.error?.code === "species_name_exists" ? actionError(result) : responseError(result.status);
         }
-        await pull(); lastError = null;
-        return { ...safeStatus(), ...(speciesEnrichmentResults.length ? { speciesEnrichmentResults } : {}) };
+        await pull(); lastError = archived.size ? "species_archived" : null;
+        return { ...safeStatus(), ...(archived.size ? { archivedSpeciesIds: [...archived] } : {}), ...(speciesEnrichmentResults.length ? { speciesEnrichmentResults } : {}) };
       } catch (error) { throw record(error); }
     }); },
     refresh() { return run(async () => {
@@ -816,6 +1340,11 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
         const { requiredBinding, ...request } = input;
         imageMedia.requireReferences(input.data);
         assertActionBinding(requiredBinding);
+        if (input.kind === "page" && input.data?.type === PAGE_AUTHORING_TYPE && input.data.document?.templateId === CURRENT_PAGE_TEMPLATE_ID) {
+          await identity();
+          assertActionBinding(requiredBinding);
+          await requirePageRubricSupport();
+        }
         await imageMedia.ensureReferences(input.data);
         if (input.boundSpeciesCreation === true) {
           check(requiredBinding && Number.isSafeInteger(requiredBinding.userVersion) && requiredBinding.userVersion > 0
@@ -994,12 +1523,19 @@ export function createSharedProjectClient({ filename, localStorageConfirmed = fa
           check(support.value.projectId === requiredBinding.projectId && support.value.user?.id === requiredBinding.userId
             && support.value.user.role === (requiredBinding.role ?? active.user.role), 409, "conflict_review_changed",
           "Projekt, Person oder Rolle wurden seit der Konfliktvorschau geändert. Bitte neu vergleichen; alle Fassungen bleiben erhalten.");
+          check(!Object.hasOwn(data ?? {}, "editorialRubrics") || support.value.speciesRubrics === 1, 409, "species_rubrics_server_required",
+            "Der Projektdienst benötigt ein Update für Arttextrubriken. Deine Änderungen bleiben auf diesem PC gespeichert.");
         }
         store.assertConflictVersions(active.id, id, expectedLocalVersions);
         const conflict = store.conflicts(active.id).find((entry) => entry.id === id);
         check(conflict, 404, "conflict_not_found", "Dieser Konflikt ist lokal nicht vorhanden.");
         check(["current", "proposed", "merged"].includes(strategy) && (strategy !== "merged" || data && typeof data === "object"),
           400, "invalid_resolution", "Bitte eine vollständige Konfliktentscheidung angeben.");
+        if (conflict.kind === "species" && strategy !== "current") {
+          check(![conflict.proposed, ...conflict.localVersions.map(version => version.data)]
+            .some(next => isPageEditorialAdoptionChange(conflict.base, next)),
+          409, "editorial_adoption_review_required", "Die redaktionelle Übernahme muss mit der aktuellen Art und Seite neu geprüft werden. Alle Fassungen bleiben erhalten.");
+        }
         if (strategy === "merged") {
           if (conflict.kind === "species") validateSharedSpecies(data, conflict.objectId);
           else check(typeof data.title === "string" && data.title.trim() && data.title.length <= 500, 400, "invalid_data", "Ein gültiger Seitentitel ist erforderlich.");

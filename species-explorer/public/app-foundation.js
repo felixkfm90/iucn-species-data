@@ -49,7 +49,7 @@
       sessionToken: "",
       websitePagesSnapshot: null,
       websitePagesChecking: false,
-      workspace: "local",
+      workspace: "shared-project",
       workspaceStatus: null,
       workspaceEpoch: 0,
     };

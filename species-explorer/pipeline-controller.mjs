@@ -23,6 +23,7 @@ import { synchronizeManualMapDocumentation } from "./manual-map-documentation.mj
 import { formatSpectrogramPipelineLog, formatPipelineSummary, createPipelineTextReader } from "./pipeline-log.mjs";
 import { checkPipelinePublication } from "./pipeline-publication-check.mjs";
 import { checkProjectPublicationSources } from "./project-publication-check.mjs";
+import { PUBLIC_SPECIES_ALIASES_FILE } from "./species-content/public-identity.mjs";
 import { isNonCommercialLicense } from "./media-assets.mjs";
 import { closeActiveFileStreams, sendFile, sendText } from "./http-routing.mjs";
 import { isPathInside } from "./request-security.mjs";
@@ -46,6 +47,18 @@ export function createPipelineController({
   refreshModel,
   cleanupPreviewTokens,
   readPendingProjectChanges,
+  sharedWebsiteReleaseState,
+  sharedWebsiteReleaseAuthority,
+  readSharedWebsiteBindings = async () => ({ bindings: [], fingerprint: null }),
+  confirmSharedWebsiteBindings,
+  readWebsitePublication,
+  recordWebsitePublication,
+  finishWebsitePublication,
+  resumeReviewedWebsiteCommit,
+  assertReviewedWebsiteDestination,
+  prepareReviewedWebsiteCommit,
+  finalizeReviewedWebsiteCommit,
+  verifiedWebsiteCommit,
   pendingAssetSpeciesFromFiles,
   isPipelineActive,
   isBackupActive,
@@ -58,6 +71,61 @@ export function createPipelineController({
   creationSessions,
   abortCreation,
 }) {
+  let activeSharedWebsiteRelease = null;
+  let websiteRecoveryActive = false;
+  const unfinishedWebsite = () => Object.assign(new Error("Eine frühere Website-Übertragung ist noch offen. Bitte im gemeinsamen Bestand „Website-Übernahme prüfen“ öffnen."), { statusCode: 409 });
+
+  async function checkSharedWebsiteSource(scope, recorded = false) {
+    const { bindings, fingerprint, publicationPending } = await readSharedWebsiteBindings();
+    if (publicationPending && !recorded) throw unfinishedWebsite();
+    const authority = await sharedWebsiteReleaseAuthority(scope, bindings);
+    return { authority, bindingFingerprint: fingerprint, hasSharedBindings: bindings.length > 0 };
+  }
+
+  async function assertLocalPublicationAllowed() {
+    const { bindings, publicationPending } = await readSharedWebsiteBindings();
+    if (publicationPending) throw unfinishedWebsite();
+    if (bindings.length) {
+      throw Object.assign(new Error("Auf diesem PC warten übernommene gemeinsame Artfassungen auf ihre Freigabe. Bitte im gemeinsamen Bestand „Website-Übernahme prüfen“ öffnen."), { statusCode: 409 });
+    }
+  }
+
+  async function recoverWebsitePublication(scope) {
+    if (!readWebsitePublication) return null;
+    if (websiteRecoveryActive) throw unfinishedWebsite();
+    websiteRecoveryActive = true;
+    try {
+      const pending = await readWebsitePublication();
+      if (!pending) return null;
+      const { bindings, fingerprint } = await readSharedWebsiteBindings();
+      if (fingerprint !== pending.fingerprint) throw unfinishedWebsite();
+      // Git may already contain this authorized commit. Check who can reconcile it, without requiring the historical art revision to remain current.
+      await sharedWebsiteReleaseAuthority(scope, bindings, false);
+      const outcome = await resumeReviewedWebsiteCommit(pending.state, pending.commit);
+      if (outcome !== "confirmed" && outcome !== "not-published") throw unfinishedWebsite();
+      await finishWebsitePublication(pending.fingerprint, pending.commit, { published: outcome === "confirmed" });
+      return outcome;
+    } finally { websiteRecoveryActive = false; }
+  }
+
+  async function checkSharedWebsiteRelease(scope, plan) {
+    if (!/^[a-f0-9]{64}$/.test(scope) || plan.mode !== "transfer" || plan.targetCount || plan.pendingCreationTransfers?.length
+        || plan.pendingFileError || !sharedWebsiteReleaseState || !sharedWebsiteReleaseAuthority
+        || !prepareReviewedWebsiteCommit || !finalizeReviewedWebsiteCommit || !verifiedWebsiteCommit) {
+      throw Object.assign(new Error("Vor der Website-Übertragung müssen alle Änderungen fertig vorbereitet sein. Offene lokale Artanlagen und noch nicht übernommene Eingabewerte zuerst prüfen."), { statusCode: 409 });
+    }
+    const source = await checkSharedWebsiteSource(scope);
+    const state = await sharedWebsiteReleaseState();
+    if (!state.files.length) throw Object.assign(new Error("Es liegen keine vorbereiteten Website-Daten zur Übertragung vor."), { statusCode: 409 });
+    return { scope, ...source, state };
+  }
+
+  async function assertSharedWebsiteRelease(review, plan) {
+    if (JSON.stringify(await checkSharedWebsiteRelease(review.scope, plan)) !== JSON.stringify(review)) {
+      throw Object.assign(new Error("Projektanmeldung, geprüfte Dateien oder Git-Ausgangspunkt wurden geändert. Bitte die Website-Übertragung erneut prüfen."), { statusCode: 409 });
+    }
+  }
+
   async function assertActiveCreation() {
     if (runtime.state.creationId && creationSessions) {
       // An accepted review finishes its write block and checkpoint before honoring a later abort request.
@@ -136,8 +204,10 @@ export function createPipelineController({
   async function pendingChangesPayload() {
     const { plan } = await readPipelinePlan("transfer", []);
     const publicPlan = publicPipelinePlan(plan);
+    const websitePublicationPending = Boolean(await readWebsitePublication?.());
     return {
       hasPendingChanges: publicPlan.hasWork,
+      ...(websitePublicationPending && { websitePublicationPending: true }),
       manualChangeCount: publicPlan.targetCount,
       pendingFileCount: publicPlan.pendingFileCount,
       pendingFiles: publicPlan.pendingFiles,
@@ -178,7 +248,13 @@ export function createPipelineController({
     const targetSlugs = Array.isArray(payload?.targetSlugs)
       ? payload.targetSlugs.map((slug) => String(slug ?? "").trim().toLocaleLowerCase("de")).filter(Boolean)
       : [];
+    const scope = payload?.sharedReleaseScope;
+    if (scope === undefined) await assertLocalPublicationAllowed();
+    const recovered = mode === "transfer" && typeof scope === "string" && /^[a-f0-9]{64}$/.test(scope)
+      ? await recoverWebsitePublication(scope) : null;
+    if (recovered === "confirmed") return { websitePublicationRecovered: true };
     const { plan, sourceRevision } = await readPipelinePlan(mode, targetSlugs);
+    const sharedRelease = scope === undefined ? null : await checkSharedWebsiteRelease(scope, plan);
     const token = randomUUID();
     const expiresAt = Date.now() + previewTokenTtlMs;
     previewTokens.set(token, {
@@ -186,12 +262,15 @@ export function createPipelineController({
       mode,
       targetSlugs,
       sourceRevision,
+      sharedRelease,
       expiresAt,
     });
     return {
       token,
       expiresAt: new Date(expiresAt).toISOString(),
       ...(mode === "cleanup" ? publicCleanupPlan(plan) : publicPipelinePlan(plan)),
+      ...(sharedRelease && { reviewedWebsiteRelease: true }),
+      ...(recovered === "not-published" && { websitePublicationRetry: true }),
       tokensAvailable:
         mode === "cleanup"
         || mode === "transfer"
@@ -591,6 +670,8 @@ export function createPipelineController({
   }
 
   async function publishPipelineChanges() {
+    const sharedRelease = activeSharedWebsiteRelease;
+    if (!sharedRelease) await assertLocalPublicationAllowed();
     await assertFreshPipelineTargets();
     if (await creationAbortRequested()) return -2;
     if ((await creationSessions?.list())?.some((job) => job.abortRequested)) {
@@ -605,6 +686,14 @@ export function createPipelineController({
     const sourcePreflight = checkPublicationSources(repoRoot);
     appendPipelineLog(sourcePreflight.message);
     if (!sourcePreflight.ok) { runtime.state.error = sourcePreflight.message; return 1; }
+    const hasAddressRegister = existsSync(join(repoRoot, PUBLIC_SPECIES_ALIASES_FILE));
+    const pending = await readPendingProjectChanges();
+    const changedAddressRegister = pending.files?.some(entry => entry.path === PUBLIC_SPECIES_ALIASES_FILE);
+    if (changedAddressRegister && !hasAddressRegister) {
+      runtime.state.error = "Das bestehende Artadressenregister fehlt. Bitte die letzte geprüfte Fassung wiederherstellen, damit bisherige App-Links gültig bleiben.";
+      appendPipelineLog(runtime.state.error);
+      return 1;
+    }
     await creationSessions?.checkpoint(runtime.state.creationId, { publicationStarted: true });
     let code = await runPipelineChild("git", ["diff", "--cached", "--quiet"], "Git-Vorprüfung");
     if (code !== 0) {
@@ -619,6 +708,7 @@ export function createPipelineController({
       "Projektstatus synchronisieren",
     );
     if (code !== 0) return code;
+    if (sharedRelease) return publishReviewedWebsiteChanges(sharedRelease);
 
     code = await runPipelineChild(
       "git",
@@ -630,6 +720,8 @@ export function createPipelineController({
         "fehlende_elemente_report.json",
         "lastSavedAssessmentId.json",
         "species-assets-overrides.json",
+        ...(hasAddressRegister ? [PUBLIC_SPECIES_ALIASES_FILE] : []),
+        ...(changedAddressRegister && existsSync(join(repoRoot, "species-taxonomy-overrides.json")) ? ["species-taxonomy-overrides.json"] : []),
         "docs/manual-map-overrides.md",
         "docs/project-status.md",
         "species-assets",
@@ -648,6 +740,7 @@ export function createPipelineController({
       }
       if (retry?.preparedIds.length) {
         appendPipelineLog("Der gebundene Arttransfer wird nachgeholt; keine zweite Artanlage und kein neuer Commit.");
+        await assertLocalPublicationAllowed();
         code = await runPipelineChild("git", ["push"], "Git-Push nachholen");
         if (code === 0) {
           runtime.state.gitPublished = true;
@@ -676,6 +769,7 @@ export function createPipelineController({
     code = await runPipelineChild("git", ["commit", "-m", message], "Git-Commit");
     if (code !== 0) return code;
     const publication = await creationSessions?.preparePublication({ runId: runtime.state.runId });
+    await assertLocalPublicationAllowed();
     code = await runPipelineChild("git", ["push"], "Git-Push");
     if (code === 0) {
       runtime.state.gitPublished = true;
@@ -684,6 +778,48 @@ export function createPipelineController({
       if (publication?.heldIds.length) appendPipelineLog("Ein älterer Artauftrag passt nicht zum übertragenen Stand; seine Rücknahmebelege bleiben geschützt.");
     }
     return code;
+  }
+
+  async function publishReviewedWebsiteChanges(review) {
+    const { state } = review;
+    const fresh = async () => assertSharedWebsiteRelease(review, (await readPipelinePlan("transfer")).plan);
+    await fresh();
+    runtime.state.phase = "Geprüften Website-Commit vorbereiten";
+    appendPipelineLog("--- Geprüften Website-Commit in einem getrennten Git-Index vorbereiten ---");
+    const { tree, commit } = await prepareReviewedWebsiteCommit(state);
+    await fresh();
+    await verifiedWebsiteCommit(state, tree, commit);
+    if (recordWebsitePublication) await recordWebsitePublication(review.bindingFingerprint, state, commit);
+    try {
+      const source = await checkSharedWebsiteSource(review.scope, Boolean(recordWebsitePublication));
+      if (source.authority !== review.authority || source.bindingFingerprint !== review.bindingFingerprint) {
+        throw Object.assign(new Error("Die Artfassungen oder ihre Freigabeberechtigung haben sich während der Website-Übertragung geändert. Bitte erneut prüfen."), { statusCode: 409 });
+      }
+      await assertReviewedWebsiteDestination?.(state);
+    } catch (error) {
+      if (recordWebsitePublication) {
+        try { await finishWebsitePublication(review.bindingFingerprint, commit, { published: false }); }
+        catch (cleanupError) { appendPipelineLog(`Übertragungsnachweis: ${cleanupError.message}`); }
+      }
+      throw error;
+    }
+    const code = await runPipelineChild("git", ["push", `--force-with-lease=${state.ref}:${state.parent}`,
+      state.remote, `${commit}:${state.ref}`], "Geprüften Website-Commit übertragen");
+    try {
+      if (await finalizeReviewedWebsiteCommit(state, commit)) {
+        runtime.state.gitPublished = true;
+        if (recordWebsitePublication) await finishWebsitePublication(review.bindingFingerprint, commit, { published: true });
+        else if (review.hasSharedBindings) await confirmSharedWebsiteBindings?.(review.bindingFingerprint);
+        return 0;
+      }
+    } catch (error) {
+      if (error.websitePublished) runtime.state.gitPublished = true;
+      appendPipelineLog(`Git-Abgleich: ${error.message}`);
+    }
+    runtime.state.error = runtime.state.gitPublished
+      ? "Git hat die Übertragung bestätigt. Der lokale Abgleich ist noch offen. Bitte „Website-Übernahme prüfen“ erneut öffnen."
+      : "Die Übertragung konnte nicht abschließend bestätigt werden. Bitte „Website-Übernahme prüfen“ erneut öffnen.";
+    return code || 1;
   }
 
   async function continueAfterAssetReview() {
@@ -975,6 +1111,8 @@ export function createPipelineController({
       error.statusCode = 409;
       throw error;
     }
+    if (preview.sharedRelease) await assertSharedWebsiteRelease(preview.sharedRelease, plan);
+    else await assertLocalPublicationAllowed();
     if (preview.mode !== "all" && !plan.hasWork) {
       previewTokens.delete(token);
       const error = new Error(
@@ -990,7 +1128,12 @@ export function createPipelineController({
       throw error;
     }
 
+    if (previewTokens.get(token) !== preview || preview.expiresAt <= Date.now() || isPipelineActive() || isBackupActive() || isAssetWriteActive()
+        || runtime.state.status === "running" || runtime.state.status === "awaiting-review" || runtime.process) {
+      throw Object.assign(new Error("Die Vorschau ist abgelaufen oder ein anderer Vorgang wurde begonnen. Bitte erneut prüfen."), { statusCode: 409 });
+    }
     previewTokens.delete(token);
+    activeSharedWebsiteRelease = preview.sharedRelease;
     runtime.state = {
       status: "running",
       phase: "Start",

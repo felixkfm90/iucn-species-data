@@ -5,12 +5,17 @@ import { isProxy } from 'node:util/types';
 import { createCmsReadbackExpectation, verifyCmsReadbackProof } from './cms-readback.mjs';
 import { validateCmsTargetObservation } from './cms-dispatch.mjs';
 import { assertCmsSaveReadback } from './cms-save-binding.mjs';
-import { canRecoverCmsSave } from './repository.mjs';
+import { canContinueCmsDraft, canRecoverCmsSave } from './repository.mjs';
+import { getPageTemplate } from './templates.mjs';
+import { websiteNewPageTexts } from './website-new-page-texts.mjs';
 
 function visibleCmsAttempt(attempt) {
   if (!attempt) return attempt;
   const view = { ...attempt };
   delete view.saveBinding;
+  delete view.draftContinuation;
+  delete view.galleryProgress;
+  if (attempt.draftContinuation && attempt.status === 'uncertain') view.continuationStarted = true;
   if (view.receipt?.recovery !== undefined) {
     const { recovery, ...receipt } = view.receipt;
     view.receipt = receipt;
@@ -107,13 +112,45 @@ export function createPageAuthoringService({ repository, actorAuthority, species
     'cms_readback_required','Eine unbestätigte Rücklesung bleibt ausdrücklich offen; halbe Erfolgsbelege sind nicht zulässig.',409);
     return {...clone(receipt),readbackStructureHash,mediaBindingsHash};
   }
+  async function verifyCmsPlanForWrite(context, a, attempt) {
+    check(attempt && attempt.actorId === a.id,'cms_attempt_not_found','Dieser CMS-Auftrag gehört nicht zu diesem Ausführungskontext.',404);
+    const value = draft(a,{draftId:attempt.draftId,expectedRevision:attempt.revision}), plan = repository.artifact(a.projectId,attempt.planId);
+    const structureHash = composePage(value,new Map()).report.structureHash;
+    check(plan?.kind === 'cms-plan' && plan.draftId === value.id && plan.revision === value.revision
+      && currentApproval(a,value)?.payload.approvalHash === plan.payload.approvalHash
+      && plan.payload.structureHash === structureHash && fingerprint(plan.payload.structure) === structureHash,
+    'stale_cms_plan','Der vorbereitete CMS-Plan enthält nicht mehr die vollständige aktuelle Seitenstruktur. Bitte Vorschau und Freigabe erneuern.',409);
+    readbackPlan(value,plan);
+    const verified=await composed(context,value);
+    check(verified.report.technicalReady && verified.report.reportHash === plan.payload.reportHash,
+      'stale_cms_plan','Die freigegebenen Dateien sind vor dem Schreibbeginn nicht mehr unverändert bestätigt. Bitte Vorschau und Freigabe erneuern.',409);
+    await currentSpecies(context,a,value);
+  }
   const api = {
     async createDraft(context,input) {
       fields(input,['draftId','mutationId','templateId','slug','parentPath','title']);
       const a = await actor(context,'create'); editor(a); online(a); const base = mutation(a,'create',input), replay = repository.replay(base); if (replay) return replay;
-      const species = normalizeSpeciesSnapshot(await speciesAuthority.snapshot(context,slug(input.slug)),a.projectId,input.slug);
-      const document = initialDocument({ templateId: input.templateId, species, parentPath: input.parentPath, ...(input.title === undefined ? {} : { title: input.title }) });
+      const id = slug(input.slug), template = getPageTemplate(input.templateId);
+      const source = typeof speciesAuthority.draftSource === 'function' ? await speciesAuthority.draftSource(context,id)
+        : { species: await speciesAuthority.snapshot(context,id) };
+      const species = normalizeSpeciesSnapshot(source.species,a.projectId,id);
+      const sectionContent = source.editorialRecord ? websiteNewPageTexts(source.editorialRecord,template) : undefined;
+      const document = initialDocument({ templateId: template.id, species, parentPath: input.parentPath, title: input.title, sectionContent });
       return repository.commit({ ...base,id:identifier(input.draftId),create:true,document });
+    },
+    async importWebsiteDraft(context,input) {
+      fields(input,['draftId','mutationId','expectedRevision','document']);
+      const a = await actor(context,'import-website'); editor(a); online(a);
+      const base = mutation(a,'import-website',input), replay = repository.replay(base);
+      if (replay) return replay;
+      const id = identifier(input.draftId), wanted = slug(input.document.slug);
+      const prior = input.expectedRevision === null ? null : draft(a,input);
+      const species = prior?.document.species
+        ?? normalizeSpeciesSnapshot(await speciesAuthority.snapshot(context,wanted),a.projectId,wanted);
+      const document = normalizeDocument(input.document,{ species,previous:prior?.document || null });
+      await attachMedia(context,a,document,prior?.document);
+      await context.verifyWebsiteBasis();
+      return repository.commit({ ...base,id,...(prior ? { expectedRevision: prior.revision } : { create: true }),document });
     },
     async getDraft(context,draftId) {
       const a = await actor(context,'read'), value = repository.read(a.projectId,identifier(draftId));
@@ -122,6 +159,8 @@ export function createPageAuthoringService({ repository, actorAuthority, species
       const cms = attempt && { ...visibleCmsAttempt(attempt), matchesCurrentRevision: attempt.revision === value.revision,
         canReplacePrepared: a.online && ['admin', 'publisher'].includes(a.role)
           && repository.canReplacePrepared(a.projectId, attempt, value.revision, a.id),
+        canContinueDraft: a.online && ['admin', 'publisher'].includes(a.role) && attempt.actorId === a.id
+          && attempt.revision === value.revision && canContinueCmsDraft(attempt),
         canRecheckSave: a.online && ['admin', 'publisher'].includes(a.role) && attempt.actorId === a.id
           && attempt.revision === value.revision && canRecoverCmsSave(attempt) };
       return { draft:value,editable:editableDocument(value.document),approval,cms,published:false };
@@ -132,6 +171,7 @@ export function createPageAuthoringService({ repository, actorAuthority, species
       const prior = draft(a,input), document = normalizeDocument(input.document,{ species:prior.document.species,previous:prior.document });
       // A pre-existing offline draft can retain already managed images. The authority remains responsible for local metadata access.
       await attachMedia(context,a,document,prior.document);
+      if (context?.verifyDraftRubricBasis) await context.verifyDraftRubricBasis();
       return repository.commit({ ...base,id:prior.id,expectedRevision:prior.revision,document });
     },
     async refreshSpecies(context,input) {
@@ -210,26 +250,27 @@ export function createPageAuthoringService({ repository, actorAuthority, species
       const a = await actor(context,'dispatch-cms'); trustedAdapter(a);
       const request = { ...mutation(a,'dispatch-cms',input),attemptId:identifier(input.attemptId),expectedStateRevision:digest(input.expectedStateRevision),dispatchId:identifier(input.dispatchId) };
       const replay = repository.replay(request); if (replay) return replay;
-      const attempt = repository.attempt(a.projectId,request.attemptId);
-      check(attempt && attempt.actorId === a.id,'cms_attempt_not_found','Dieser CMS-Auftrag gehört nicht zu diesem Ausführungskontext.',404);
-      const value = draft(a,{draftId:attempt.draftId,expectedRevision:attempt.revision}), plan = repository.artifact(a.projectId,attempt.planId);
-      const structureHash = composePage(value,new Map()).report.structureHash;
-      check(plan?.kind === 'cms-plan' && plan.draftId === value.id && plan.revision === value.revision
-        && currentApproval(a,value)?.payload.approvalHash === plan.payload.approvalHash
-        && plan.payload.structureHash === structureHash && fingerprint(plan.payload.structure) === structureHash,
-      'stale_cms_plan','Der vorbereitete CMS-Plan enthält nicht mehr die vollständige aktuelle Seitenstruktur. Bitte Vorschau und Freigabe erneuern.',409);
-      readbackPlan(value,plan);
-      const verified=await composed(context,value);
-      check(verified.report.technicalReady&&verified.report.reportHash===plan.payload.reportHash,
-        'stale_cms_plan','Die freigegebenen Dateien sind vor dem Schreibbeginn nicht mehr unverändert bestätigt. Bitte Vorschau und Freigabe erneuern.',409);
-      await currentSpecies(context,a,value);
+      await verifyCmsPlanForWrite(context,a,repository.attempt(a.projectId,request.attemptId));
       return repository.dispatch(request);
+    },
+    async continueCmsDraft(context,input) {
+      fields(input,['attemptId','expectedStateRevision','pageId']);
+      const a = await actor(context,'continue-cms-draft'); trustedAdapter(a);
+      const attemptId = identifier(input.attemptId), expectedStateRevision = digest(input.expectedStateRevision);
+      await verifyCmsPlanForWrite(context,a,repository.attempt(a.projectId,attemptId));
+      return repository.continueCmsDraft({ projectId:a.projectId,actorId:a.id,attemptId,expectedStateRevision,pageId:input.pageId });
     },
     async recordCmsSaveBinding(context,input) {
       fields(input,['attemptId','expectedStateRevision','binding']);
       const a = await actor(context,'cms-save-binding'); trustedAdapter(a);
       return repository.recordCmsSaveBinding({ projectId:a.projectId,actorId:a.id,attemptId:identifier(input.attemptId),
         expectedStateRevision:digest(input.expectedStateRevision),binding:input.binding });
+    },
+    async recordCmsGalleryProgress(context,input) {
+      fields(input,['attemptId','expectedStateRevision','pageId','index','fileName','receipt']);
+      const a = await actor(context,'cms-gallery-progress'); trustedAdapter(a);
+      return repository.recordCmsGalleryProgress({ projectId:a.projectId,actorId:a.id,attemptId:identifier(input.attemptId),
+        expectedStateRevision:digest(input.expectedStateRevision),pageId:input.pageId,index:input.index,fileName:input.fileName,receipt:input.receipt });
     },
     async recordRecoveredCmsOutcome(context,input) {
       fields(input,['attemptId','expectedStateRevision','receipt']);

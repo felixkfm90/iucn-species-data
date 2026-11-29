@@ -40,6 +40,8 @@ function elements() {
     taxonomyMasterProgressDetail: element(),
     taxonomyMasterDiff: element(),
     taxonomyMasterConflicts: element(),
+    taxonomyMasterCatalogUsageButton: element(),
+    taxonomyMasterCatalogUsageFeedback: element(),
     taxonomyMasterTechnicalDetails: element(),
     taxonomyMasterTechnicalDetailsCopy: element(),
     taxonomyMasterBuildButton: element(),
@@ -211,24 +213,44 @@ test("Fehler, laufender Aufbau und echte Konflikte bleiben trotz historischer Zu
   assert.match(visible.taxonomyMasterTechnicalDetailsCopy.innerHTML, /Im geprüften Kandidaten bleiben/);
 });
 
-test("FN-Nutzung: Öffnen liest nur Status, Abbruch bestätigt nichts und frische Zustimmung bindet alle Kataloge", async () => {
+test("FN-Erstregistrierung ist ohne Taxonomiekonflikte erreichbar und bindet die Zustimmung an alle erfassten Kataloge", async () => {
   for (const accept of [false, true]) {
-    const calls = [], prompts = [], messages = [], status = readyStatus();
-    const controller = masterUi.createTaxonomyMasterController({ state: { setPipelineMessage: (message) => messages.push(message) }, elements: elements(),
+    const calls = [], prompts = [], messages = [], visible = elements(), status = { status: "idle", active: false, lifecycle: { conflicts: [] } };
+    const idleFeedback = "In Lightroom erfasste Kataloge prüfen und registrieren";
+    visible.taxonomyMasterCatalogUsageFeedback.textContent = idleFeedback;
+    let confirmUsage;
+    visible.taxonomyMasterCatalogUsageButton.addEventListener = (name, handler) => {
+      assert.equal(name, "click");
+      confirmUsage = handler;
+    };
+    const controller = masterUi.createTaxonomyMasterController({ state: { setPipelineMessage: (message) => messages.push(message) }, elements: visible,
       fetchJson: async (url, options) => {
         calls.push({ url, payload: options?.body ? JSON.parse(options.body) : null });
         if (url.endsWith("/catalog-usage/preview")) return { token: "receipt", catalogs: [{ catalogPath: "current.lrcat", totalPhotos: 129555, assignedPhotos: 4787 }] };
-        if (url.endsWith("/catalog-usage/save")) return { saved: true };
+        if (url.endsWith("/catalog-usage/save")) {
+          assert.equal(visible.taxonomyMasterCatalogUsageFeedback.textContent, "Die FN-Nutzung wird gespeichert …");
+          return { saved: true };
+        }
         return status;
       }, showQuickConfirm: async (prompt) => { prompts.push(prompt); return accept; }, escapeHtml: String,
       renderDatabaseStatus() {}, setActionMessage: (message) => messages.push(message) });
     controller.setup(); await new Promise(setImmediate);
     assert.ok(calls.every((call) => !call.payload));
-    await controller.confirmCatalogUsage();
+    assert.equal(visible.taxonomyMasterConflicts.hidden, true);
+    assert.equal(visible.taxonomyMasterCatalogUsageButton.disabled, false);
+    const confirmation = confirmUsage();
+    assert.equal(visible.taxonomyMasterCatalogUsageFeedback.textContent, "Die erfassten Katalogdaten werden geprüft …");
+    assert.equal(visible.taxonomyMasterCatalogUsageButton.disabled, true);
+    await confirmation;
+    assert.equal(visible.taxonomyMasterCatalogUsageFeedback.textContent, idleFeedback);
+    assert.equal(visible.taxonomyMasterCatalogUsageButton.disabled, false);
     assert.match(prompts[0].message, /129\.555 Fotos.*4\.787.*alle deine FN-Kataloge.*seit ihrer Erfassung keine FN-Zuweisungen/);
     const writes = calls.filter((call) => call.url.endsWith("/catalog-usage/save"));
     assert.equal(writes.length, accept ? 1 : 0);
-    if (accept) assert.deepEqual(writes[0].payload, { token: "receipt", confirmed: true, allCatalogsConfirmed: true, unchangedSinceCapture: true });
+    if (accept) {
+      assert.deepEqual(writes[0].payload, { token: "receipt", confirmed: true, allCatalogsConfirmed: true, unchangedSinceCapture: true });
+      assert.match(messages.at(-1), /^FN-Nutzung bestätigt/);
+    }
     assert.ok(calls.every((call) => !/\/(build|activate)$/.test(call.url)));
   }
 });

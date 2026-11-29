@@ -46,7 +46,13 @@ function fixture({ species: inputSpecies, state: inputState, fetch: initialFetch
     localEdits: [{ id: "unrelated-species", revision: "unrelated-local-draft" }], ...inputState };
   const dialog = new Element("dialog"), open = new Element("button"), prepare = new Element("button"), apply = new Element("button");
   const content = new Element(), message = new Element("p"), closeButton = new Element("button"), panel = new Element();
+  const websiteApproval = new Element("button"), transfer = new Element("button"), transferStatus = new Element("span");
   panel.matches.set(".species-approval-dialog", dialog); panel.matches.set(".species-approval-open", open);
+  if (species.canApprove) panel.matches.set(".species-website-approval-open", websiteApproval);
+  if (species.canPrepareWebsite) {
+    panel.matches.set(".species-website-transfer", transfer);
+    panel.matches.set(".species-website-transfer-status", transferStatus);
+  }
   dialog.matches = new Map([[".species-approval-content", content], [".species-approval-message", message],
     [".species-approval-preview", prepare], [".species-approval-confirm", apply]]);
   dialog.matchLists.set(".species-approval-close", [closeButton]);
@@ -78,6 +84,7 @@ function fixture({ species: inputSpecies, state: inputState, fetch: initialFetch
     backupRetentionText: () => "", releaseDetailMedia() {}, delay: async () => {} });
   const controller = actions.setupSpeciesApproval(species);
   return { state, species, controller, dialog, open, prepare, apply, closeButton, content, message, calls, loads, dialogEvents, mediaReleases,
+    websiteApproval, transfer, transferStatus,
     renderSpeciesActions() { actions.renderSpeciesActions?.(); },
     setFetch(handler) { respond = handler; },
     attemptClose() {
@@ -118,6 +125,45 @@ test("Interne Artfreigabe liest erst die konkrete Vorschau und schreibt erst nac
   assert.ok(h.calls.every((call) => /\/approval\/(?:preview|approve)$/.test(call.url)), "Keine automatische Synchronisierung oder Veröffentlichung");
 });
 
+test("Der Website-Einstieg prüft die aktuelle Artfassung und führt erst nach bestätigter Freigabe zu den Website-Daten zurück", async () => {
+  const h = fixture({ species: { ...speciesSeed(), approvedRevision: "a-prior-approval" } });
+  h.websiteApproval.click(); await microtasks();
+  assert.equal(h.dialog.open, true);
+  assert.deepEqual(h.calls.map(call => call.url), ["/api/shared-project/species/strix-aluco/approval/preview"]);
+  assert.deepEqual(h.calls[0].body, { sourceScope: scope, expectedEditRevision: editRevision, expectedRevision: revision });
+  assert.equal(h.loads.length, 0);
+  await h.clickApply();
+  assert.deepEqual(h.calls.map(call => call.url.split("/").slice(-2).join("/")), ["approval/preview", "approval/approve"]);
+  assert.deepEqual(h.calls[1].body, { token: "review-token-1" });
+  assert.equal(h.loads.length, 1);
+  assert.match(h.state.notice, /Weitere Artaktionen → Website → Website-Daten vorbereiten/);
+  assert.equal(h.dialog.open, false);
+});
+
+test("Der Website-Einstieg prüft gebundene Artdateien direkt in der vollständigen Leserfassung", async () => {
+  const h = fixture({ species: { ...speciesSeed(), assets: { portrait: { projectFileBound: true } } }, fetch: async () => {
+    throw new Error("Test beendet den Leseaufruf.");
+  } });
+  h.websiteApproval.click(); await microtasks();
+  assert.deepEqual(h.calls.map(call => call.body), [{ sourceScope: scope, expectedEditRevision: editRevision,
+    expectedRevision: revision, readerCatalogVersion: 2 }]);
+  assert.equal(h.apply.disabled, true);
+  assert.equal(h.loads.length, 0);
+});
+
+test("Bei zwischenzeitlich geänderter Website-Freigabe bleibt der Dialog geschlossen und der Serverstand wird als nächster Schritt genannt", async () => {
+  for (const code of ["public_preview_revision_changed", "public_preview_approval_required"]) {
+    const h = fixture({ species: { ...speciesSeed(), canApprove: false, canPrepareWebsite: true, approvedRevision: revision }, fetch() {
+      throw Object.assign(new Error("Freigabe wurde geändert."), { code });
+    } });
+    h.transfer.click(); await microtasks();
+    assert.deepEqual(h.calls.map(call => call.url), ["/api/shared-project/species/strix-aluco/website-transfer"]);
+    assert.match(h.transferStatus.textContent, /Serverstand lesen/);
+    assert.equal(h.dialog.open, false);
+    assert.equal(h.loads.length, 0);
+  }
+});
+
 test("Lokale Arten und Arten ohne Freigaberecht erhalten keinen internen Freigabecontroller", () => {
   for (const changes of [{ source: "local" }, { canApprove: false }]) {
     const h = fixture({ species: { ...speciesSeed(), ...changes } });
@@ -132,9 +178,10 @@ test("Leseansicht, lokaler Arbeitsbereich, Offlinezustand und fehlende Berechtig
     { workspaceStatus: { sourceScope: scope, connection: "online", permissions: { canApprove: false } } }]) {
     const h = fixture({ state });
     assert.equal(h.open.disabled, true);
+    assert.equal(h.websiteApproval.disabled, true);
     assert.equal(h.prepare.disabled, true);
     assert.equal(h.apply.disabled, true);
-    await h.clickOpen(); await h.controller.previewApproval(); await h.controller.approve();
+    h.websiteApproval.click(); await h.clickOpen(); await h.controller.previewApproval(); await h.controller.approve();
     assert.deepEqual(h.calls, []);
     assert.equal(h.dialog.open, false);
     assert.equal(h.loads.length, 0);

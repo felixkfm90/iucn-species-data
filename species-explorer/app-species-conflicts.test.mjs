@@ -31,6 +31,41 @@ test("an editorial conflict explains the actual review boundary and cannot send 
   }
   assert.equal(f.calls.filter(call => call.method === "POST").length, 0);
 });
+
+test("a desktop editorial conflict can keep the server version and directs the editor to a fresh page review", async () => {
+  const value = review();
+  value.canResolve = false; value.canKeepServer = true;
+  value.resolutionBlock = { code: "editorial_adoption_review_required", message: "Seitenübernahme mit aktueller Art und Seite neu prüfen." };
+  const f = fixture({ preview: (input, snapshot) => ({ ...previewFor(snapshot), strategy: input.strategy }) });
+  f.setReview(value); await f.controller.open(value.id);
+  assert.equal(f.button("Serverfassung beibehalten").disabled, false);
+  assert.equal(f.button("Änderungen prüfen").disabled, true);
+  assert.equal(f.input("Größe wählen").disabled, true);
+  await f.button("Änderungen prüfen").emit("click", { force: true }); await settle();
+  assert.equal(f.calls.length, 1);
+  await f.click("Serverfassung beibehalten");
+  assert.deepEqual(f.calls.at(-1), { url: `${BASE}/preview`, method: "POST",
+    body: { sourceScope: value.sourceScope, expectedReviewRevision: value.reviewRevision, strategy: "current" } });
+  assert.equal(f.confirmations.length, 0);
+  await f.click("Serverfassung verbindlich beibehalten");
+  assert.deepEqual(f.calls.at(-1), { url: `${BASE}/resolve`, method: "POST", body: { token: "opaque-preview-token" } });
+  assert.match(f.confirmations[0].message, /lokalen Fassungen bleiben im Verlauf/);
+  assert.match(visibleText(f.root), /Artseitenentwurf erneut prüfen/);
+  assert.equal(f.resolved.length, 1);
+});
+
+test("an editorial server-version preview cannot be applied after a permission change during confirmation", async () => {
+  const value = review(), confirmation = deferred();
+  value.canResolve = false; value.canKeepServer = true;
+  value.resolutionBlock = { code: "editorial_adoption_review_required", message: "Seitenübernahme mit aktueller Art und Seite neu prüfen." };
+  const f = fixture({ confirm: () => confirmation.promise, preview: (input, snapshot) => ({ ...previewFor(snapshot), strategy: input.strategy }) });
+  f.setReview(value); await f.controller.open(value.id); await f.click("Serverfassung beibehalten");
+  await f.click("Serverfassung verbindlich beibehalten");
+  assert.equal(f.confirmations.length, 1);
+  f.setProject(project({ readOnly: true })); confirmation.resolve(true); await settle();
+  assert.equal(f.calls.some(({ url }) => url.endsWith("/resolve")), false);
+  assert.equal(f.button("Serverfassung beibehalten").disabled, true);
+});
 function project({ user = "person-a", role = "admin", connection = "online", readOnly = false, projectId = "project-a" } = {}) {
   return { status: { baseUrl: "https://project.example.org", projectId, connection, user: { id: user, role }, readOnlySession: readOnly },
     permissions: { canRead: true, canEdit: role !== "reader" } };
@@ -53,7 +88,7 @@ function review() {
     privateOriginal: "PRIVATE_REGISTER_MUST_NOT_RENDER", generationPrompt: "PRIVATE_PROMPT_MUST_NOT_RENDER" };
 }
 function previewFor(snapshot, choices = {}) {
-  return { token: "opaque-preview-token", expiresAt: "2099-01-01T00:00:00.000Z", review: structuredClone(snapshot), changes: snapshot.fields.flatMap((field) => {
+  return { token: "opaque-preview-token", expiresAt: "2099-01-01T00:00:00.000Z", review: structuredClone(snapshot), changes: [...snapshot.fields, ...(snapshot.rubrics || []), ...(snapshot.taxonomy ? [snapshot.taxonomy] : [])].flatMap((field) => {
     const choice = choices[field.key]; if (!choice || choice.kind === "server") return [];
     const after = choice.kind === "custom" ? present(choice.value.trim()) : field.localVersions.find((version) => version.changeId === choice.changeId);
     return [{ key: field.key, field: field.label, before: field.server, after }];
@@ -91,6 +126,43 @@ function fixture(options = {}) {
 async function chooseRequired(f) {
   await f.choose("Englischer Name", "local:change-first"); await f.choose("Größe", "server"); await f.choose("Lebenserwartung", "server");
 }
+
+test("taxonomy conflicts offer a whole saved version without custom rank edits", async () => {
+  const f = fixture(), shown = review();
+  const server = present("Automatische Werte · Familie: Strigidae");
+  const local = present("Manuell angepasst · Familie: Tytonidae");
+  shown.taxonomy = { key: "taxonomy", label: "Taxonomie", requiresChoice: true, server, base: server, historicalCurrent: server, proposed: local,
+    localVersions: [{ changeId: "change-first", state: "conflict", ...local }, { changeId: "change-next", state: "queued", ...server }] };
+  f.setReview(shown); await f.controller.open(shown.id); await chooseRequired(f);
+  assert.match(f.root.textContent, /Grunddaten und Taxonomie vergleichen/);
+  assert.equal(f.input("Eigener Wert: Taxonomie"), undefined);
+  assert.equal(f.button("Änderungen prüfen").disabled, true);
+  await f.choose("Taxonomie", "local:change-first");
+  await f.click("Änderungen prüfen");
+  assert.deepEqual(f.calls.at(-1).body.choices.taxonomy, { kind: "local", changeId: "change-first" });
+  assert.match(f.root.textContent, /Familie: Strigidae → Manuell angepasst · Familie: Tytonidae/);
+  await f.click("Geprüfte Änderungen übernehmen");
+  assert.deepEqual(f.calls.at(-1).body, { token: "opaque-preview-token" });
+});
+
+test("choose a stored rubric's visible state and text together, then explicitly confirm the merge", async () => {
+  const f = fixture(), shown = review();
+  const server = present({ state: "active", text: "Wald und Offenland" });
+  const local = present({ state: "in-preparation", text: "Waldrand <b>im Norden</b>" });
+  shown.rubrics = [{ key: "rubric:habitat", label: "Lebensraum", requiresChoice: true, server, base: server, historicalCurrent: server, proposed: local,
+    localVersions: [{ changeId: "change-first", state: "conflict", ...local }, { changeId: "change-next", state: "queued", ...server }] }];
+  f.setReview(shown); await f.controller.open(shown.id); await chooseRequired(f);
+  assert.match(f.root.textContent, /In Vorbereitung · Waldrand <b>im Norden<\/b>/);
+  assert.equal(f.input("Eigener Wert: Lebensraum"), undefined);
+  assert.equal(f.button("Änderungen prüfen").disabled, true);
+  await f.choose("Lebensraum", "local:change-first");
+  await f.click("Änderungen prüfen");
+  assert.match(f.root.textContent, /Aktiv · Wald und Offenland → In Vorbereitung · Waldrand/);
+  assert.deepEqual(f.calls.at(-1).body.choices["rubric:habitat"], { kind: "local", changeId: "change-first" });
+  await f.click("Geprüfte Änderungen übernehmen");
+  assert.equal(f.confirmations.at(-1).confirmLabel, "Geprüfte Änderungen übernehmen");
+  assert.deepEqual(f.calls.at(-1).body, { token: "opaque-preview-token" });
+});
 
 test("species conflict review construction and project-state updates do not fetch or resolve anything", () => {
   const f = fixture(); assert.equal(f.root.hidden, true); assert.equal(f.controller.hasUnsavedChanges(), false); assert.equal(f.controller.busy, false);

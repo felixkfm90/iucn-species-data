@@ -439,6 +439,11 @@
       const applyRead = async (url, snapshotKey) => {
         const result = await readStatus(url);
         if (!result.isCurrent()) return result;
+        if (result.channel === "reference" && state.applyTaxonomyMaintenanceStatusRead) {
+          // The current read also drives the startup offer, whichever controller requested it.
+          state.applyTaxonomyMaintenanceStatusRead(result);
+          return result;
+        }
         if (result.error || !result.value) {
           const error = result.error || new Error("Der aktuelle Datenbankstand konnte nicht gelesen werden.");
           result.error = error;
@@ -656,6 +661,7 @@
           }
           restartSources = workflow.phase === "sources" && ["failed", "interrupted"].includes(workflow.status);
           if (!restartSources) {
+            if (startup) return;
             if (localRestart) {
               const preview = await fetchJson("/api/taxonomy/update/sequence-restart-preview", { method: "POST", body: "{}" });
               if (!preview.available || !preview.token || preview.updateRunId !== workflow.updateRunId
@@ -1489,6 +1495,9 @@
         if (openButton) void openTaxon(openButton.dataset.taxonomyReviewOpen);
       });
       void refreshSnapshots();
+      global.speciesExplorerDesktop?.onTaxonomyCorrectionRequest?.(request => {
+        void showLightroomCorrectionRequest(request);
+      });
     }
 
     return Object.freeze({

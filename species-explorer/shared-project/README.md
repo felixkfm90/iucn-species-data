@@ -40,6 +40,13 @@ Bearbeitungsakteure und Quellenbindungsbelege gehören nicht in den Reader. Bere
 Legacytexte bleiben unverändert; darin vorhandene alte Allgemeinangaben werden nicht durch einen
 Freitextparser entfernt. Einzelne Galerieverwendungen behalten eigene Kennungen, Texte und Positionen.
 
+Bei der redaktionellen Übernahme einer eingelesenen öffentlichen Artseite wird die im bestätigten
+Artseitenentwurf gebundene Website-Adresse automatisch in ein bisher leeres `websiteUrl` übernommen.
+Sie muss genau zur Region und zum öffentlichen Slug der Art passen. Ein bereits vorhandener Link
+bleibt erhalten. `pageEditorialWebsiteUrl: 1` kündigt die Unterstützung für diese Projektion an.
+Bereits vorgemerkte Aufträge werden mit dem ursprünglichen Umfang ihrer Vorschau geprüft.
+Der interne Freigabeschritt bleibt auch bei der Website-Verknüpfung erforderlich.
+
 Medien sind ausdrücklich öffentliche HTTPS-Verweise, tatsächlich bereitgestellte Projektbilder,
 gebundene normale Projektdateien oder noch nicht bereitgestellte Verweise. Ein ID-Präfix allein
 belegt keine Datei. Der private Resolver muss Projekt, Kennung, Hash, Größe, MIME und Attribution
@@ -186,6 +193,11 @@ Zusätzliche Websitefotos sind von dieser Auswahl getrennt. Neue Downloads benö
 Artfassung ohne offene eigene Änderungen oder Konflikte und eine Onlineverbindung; der normale
 App-Lesemodus verhindert diesen lesenden Download nicht.
 
+Beim Anzeigen einer Artdatei prüft der Explorer zuerst die persönliche Offlineablage. Fehlt die
+Datei dort, prüft er mit der gespeicherten Anmeldung, ob der Projektdienst erreichbar ist, und liest
+die exakt gebundene Datei vom Dienst. Das gilt auch beim ersten Aufruf nach dem Programmstart.
+Bei einer Verbindungsunterbrechung sind bereits heruntergeladene Dateien weiterhin verfügbar.
+
 Der Clientcache erhält dafür additiv Schema 4 mit getrennten Normaldateitabellen im vorhandenen
 persönlichen Cache. `normalMedia.read` bleibt ohne dauerhafte Aufnahme; `download` speichert ausdrücklich,
 `describeLocal` liest Metadaten und `readLocal` ausschließlich lokale Bytes. Projektadresse, Projekt,
@@ -242,6 +254,30 @@ Die HTTP-Schicht beendet kein TLS und vertraut keinen weitergereichten Proxykopf
 tatsächlichen Fernzugriff sind HTTPS, Reverseproxy, gesicherte Containerablage und NAS-Sicherung
 praktisch einzurichten und abzunehmen. Dieser Quellstand aktiviert dies nicht.
 
+Nur wenn `serve --lightroom-catalog-root <absoluter Ordner>` gesetzt ist, meldet der Dienst
+`lightroomHandoff: 1`. `GET /api/v1/lightroom-handoff` liest den Stand. `POST` registriert eine
+Erstfassung (`initialize`), teilt eine genaue Revision zu (`checkout`) oder nimmt die bestätigte
+Folgefassung an (`return`). Der Dienst verlangt eine volle Admin-Sitzung mit gebundenem Gerät und
+prüft die Paketdateien im konfigurierten Ordner. Die SQLite-Transaktion speichert die Folgefassung,
+ihren Rückgabebeleg und die Freigabe gemeinsam. Eine identische Rückgabe liefert denselben Beleg.
+Die Explorer-Schnittstelle bindet Schreibaufträge an den angezeigten Projekt-, Konto- und
+Gerätestand. Bei unterbrochenen Aufträgen muss zuerst der aktuelle Stand gelesen werden.
+Neuere Stände melden `recoverySupported: true`. Bei der Übernahme ist ein Hash des lokal
+geschützten Nachweises möglich. Der Desktop bindet ihn an die bestätigte Projektadresse und das Konto.
+`reconnect` prüft diesen Nachweis, das bisherige Admin-Konto,
+die genaue Zuteilung und den regulären Ablauf der bisherigen Geräteanmeldung. Erst eine danach
+registrierte Geräteanmeldung kann die bestehende Zuteilung übernehmen. `recover-return` ruft mit
+demselben Nachweis einen bereits bestätigten, genauen Rückgabebeleg ab. Dabei bleibt der aktuelle
+Projektstand unverändert. Erfolgsantworten enthalten keine Wiederverbindungsnachweise oder Hashes.
+Für eine nicht mehr erreichbare Arbeitskopie kann eine weiterhin angemeldete Administration
+`recovery-propose` für die genaue archivierte Fassung anlegen. `recovery-approve` braucht ein zweites
+Admin-Konto und prüft die Archivdateien erneut. Erst dann legt der Dienst die Aufhebung der
+bisherigen Zuteilung und die Freigabe derselben Fassung gemeinsam ab. `recovery-cancel` nimmt den
+eigenen Vorschlag zurück. `recovery-disposition` liefert der ursprünglichen Administration bei
+passender aktiver Geräteanmeldung einen belegten früheren Abschluss. Die Dateikopie auf dem
+bisherigen PC wird in der Einrichtung separat behandelt.
+[Betrieb und Wiederherstellung des Archivs](../../nas/README.md#lightroom-katalogarchiv-und-zuteilung)
+
 ## Anmeldung und Rechte
 
 Passwörter verwenden scrypt mit N=131072, r=8, p=1, eigenem 16-Byte-Salt und 64-Byte-Ableitung.
@@ -259,6 +295,29 @@ Passwortprüfungen. Fehlversuche pro Person werden zusätzlich mit zeitlicher Sp
 Rechte werden bei jeder Aktion aus der aktuellen Person gelesen. Eine Sperre widerruft vorhandene
 Sitzungen und Geräte. Die letzte aktive Administration darf weder gesperrt noch herabgestuft werden.
 Ein Passwortwechsel erfordert das bisherige Passwort und beendet alle bisherigen Zugänge dieser Person.
+
+Im Windows-Explorer kann bei der Passwortanmeldung **Auf diesem Windows-PC angemeldet bleiben**
+gewählt werden. Der Projektdienst stellt dafür eine gesonderte widerrufbare Gerätezulassung mit
+30 Tagen Gültigkeit aus. Electron speichert sie verschlüsselt im persönlichen Windows-Profil.
+Beim Öffnen liest der Explorer den Projektstand mit der gespeicherten Anmeldung und erneuert eine
+abgelaufene Sitzung bei erreichbarem Dienst mit der aktuellen Benutzerrolle. Die Zulassung und
+die zugehörigen Sitzungen enden bei Gerätewiderruf, Sperre oder Passwortänderung. Wird bei erneuter
+Passwortanmeldung die Auswahl geändert, ersetzt der Dienst die frühere Zulassung dieses PCs.
+Ältere und per QR-Code eingerichtete Geräte erneuern weiterhin eine Lesesitzung. Die Einstellungen
+unterscheiden die Kontorolle, eine nur lesende Sitzung und den Explorer-Lesemodus. Für die
+Windows-Anmeldung mit Erneuerung ist der passende Projektdienst erforderlich.
+Wenn ein Konto mit Bearbeitungsrechten nur eine Lesesitzung hat, öffnet **Erneut anmelden** im
+Explorer-Kopf direkt die Projektanmeldung.
+
+An einer freigegebenen Art öffnet **Fehler melden** bei aktiver Projektverbindung ein Formular mit
+Hinweis und Kontakt-E-Mail für Rückfragen. Das gilt auch für Leser. Bei einem Versandfehler bleibt
+die Eingabe im geöffneten Formular erhalten. **Fehlermeldungen** zeigt die Meldungen im Bearbeitungsmodus
+für Mitarbeiter und Admins mit voller Online-Anmeldung. Der Explorer leert den Dialog beim Schließen
+und schließt ihn, wenn die nötigen Rechte, der Bearbeitungsmodus oder die Online-Verbindung wegfallen.
+Die Meldung ist an die freigegebene Artfassung gebunden. Die private
+Ablage auf dem NAS gehört zur Projektsicherung. Kontakt-E-Mail und Hinweis bleiben außerhalb des
+Leserkatalogs und der allgemeinen Synchronisation. Ein erneuter Versand derselben Meldung mit
+derselben Kennung liefert dieselbe Empfangsbestätigung.
 
 Alle folgenden Pfade beginnen mit `/api/v1`. Außer Login benötigt jede Aktion den passenden Bearer.
 JSON-Aktionen senden `Content-Type: application/json`; Refresh darf einen leeren Körper enthalten.
@@ -278,8 +337,8 @@ QR-Code mit ZXing und verlangt vor der Einlösung die Bestätigung der Projektad
 | Aktion | Eingabe und Ergebnis |
 | --- | --- |
 | `GET /capabilities` | Authentifizierte Fähigkeiten des konkreten Projekts und der aktuellen Person. `pageEditorialAdoption:1` und `speciesRecordVersions:[1,2]` kennzeichnen den neuen Entwurfsweg; das ist keine Catalog-2- oder Betriebsabnahme. |
-| `POST /auth/login` | `{username,password,deviceLabel?,scope?}` → `{token,expiresAt,scope,user,projectId,device?}`. Sitzung 12 Stunden, optionales Gerät 30 Tage. `scope` ist standardmäßig `full`; Android fordert ausdrücklich `read` an. `device` enthält einmalig `id`, `token`, `expiresAt`. |
-| `POST /auth/refresh` | Bearer ist das Gerätetoken → neue ausschließlich lesende Sitzung, höchstens 12 Stunden und nie länger als die Gerätezulassung. |
+| `POST /auth/login` | `{username,password,deviceLabel?,scope?,deviceRenewal?,previousDeviceToken?}` → `{token,expiresAt,scope,user,projectId,device?}`. Sitzung 12 Stunden, optionales Gerät 30 Tage. `scope` ist standardmäßig `full`. Android fordert `read` an. Der Windows-Explorer fordert zur Passwortanmeldung mit ausdrücklicher Auswahl `deviceRenewal:"desktop"` an. `previousDeviceToken` bindet eine bestehende Zulassung derselben Person für Wiederverwendung oder Widerruf ein. `device` enthält `id`, `token`, `expiresAt`. |
+| `POST /auth/refresh` | Bearer ist das Gerätetoken → neue Sitzung für höchstens 12 Stunden und bis zum Ablauf der Gerätezulassung. Die gesonderte Windows-Zulassung erneuert eine volle Sitzung mit der aktuellen Benutzerrolle. Andere Zulassungen erneuern eine Lesesitzung. |
 | `POST /auth/pairing` | Volle Sitzung und `{}` → `{schemaVersion:1,code,projectId,expiresAt}`. `devicePairing:1` in den Fähigkeiten kennzeichnet die Unterstützung. |
 | `POST /auth/pairing/redeem` | `{code,projectId,deviceLabel}` → persönliche Lesesitzung und widerrufbare Gerätezulassung. Der Aufruf verwendet den Einladungscode im JSON-Körper. |
 | `GET /auth/me` | Öffentliche Daten der angemeldeten Person plus stabile `projectId`, keine Passwort- oder Tokenhashes. Auch Refresh enthält diese Projekt-ID. |
@@ -287,6 +346,8 @@ QR-Code mit ZXing und verlangt vor der Einlösung die Bestätigung der Projektad
 | `GET /auth/devices`, `DELETE /auth/devices/:id` | Eigene Geräte ansehen/widerrufen; Administration kann bekannte Gerätekennungen anderer Personen widerrufen. |
 | `POST /auth/password` | `{currentPassword,newPassword}` → erneute Anmeldung erforderlich. |
 | `GET/POST /users`, `PATCH /users/:id` | Administration; Änderung benötigt `expectedVersion`, optional `role`, `blocked`, `displayName`. |
+| `POST /species/:id/issues` | Angemeldete Personen können `{requestId,expectedRevision,contactEmail,message}` zur intern freigegebenen Artfassung senden. Ein erneuter identischer Auftrag derselben Person erhält dieselbe Empfangsbestätigung. |
+| `GET /species/issues` | Nur mit voller redaktioneller Sitzung. Liest auch die Kontakt-E-Mail für Rückfragen. Optional begrenzt mit `limit=1..100` und dem zurückgegebenen `after`-Wert. |
 | `GET /catalog` | Authentifizierter, ausschließlich freigegebener Smartphone-Katalog. |
 | `GET/POST /objects` | Objektliste, optional `?kind=species` oder `?kind=page`; Anlage `{kind,id,data}` ist online und ein Entwurf. |
 | `GET /objects/page` | Begrenzter konsistenter Abruf: `limit=1..25`, optional `kind`, bei Fortsetzung exakt `snapshot` und `cursor`; Abschlussprüfung `snapshot=...&check=1`. |
@@ -338,6 +399,22 @@ Alle Fassadenaktionen sind asynchron: `connect({baseUrl,username,password})`, `d
 Passwörter werden nur zur Anmeldung übertragen. Standardmäßig ist ausschließlich HTTPS zulässig;
 HTTP für Loopback benötigt das ausdrückliche Testflag. Redirects werden manuell abgewiesen.
 Der Client ruft keine Medienadressen auf und schreibt keine bisherigen JSON-/Taxonomiedateien.
+
+### Bearbeitung mit älteren Explorer-Versionen
+
+Der Windows-Explorer sendet die unterstützte Bearbeitungsschnittstelle (`x-fn-editor-protocol`,
+aktuell `2`). Der Projektdienst lässt vorhandene Clients standardmäßig weiterarbeiten. Eine
+ausdrücklich konfigurierte `minimumEditorProtocol: 2` behandelt Anfragen ohne Kennzeichnung als
+Version `1` und stoppt redaktionelle Schreibzugriffe darunter vor der Verarbeitung. Die
+Schnittstellenversion ersetzt keine Anmeldung und keine Rollenprüfung. Anmeldung, Verbindung,
+Geräteverwaltung, lesender Katalogabruf und der Meldeweg für Leser bleiben verfügbar.
+
+Der Explorer liest die Mindestanforderung bei Anmeldung und Identitätsprüfung und speichert sie
+pro Projekt und Person im persönlichen Cache. Bei einem bestätigten Versionskonflikt bleibt der
+geladene Arbeitsbestand lesbar. Gespeicherte Entwürfe und Konflikte bleiben erhalten, der
+Abgleich wartet auf eine kompatible Version. Ein während des Abgleichs abgelehnter, bereits
+versiegelter Auftrag wird nach Freigabe mit denselben Bytes erneut gesendet. Regelbetrieb mit einer
+höheren Mindestanforderung setzt zuvor die Verteilung einer passenden Windows-Version voraus.
 
 Die neue Node-Fassade `previewPageEditorial(pageObjectId,speciesSlug)` bereitet nach frischer
 Anmeldung, Fähigkeitsprüfung und Bestandsabgleich eine personengebundene Vorschau vor.
@@ -476,16 +553,13 @@ Die lokale Warteschlange prüft Fassung und Abgleichstatus gemeinsam in ihrer Sc
 Nach erneutem Vergleich kann eine Folgefassung bewusst vorgemerkt werden. Der Vorschautoken
 ist keine dauerhafte fachliche Eigenschaft.
 
-Der Grunddatenadapter blockiert deutsche und wissenschaftliche Umbenennungen, solange der gekoppelte
-gemeinsame URL-/Assetpfadadapter noch fehlt. Vorhandene schmalere Katalogobjekte bleiben lesbar und
+Der damalige Grunddatenadapter sperrte Umbenennungen, die eine andere Artadresse oder einen anderen
+Medienordner ergeben. Vorhandene schmalere Katalogobjekte bleiben lesbar und
 werden nicht aus ihrem Allgemeintext zurückgerechnet. Die normale Hauptansicht und ihr Grunddatenformular
-verwenden im ergänzten Quellstand die bewusst gewählte Quelle **Artbestand → Auf diesem PC / Gemeinsames
-Projekt**. Die Wahl bleibt lokal auf dem Gerät gespeichert. Beide Bestände bleiben getrennt; ein Fehler
-des gemeinsamen Zugangs weicht nicht auf lokale Originaldaten aus. Verspätete Antworten eines zuvor
-gewählten Bestands werden verworfen; bei bekanntem Zugangsverlust verschwinden zuvor angezeigte Arten.
-Das ist noch keine vollständige Mehrbenutzer- oder NAS-Betriebsabnahme. Der laufende NAS-Dienst 0.1.2 enthält diesen
-neuen Recordtyp noch nicht. Das vorbereitete Containerquellpaket 0.1.3 und seine explizite Kopierliste
-sind von diesem tatsächlich laufenden Stand getrennt.
+verwenden im aktuellen Desktop-Quellstand den **Artbestand** aus der Projektverbindung. Bei Verbindungsverlust
+steht die gespeicherte Projektfassung zur Verfügung, soweit sie zur aktuellen Anmeldung gehört.
+Antworten für eine frühere Anmeldung werden verworfen. Bei bekanntem Zugangsverlust verschwinden
+zuvor angezeigte Arten. Stand und Nachweise für den laufenden Dienst hält die [NAS-Anleitung](../../nas/README.md).
 
 `species-workspace.mjs` stellt hinter derselben serialisierten Fassade GET
 `/api/shared-project/species/workspace` und `/workspace/revision` bereit. Beide lesen ausschließlich
@@ -494,6 +568,22 @@ personengebundene Editorfassungen; Originalregister und Prompts werden nicht im 
 Einzelobjektstamps werden inkrementell gebunden. Auch Änderungen an Rolle, Verbindung oder Warteschlange
 verändern den sichtbaren Revisionsstand. Reader erhalten weiterhin ausschließlich die freigegebene Fassung.
 Vorhandene schmale Katalogobjekte werden als noch nicht vollständig eingerichteter Bestand gezählt.
+
+### Gekoppelte Namenskorrektur
+
+Die Programmschnittstelle meldet `speciesRename: 1`. Der Desktop verwendet für die Vorschau
+`POST /api/v1/species/:id/rename/preview` mit `expectedRevision` und den Grunddaten `values`.
+`POST /api/v1/species/:id/rename/apply` bestätigt die Vorschau über `confirmation`. Der Server
+prüft Person, Schreibrecht, Artfassung und bekannte Konflikte erneut. Die Änderung wird atomar
+als Arbeitsfassung gespeichert. Nach einem Verbindungsabbruch kann dieselbe Bestätigung ihre
+gespeicherte Antwort wieder abrufen.
+
+Interne Artkennung, frühere Freigabe, Dateibindungen und öffentlicher Website-Verweis bleiben
+erhalten. Der Dienst reserviert verwendete Namen und abgeleitete Adressen und Medienordner für
+dieselbe Art, auch bei archivierten Fassungen. Die Vorschau zeigt die neue wissenschaftliche
+Adresse und den daraus oder aus dem deutschen Namen folgenden Änderungsbedarf für eine spätere
+öffentliche Übernahme. Die reguläre Datenaktualisierung akzeptiert den neu abgeleiteten Slug und
+bindet die Daten weiterhin an dieselbe gemeinsame Art.
 
 **Serverstand lesen** und **Änderungen abgleichen** sind bewusste getrennte Aktionen. Die normale
 Grunddatenbearbeitung verwendet dieselben Vorschau-/Speicherrouten und meldet eine lokale Vormerkung,
@@ -675,13 +765,17 @@ normale lokale Sitzung und passende Herkunft; fachliche Sperren werden mit ihrem
 HTTP-Status zurückgegeben. Reader und reine Lesesitzungen können keine Konfliktentscheidung ausführen.
 
 `public/app-species-conflicts.js` liefert den eigenen Vergleich unter **Gemeinsames Projekt →
-Grunddaten vergleichen**. Er zeigt aktuelle Serverwerte, Ausgangswerte und jede erhaltene lokale
+Artfassungen vergleichen**. Er zeigt aktuelle Serverwerte, Ausgangswerte und jede erhaltene lokale
 Fassung für englischen Namen, Größe, Gewicht und Lebenserwartung. Jede Abweichung benötigt eine
-bewusste Auswahl; möglich sind Server, eine eindeutig zugeordnete lokale Fassung oder eigener Text.
+bewusste Auswahl. Für Grunddaten stehen Serverwert, eine lokale Fassung oder eigener Text zur Wahl.
+Weicht eine lokal geänderte Arttextrubrik von der aktuellen Serverfassung ab, stehen die Serverfassung
+und alle erhaltenen lokalen Fassungen zur Wahl. Status und Text bilden dabei eine Einheit. Die
+Übernahme dieses Arttexts benötigt einen Projektdienst mit Unterstützung für Arttextrubriken.
 **Serverfassung beibehalten** bereitet nur die entsprechende Vorschau vor. Abweichende deutsche oder
 wissenschaftliche Namen bleiben lesbar, werden über diesen Weg aber nicht übernommen. Geschützte
-Originalquellen, übrige Eingabefelder, Texte und Assetbindungen bleiben exakt in der aktuellen
-Serverfassung. Die Vergleichsantwort enthält keine vollständigen privaten Quellregister.
+Originalquellen, übrige Eingabefelder, weitere Rubriken und Assetbindungen bleiben exakt in der
+aktuellen Serverfassung. Eine redaktionelle Übernahme aus einer Artseite erfordert ihre eigene Prüfung.
+Die Vergleichsantwort enthält keine vollständigen privaten Quellregister.
 
 Die Vorschau bindet Dienst, Projekt, Person, Rolle/Berechtigung, vollständige Serverfassung,
 Konfliktgeschichte und sämtliche lokalen Folgeentwürfe. Hashes werden je vollständigem Record

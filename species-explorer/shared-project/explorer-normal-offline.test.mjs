@@ -7,7 +7,7 @@ import { normalMediaBinding } from "./normal-media.mjs";
 import { matchProjectFeatureRoute, invokeSharedProjectOperation } from "../project-feature-routes.mjs";
 import { fixture as sharedFixture } from "./test-fixtures.mjs";
 import { createSharedProjectHttp } from "./http.mjs";
-import { createSharedProjectClient } from "./client.mjs";
+import { createMemoryCredentialStore, createSharedProjectClient } from "./client.mjs";
 import { createExplorerSharedProjectService } from "./explorer-service.mjs";
 import { inspectWebp } from "../../scripts/image-header.mjs";
 
@@ -100,7 +100,7 @@ test("offline routes expose selection and explicit download only, never local me
   assert.equal(matchProjectFeatureRoute("POST", url + "read"), null);
 });
 
-test("the actual client, HTTP service and SQLite cache connect the Explorer selection to a verified persistent download", async () => {
+test("the first spectrogram view after reopening uses the saved session, and only an explicit download makes it persistent", async () => {
   const f = sharedFixture(); let http, uploader, explorer;
   try {
     const bytes = Buffer.alloc(30); bytes.write("RIFF"); bytes.writeUInt32LE(22, 4); bytes.write("WEBPVP8X", 8);
@@ -108,34 +108,43 @@ test("the actual client, HTTP service and SQLite cache connect the Explorer sele
     const imageDecode = async buffer => { const value = inspectWebp(buffer); return { width: value.width, height: value.height }; };
     const { store, a } = await f.initialized({ imageDecode });
     const data = fixture().object.data; delete data.assets.files["sound.mp3"];
-    data.assets.files["portrait.webp"] = { id: "old-portrait", sha256: digest(bytes), bytes: bytes.length, mimeType: "image/webp" };
+    const slot = "spectrogram.webp";
+    data.assets.files[slot] = { id: "old-spectrum", sha256: digest(bytes), bytes: bytes.length, mimeType: "image/webp" };
     const source = store.createObject(a.token, { kind: "species", id: data.id, data });
     http = createSharedProjectHttp({ store }); const address = await http.listen();
     const options = { localStorageConfirmed: true, allowLoopbackHttp: true, imageDecode };
     uploader = createSharedProjectClient({ ...options, filename: path.join(f.root, "offline-provider.sqlite") });
     await uploader.connect({ baseUrl: address.url, username: a.user.username, password: f.password });
     const connected = await uploader.status();
-    await uploader.normalMedia.upload({ speciesId: data.id, slot: "portrait.webp", expectedRevision: source.revision,
+    await uploader.normalMedia.upload({ speciesId: data.id, slot, expectedRevision: source.revision,
       expectedDataHash: digest(objectJson(data)), buffer: bytes,
       requiredBinding: { baseUrl: address.url, projectId: connected.projectId, userId: a.user.id, role: "admin" } });
-    let network = 0;
-    explorer = createExplorerSharedProjectService({ ...options, filename: path.join(f.root, "offline-explorer.sqlite"),
-      fetchImpl: (...args) => { network++; return fetch(...args); } });
+    const requests = [], explorerOptions = { ...options, filename: path.join(f.root, "offline-explorer.sqlite"),
+      credentialStore: createMemoryCredentialStore(), fetchImpl: (url, init) => { requests.push(init.method); return fetch(url, init); } };
+    explorer = createExplorerSharedProjectService(explorerOptions);
     await explorer.connect({ baseUrl: address.url, username: a.user.username, password: f.password });
+    await explorer.close();
+    explorer = createExplorerSharedProjectService(explorerOptions);
+    assert.equal((await explorer.snapshot()).status.connection, "offline", "a restored session starts before the first network check");
     const shown = await explorer.speciesEditor.get(data.id), input = { sourceScope: shown.sourceScope, expectedRevision: shown.revision, expectedEditRevision: shown.editRevision };
-    const before = network, preview = await explorer.normalOffline.preview(data.id, input);
-    assert.equal(network, before); assert.equal(preview.files[0].localAvailable, false);
-    assert.deepEqual((await explorer.normalOffline.content(data.id, "portrait.webp", input)).buffer, bytes);
-    assert.equal((await explorer.normalOffline.preview(data.id, input)).files[0].localAvailable, false, "an ordinary view does not install offline media");
-    const result = await explorer.normalOffline.download(data.id, { ...input, slots: ["portrait.webp"] });
-    assert.equal(result.complete, true); assert.ok(network > before);
-    const after = network; assert.equal((await explorer.normalOffline.preview(data.id, input)).files[0].localAvailable, true);
-    assert.equal(network, after); assert.equal((await explorer.snapshot()).queuedChanges, 0);
+    const spectrogram = selection => selection.files.find(file => file.slot === slot);
+    const before = requests.length, preview = await explorer.normalOffline.preview(data.id, input);
+    assert.equal(requests.length, before); assert.equal(spectrogram(preview).localAvailable, false);
+    assert.deepEqual((await explorer.normalOffline.content(data.id, slot, input)).buffer, bytes);
+    assert.equal((await explorer.snapshot()).status.connection, "online");
+    assert.deepEqual(new Set(requests.slice(before)), new Set(["GET"]));
+    assert.equal(spectrogram(await explorer.normalOffline.preview(data.id, input)).localAvailable, false, "an ordinary view does not install offline media");
+    const result = await explorer.normalOffline.download(data.id, { ...input, slots: [slot] });
+    assert.equal(result.complete, true); assert.ok(requests.length > before);
+    const after = requests.length;
+    assert.equal(spectrogram(await explorer.normalOffline.preview(data.id, input)).localAvailable, true);
+    assert.equal(requests.length, after); assert.equal((await explorer.snapshot()).queuedChanges, 0);
     await http.close();
     await assert.rejects(explorer.refresh(), { code: "offline" });
-    const disconnected = network;
-    assert.deepEqual((await explorer.normalOffline.content(data.id, "portrait.webp", input)).buffer, bytes);
-    assert.equal(network, disconnected, "the previously downloaded file is readable while the project service is down");
+    const disconnected = requests.length;
+    assert.deepEqual((await explorer.normalOffline.content(data.id, slot, input)).buffer, bytes);
+    assert.equal(requests.length, disconnected, "the previously downloaded file is readable while the project service is down");
+    await assert.rejects(explorer.normalOffline.content(data.id, "portrait.webp", input), { code: "offline" });
     assert.equal(store.getObject(a.token, "species", data.id).approval, "draft");
   } finally { await explorer?.close(); await uploader?.close(); await http?.close(); f.cleanup(); }
 });
