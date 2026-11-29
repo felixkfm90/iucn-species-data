@@ -1648,6 +1648,16 @@ header .header-display-desktop .header-nav-item--folder[data-fn-header-dismissed
 }
 
 /* Wildlife-Regionsübersichten: Suchabstand und bündige Kartenbuttons. */
+@media (width < 768px) {
+  main#page section:has(#species-search):has(+ section[data-sqsp-section="auto-layout"]) .fluid-engine:has(> .fe-block:only-child #species-search) {
+    grid-template-rows: auto !important;
+  }
+
+  main#page section:has(#species-search):has(+ section[data-sqsp-section="auto-layout"]) .fluid-engine > .fe-block:only-child:has(#species-search) {
+    grid-row: 1 / 2 !important;
+  }
+}
+
 main#page section:has(#species-search) + section[data-sqsp-section="auto-layout"] .user-items-list:has(> ul.user-items-list-simple) {
   padding-top: clamp(10px, 1.5vw, 20px) !important;
 }
