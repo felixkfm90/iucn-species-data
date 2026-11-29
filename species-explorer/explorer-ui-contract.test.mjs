@@ -849,7 +849,9 @@ test("Explorer-Oberflaeche zeigt Medien kompakt und kennzeichnet Datenquellen", 
   assert.doesNotMatch(appSource, /\["Daten abgerufen", species\.iucn\.fetchedAt\]/);
   assert.match(cssSource, /\.detail-media-layout\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/s);
   assert.match(cssSource, /\.detail-panel\s*\{[^}]*container-name:\s*species-detail/s);
-  assert.match(cssSource, /@container species-detail \(max-width:\s*1320px\)[\s\S]*?\.detail-media-layout\s*\{[^}]*grid-template-columns:\s*1fr/s);
+  assert.match(cssSource, /@container species-detail \(720px < width <= 1320px\)\s*\{\s*\.detail-media-layout\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)[^}]*reading-flow:\s*grid-rows/s);
+  assert.match(cssSource, /@container species-detail \(720px < width <= 1320px\)[\s\S]*?\.detail-media-layout > \.audio-section\s*\{[^}]*grid-row:\s*2[^}]*grid-column:\s*1 \/ -1/s);
+  assert.match(cssSource, /@container species-detail \(max-width:\s*720px\)\s*\{\s*\.detail-media-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/s);
   assert.match(
     cssSource,
     /@container species-detail \(max-width:\s*1320px\)[\s\S]*?\.portrait-zoom-trigger,[\s\S]*?\.species-image-placeholder\s*\{[^}]*height:\s*clamp\(240px,\s*42cqw,\s*380px\)[^}]*flex:\s*0\s+0\s+auto/s,

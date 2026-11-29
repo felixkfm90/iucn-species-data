@@ -35,7 +35,10 @@ body.edit-mode [data-rubrics-ready] .shared-species-rubric-reader { display: non
 .rubric-card textarea { display: block; width: 100%; margin-top: 10px; resize: vertical; }
 .rubric-card textarea[hidden] { display: none; }
 .rubric-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.shared-gallery-actions { justify-content: flex-start; }
+.shared-gallery-actions {
+  justify-content: flex-start;
+  margin-block: 8px 10px;
+}
 .rubric-actions[hidden] { display: none; }
 .rubric-actions { position: sticky; bottom: 0; padding: 8px 0; background: var(--surface); }
 .rubric-preview { padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); margin-bottom: 8px; }

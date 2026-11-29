@@ -20,6 +20,10 @@ import { publishTaxonomyPair } from "../taxonomy-publication.mjs";
 import { readTaxonomyPublication } from "../taxonomy-publication-storage.mjs";
 import { captureCatalogUsage, catalogUsageStatus, createCatalogUsageService } from "../lightroom-catalog-usage.mjs";
 import { loadLocalDeviceProfile } from "../desktop/device-profile.mjs";
+import { createMemoryCredentialStore } from "../shared-project/client.mjs";
+import { createSharedProjectHttp } from "../shared-project/http.mjs";
+import { normalMediaBinding } from "../shared-project/normal-media.mjs";
+import { createSharedProjectStore } from "../shared-project/store.mjs";
 import { createUpdateCompletionProofReader } from "./proof.mjs";
 
 const execute = promisify(execFile);
@@ -80,6 +84,61 @@ export async function createQualificationWorkspace(reservation = reserveQualific
   await writeOwnQualificationPortrait(fixture);
   fixture.device = await loadLocalDeviceProfile(fixture.profileRoot, { deviceName: "Isolierter Abschluss-Prüfexplorer" });
   return Object.freeze(fixture);
+}
+
+export async function startQualificationProject(fixture) {
+  assertQualificationFixture(fixture);
+  const database = assertTestTempPath(path.join(fixture.profileRoot, "qualification-project.sqlite"));
+  const cache = assertTestTempPath(path.join(fixture.profileRoot, "qualification-project-cache.sqlite"));
+  // Only the fixed synthetic WebP is placed in the disposable project. No provider or production project is used.
+  const store = createSharedProjectStore({ filename: database, localStorageConfirmed: true, imageDecode: inspectWebp });
+  const remote = createSharedProjectHttp({ store });
+  const password = randomUUID(), username = "qualification-admin";
+  let closing;
+  function close() {
+    closing ??= remote.close().finally(() => store.close());
+    return closing;
+  }
+  try {
+    await store.bootstrap({ confirmed: true, users: [
+      { username, displayName: "Prüfkonto", password },
+      { username: "qualification-backup", displayName: "Zweites Prüfkonto", password },
+    ] });
+    const actor = await store.login({ username, password });
+    const read = name => fs.readFile(assertTestTempPath(path.join(fixture.repoRoot, name)), "utf8").then(JSON.parse);
+    const [[input], [generated], portraitMetadata] = await Promise.all([read("species_list.json"), read("speciesData.json"),
+      read("species-assets/Amsel/portrait.json")]);
+    const portrait = await fs.readFile(assertTestTempPath(path.join(fixture.repoRoot, "species-assets/Amsel/portrait.webp")));
+    const slot = "portrait.webp", mimeType = "image/webp", speciesId = generated.URLSlug;
+    const data = { type: "fn-species-record", schemaVersion: 1, id: speciesId, input, generated, taxonomyOverride: null,
+      assessmentBinding: { id: generated["Assessment ID"] }, assets: { assetName: "Amsel", credits: null, overrides: {}, portraitMetadata,
+        files: { [slot]: { id: "qualification-portrait", bytes: portrait.length, mimeType, sha256: portraitMetadata.sha256 } } },
+      editorial: { websiteUrl: null, sections: [], gallery: [], generalSectionId: null, embeddedGeneralText: null } };
+    const created = store.createObject(actor.token, { kind: "species", id: speciesId, data });
+    const expectedBinding = { projectId: actor.projectId, userId: actor.user.id, role: actor.user.role };
+    const { asset } = normalMediaBinding(data, { projectId: actor.projectId, slot });
+    const declared = store.declareNormalMedia(actor.token, { speciesId, slot, asset, expectedRevision: created.revision, expectedBinding });
+    await store.putNormalMedia(actor.token, declared.contentId, portrait, { expectedBinding, mimeType });
+    const address = await remote.listen();
+    return {
+      options: { filename: cache, localStorageConfirmed: true, allowLoopbackHttp: true, credentialStore: createMemoryCredentialStore(),
+        fetchImpl(url, init) {
+          if (new URL(url).origin !== address.url) throw new Error("Die Prüfverbindung bleibt im eigenen Projekt.");
+          return fetch(url, init);
+        } },
+      async connect(baseUrl) {
+        const session = await fetch(`${baseUrl}/api/session`, { signal: AbortSignal.timeout(10000) });
+        const { token } = await session.json();
+        if (!session.ok || !token) throw new Error("Die lokale Prüfsitzung ist nicht bereit.");
+        const response = await fetch(`${baseUrl}/api/shared-project/connect`, { method: "POST", signal: AbortSignal.timeout(10000),
+          headers: { "Content-Type": "application/json", "X-Species-Explorer-Session": token, Origin: baseUrl },
+          body: JSON.stringify({ baseUrl: address.url, username, password }) });
+        if (!response.ok) throw new Error(`Das eigene Prüfprojekt konnte nicht verbunden werden (HTTP ${response.status}).`);
+        await response.body?.cancel();
+      },
+      close,
+    };
+  } catch (error) { await close(); throw error; }
 }
 
 /** Synchronous checks are also used directly at the suppressed native-call boundary. */

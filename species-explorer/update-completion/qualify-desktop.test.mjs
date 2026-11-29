@@ -276,11 +276,15 @@ test("Echter Bootstrap: eigener Server und unveränderte Dashboard-/Headerlogik 
       updateValidation: dashboard.updateValidation, updatePendingChanges: dashboard.updatePendingChanges,
       populateStatusFilter() {}, applyFilters() {} });
     const snapshot = await lifecycle.refreshExplorerModelOnly();
-    assert.equal(snapshot.validation.status, "ok"); assert.equal(snapshot.validation.issueCount, 0);
-    assert.equal(snapshot.pendingChanges.error, ""); assert.equal(snapshot.pendingChanges.hasPendingChanges, false);
-    assert.equal(snapshot.pendingChanges.pendingFileCount, 0); assert.equal(snapshot.pendingChanges.manualChangeCount, 0);
-    assert.equal(snapshot.species[0].assets.portrait.hashVerified, true);
+    assert.equal(state.workspace, "shared-project");
+    assert.equal(snapshot.validation.source, "shared-project"); assert.equal(snapshot.validation.connection, "online");
+    assert.equal(snapshot.validation.speciesCount, 1);
+    assert.equal(snapshot.pendingChanges.hasPendingChanges, false);
+    assert.equal(snapshot.pendingChanges.pending, 0); assert.equal(snapshot.pendingChanges.conflicts, 0);
+    assert.equal(snapshot.species[0].id, "turdusmerula");
+    assert.equal(snapshot.species[0].assets.portrait.projectFileBound, true);
     assert.equal(snapshot.species[0].assets.portrait.metadata.type, "synthetic qualification pixel");
+    assert.deepEqual(requests.map((request) => request.path), ["/api/shared-project/species/workspace"]);
     assert.equal(state.validationNeedsUpdate, false); assert.equal(state.databaseNeedsUpdate, false);
     lifecycle.applyEditingMode(true);
     const header = scope.SpeciesExplorerHeader.setupHeader({ state, elements, documentRef,

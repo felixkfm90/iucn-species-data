@@ -75,7 +75,7 @@ async function fixture(t) {
   const normalizer={async normalize(){calls.normalizations++;throw new Error('A language-only HTTP request must never normalize image bytes.');},async close(){}};
   websiteTexts=createWebsiteAltTextsService({store:website,discovery:{async page(){throw new Error('No website fetch is part of language review.');},
     async discover(){throw new Error('No discovery is part of language review.');}}});
-  f=await createPageAuthoringExplorerFixture(t,{websiteAltTextsService:websiteTexts,publicRuntimeAvailable:false,
+  f=await createPageAuthoringExplorerFixture(t,{websiteAltTextsService:websiteTexts,publicRuntimeAvailable:false,seedNormalMedia:false,
     // These placeholders bind normal source metadata only. Any attempt to decode them fails explicitly.
     mediaFactory:()=>({portrait:Buffer.from('language-only portrait metadata fixture'),map:Buffer.from('language-only map metadata fixture'),
       spectrogram:Buffer.from('language-only spectrogram metadata fixture'),photo:Buffer.from('unused language-only photo fixture')}),

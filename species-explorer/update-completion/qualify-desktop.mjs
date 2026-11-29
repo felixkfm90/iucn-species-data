@@ -14,7 +14,7 @@ import { PassThrough } from "node:stream";
 import { assertTestTempPath } from "../../scripts/test-temp.mjs";
 import { EXPLORER_WINDOW_ICON } from "../desktop/window-branding.mjs";
 import { assertQualificationFixture, createQualificationWorkspace, reserveQualificationWorkspace, installQualificationEnvironment,
-  markQualificationServerActive, prepareQualificationTaxonomy, readQualificationState } from "./qualify-desktop-fixture.mjs";
+  markQualificationServerActive, prepareQualificationTaxonomy, readQualificationState, startQualificationProject } from "./qualify-desktop-fixture.mjs";
 
 const ACTIONS = Object.freeze(["none", "exit-explorer", "shutdown", "restart"]);
 const LABELS = Object.freeze({ none: "Nichts tun", "exit-explorer": "Explorer beenden", shutdown: "PC herunterfahren", restart: "PC neu starten" });
@@ -95,10 +95,17 @@ export async function startQualificationServer({ fixture, action, getWindow, onF
     import("../server.mjs"), import("../desktop/update-completion-owner.mjs"),
   ]);
   const suppressed = createSuppressedSystemSpawn({ fixture, action, record, windowsRoot });
-  let baseUrl, completion, closeInProgress = false, server;
+  let baseUrl, completion, closeInProgress = false, server, project;
+  async function close() {
+    try {
+      if (server) { await server.close(); markQualificationServerActive(fixture, false); }
+    } finally { await project?.close(); }
+  }
   try {
+    project = await startQualificationProject(fixture);
     server = await createExplorerServer({ repoRoot: fixture.repoRoot, taxonomyRoot: fixture.taxonomyRoot,
       lightroomSearchRoot: fixture.searchRoot, nasBackupRoot: fixture.nasRoot, host: "127.0.0.1", port: 0,
+      retireLocalWorkspace: true, sharedProjectOptions: project.options,
       updateCompletionFactory(serverContext) {
         completion = createDesktopUpdateCompletionOwner({ device: fixture.device, stateRoot: fixture.stateRoot, serverContext,
           getWindow, getBaseUrl: () => baseUrl, adapterOptions: { spawnImpl: suppressed.spawnImpl, windowsRoot },
@@ -123,25 +130,20 @@ export async function startQualificationServer({ fixture, action, getWindow, onF
     markQualificationServerActive(fixture, true);
     const address = await server.listen();
     baseUrl = `http://127.0.0.1:${address.port}`;
-    // Use the same real status sources consumed by the normal browser bootstrap.
-    // A broken fixture must fail here, rather than opening an unrelated publication workflow.
-    const [validation, pendingChanges] = await Promise.all(["validation", "pending-changes"].map(async (resource) => {
-      const response = await fetch(`${baseUrl}/api/${resource}`, { signal: AbortSignal.timeout(10000) });
-      if (!response.ok) throw new Error(`Die echte Prüfgrundlage ist nicht lesbar (${resource}, HTTP ${response.status}).`);
-      return response.json();
-    }));
-    if (validation.status !== "ok" || pendingChanges.hasPendingChanges !== false || pendingChanges.error) {
-      throw new Error(`Die eigene Desktop-Prüfgrundlage ist noch offen: ${validation.issueCount || 0} Validierungsbefunde, `
-        + `${pendingChanges.manualChangeCount || 0} Pipelineziele, ${pendingChanges.pendingFileCount || 0} Gitänderungen. ${pendingChanges.error || ""}`);
+    await project.connect(baseUrl);
+    const response = await fetch(`${baseUrl}/api/shared-project/species/workspace`, { signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error(`Der eigene Artbestand ist nicht lesbar (HTTP ${response.status}).`);
+    const { validation, pendingChanges } = await response.json();
+    if (validation.source !== "shared-project" || validation.connection !== "online" || validation.speciesCount !== 1
+      || validation.pending !== 0 || validation.conflicts !== 0 || pendingChanges.hasPendingChanges !== false) {
+      throw new Error("Der eigene Artbestand hat ausstehende Änderungen oder entspricht nicht der Prüfgrundlage.");
     }
     record({ type: "actual-bootstrap-verified", validation, pendingChanges });
     record({ type: "server-listening", baseUrl, actualOwner: true, actualServer: true, countdownSeconds: 60,
       normalMainCompositionQualified: false });
-    return { server, baseUrl, completion, suppressed, async close() {
-      await server.close(); markQualificationServerActive(fixture, false);
-    } };
+    return { server, baseUrl, completion, suppressed, close };
   } catch (error) {
-    if (server) { await server.close(); markQualificationServerActive(fixture, false); }
+    await close();
     throw error;
   }
 }
