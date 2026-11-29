@@ -11,14 +11,16 @@ import { BUNDLED_SPECIES_SOURCE, readBundledSpeciesCatalog } from "../../species
 import { captureSpeciesPages } from "../../species-explorer/species-content/capture.mjs";
 import { exportSpeciesCatalog, PAGES_ASSET_BASE, selectSpeciesPageUrls } from "../../species-explorer/species-content/export.mjs";
 import { decodePublicAppCatalogManifest, decodePublicAppCatalogPayload, PUBLIC_APP_CATALOG_MANIFEST_MAX_BYTES,
-  PUBLIC_APP_CATALOG_MAX_BYTES, PUBLIC_CATALOG_RAW_BASE, publicCatalogAssetLocation, validatePublicAppCatalog }
+  PUBLIC_APP_CATALOG_MAX_BYTES, PUBLIC_CATALOG_RAW_BASE, publicCatalogAssetLocation, validatePublicAppCatalog, validPublicOverviewText }
   from "../../species-explorer/species-content/public-app-catalog.mjs";
 import { validateSpeciesSnapshot } from "../../species-explorer/species-content/validate.mjs";
+import { bindPublicSpeciesCatalogIdentity, PUBLIC_SPECIES_ALIASES_FILE, validatePublicSpeciesAliases, verifyWebsiteSpeciesAlias }
+  from "../../species-explorer/species-content/public-identity.mjs";
 import { createWebsiteSpeciesPagesService } from "../../species-explorer/website-species-pages.mjs";
-import { observeWebsitePublicHtmlIdentity, parseWebsiteEditorialPage, parseWebsiteSpeciesOverviewCard,
-  parseWebsiteSpeciesOverviewTexts, parseWebsiteGeneratedSpeciesOverviewText,
-  PUBLIC_HTML_IDENTITY_BYTE_LIMIT, websiteCrawlerExcluded } from "../../species-explorer/website-alt-parser.mjs";
-import { validPublicOverviewText } from "../../species-explorer/species-content/public-app-catalog.mjs";
+import { observeWebsitePublicHtmlIdentity, parseWebsiteEditorialPage, parseWebsiteGeneratedSpeciesOverviewText,
+  parseWebsiteSpeciesOverviewTexts, PUBLIC_HTML_IDENTITY_BYTE_LIMIT, websiteCrawlerExcluded }
+  from "../../species-explorer/website-alt-parser.mjs";
+import { verifyRegionalWebsiteSpecies, websiteSpeciesSlug } from "../../species-explorer/website-regional-species.mjs";
 import { sanitizeAssetName } from "../../species-explorer/species-model.mjs";
 import { matchesPublicSoundBinding } from "../../scripts/public-sound-binding.mjs";
 import { normalizeMobileCatalogGeneral, reviewedMobileCatalog } from "./catalog-editorial.mjs";
@@ -32,29 +34,49 @@ const gitCommit = /^[a-f0-9]{40}$/u;
 const jsonBytes = value => Buffer.from(`${JSON.stringify(value)}\n`);
 const coreMedia = media => [media.portrait, media.map, ...media.sounds, media.spectrogram].filter(Boolean);
 const execGit = promisify(execFile);
-const websiteOrigin = "https://www.fnwildlifetravel.de";
-const regionPath = /^\/wildlife\/[a-z0-9]+(?:-[a-z0-9]+)*$/u;
-const candidateSlug = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
+// Verified first-publication dates for releases that predate the optional art field.
+const verifiedFirstPublications = new Map([
+  ["hippotragusniger", "2026-11-12T18:51:24.919Z"],
+  ["dendrocoptesmedius", "2026-11-12T18:51:24.919Z"],
+  ["pantheraleo", "2026-11-21T08:01:51.815Z"],
+]);
 
 async function readGit(args, maxBuffer = 16 * 1024) {
   const { stdout } = await execGit("git", args, { cwd: repo, windowsHide: true, timeout: 10_000, encoding: "buffer", maxBuffer });
   return stdout;
 }
 
-export function selectPublicCatalogSpecies(speciesData, sitemapPages, baseline) {
+function aliasesBySourceSlug(aliases) {
+  return new Map(Object.entries(aliases.species).map(([id, record]) => [record.slug, { id, record }]));
+}
+
+export function selectPublicCatalogSpecies(speciesData, sitemapPages, baseline, aliases = validatePublicSpeciesAliases()) {
   assert.ok(Array.isArray(speciesData) && speciesData.length > 0, "Die veröffentlichte Artendatei ist leer oder ungültig.");
   const sourceIds = new Set(speciesData.map(record => record?.URLSlug));
-  assert.ok(sourceIds.size === speciesData.length && [...sourceIds].every(id => typeof id === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(id)),
+  assert.ok(sourceIds.size === speciesData.length && [...sourceIds].every(id => typeof id === "string" && websiteSpeciesSlug.test(id)),
     "Ungültige oder doppelte Artkennungen in der veröffentlichten Artendatei.");
-  const previous = new Set(baseline.species.map(entry => entry.id));
+  const previous = new Map(baseline.species.map(entry => [entry.id, entry]));
+  const publicAliases = aliasesBySourceSlug(aliases);
+  const effectiveIds = new Set([...sourceIds].map(slug => publicAliases.get(slug)?.id ?? slug));
   const { selected, issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
   const pending = [], blocked = [];
   for (const issue of issues) {
-    if (issue.code === "missing-species-page" && !previous.has(issue.slug)) pending.push(issue.slug);
+    if (issue.code === "missing-species-page" && !previous.has(issue.slug) && !publicAliases.has(issue.slug)) pending.push(issue.slug);
     else blocked.push(issue);
   }
-  for (const slug of previous) {
-    if (!sourceIds.has(slug)) blocked.push({ code: "previous-public-species-missing-from-data", slug });
+  for (const { id, record } of publicAliases.values()) {
+    const historical = new Set([id, ...record.aliases]);
+    historical.delete(record.slug);
+    if ([...historical].some(slug => sourceIds.has(slug)) || selected.get(record.slug) !== record.url) {
+      blocked.push({ code: "public-species-alias-source-mismatch", slug: record.slug });
+    }
+    const old = previous.get(id);
+    if (old?.websiteUrl && old.websiteUrl !== record.catalogUrl) {
+      blocked.push({ code: "public-species-alias-baseline-mismatch", slug: id });
+    }
+  }
+  for (const slug of previous.keys()) {
+    if (!effectiveIds.has(slug)) blocked.push({ code: "previous-public-species-missing-from-data", slug });
   }
   assert.deepEqual(blocked, [], "Der zuletzt veröffentlichte Bestand oder eine neue Seitenzuordnung ist nicht eindeutig bestätigt.");
   assert.ok(selected.size > 0, "Keine öffentlich bestätigte Art für den App-Katalog vorhanden.");
@@ -104,8 +126,21 @@ function pinCatalogMedia(catalog, commit, baseline) {
   return pinned;
 }
 
+function bindFirstPublications(catalog, baseline, newSpeciesPublishedAt) {
+  if (!baseline) return;
+  const previous = new Map(baseline.catalog.species.map(entry => [entry.id, entry]));
+  for (const entry of catalog.species) {
+    const historical = verifiedFirstPublications.get(entry.id);
+    const firstPublishedAt = previous.has(entry.id)
+      ? previous.get(entry.id).firstPublishedAt ?? (historical && historical <= baseline.catalog.generatedAt ? historical : undefined)
+      : newSpeciesPublishedAt;
+    if (firstPublishedAt !== undefined) entry.firstPublishedAt = firstPublishedAt;
+  }
+}
+
 export async function buildPublicCatalogRelease({ snapshot, speciesData, pages, mediaRegistry, missingMediaReport, verifyMedia, baseline, commit,
-  verifyGalleryPhoto, verifyUnchangedMedia = true, overviewTexts = new Map(), newSpeciesPublishedAt = snapshot.catalog.generatedAt }) {
+  verifyGalleryPhoto, verifyUnchangedMedia = true, publicAliases = validatePublicSpeciesAliases(),
+  newSpeciesPublishedAt = snapshot.catalog.generatedAt, overviewTexts = new Map() }) {
   const parity = await validateSpeciesSnapshot({ snapshot, speciesData, pages, missingMediaReport });
   assert.ok(parity.passed && parity.sourcePagesChecked === speciesData.length,
     `Der öffentliche Katalog weicht von seinen Quellen ab: ${JSON.stringify(parity.issues)}`);
@@ -115,6 +150,12 @@ export async function buildPublicCatalogRelease({ snapshot, speciesData, pages, 
   const assetFolders = new Map(speciesData.map(row => [row.URLSlug, sanitizeAssetName(row["Deutscher Name"])]));
   const publicMedia = [], metadataFiles = [];
   let spectrograms = 0;
+  const aliasMap = aliasesBySourceSlug(publicAliases);
+  for (const [slug, { record }] of aliasMap) {
+    const page = pages.get(slug);
+    assert.ok(page?.url === record.url && observeWebsitePublicHtmlIdentity(page.html).canonicalUrl === record.url,
+      `Die neue Artseite bestätigt ihre öffentliche Adresse nicht: ${record.url}`);
+  }
   for (const entry of catalog.species) {
     const { media } = entry;
     const core = coreMedia(media);
@@ -146,17 +187,12 @@ export async function buildPublicCatalogRelease({ snapshot, speciesData, pages, 
   const previous = new Map(baseline?.catalog.species.map(entry => [entry.id, entry.overviewText]));
   for (const entry of catalog.species) {
     const checkedOverview = overviewTexts.get(entry.id);
+    const alias = aliasMap.get(entry.id);
+    if (alias) bindPublicSpeciesCatalogIdentity(entry, alias.id, alias.record);
     const overviewText = checkedOverview ?? previous.get(entry.id);
     if (overviewText !== undefined && overviewText !== "") entry.overviewText = overviewText;
   }
-  if (baseline) {
-    const previousSpecies = new Map(baseline.catalog.species.map(entry => [entry.id, entry]));
-    for (const entry of catalog.species) {
-      const previous = previousSpecies.get(entry.id);
-      const firstPublishedAt = previous ? previous.firstPublishedAt : newSpeciesPublishedAt;
-      if (firstPublishedAt !== undefined) entry.firstPublishedAt = firstPublishedAt;
-    }
-  }
+  bindFirstPublications(catalog, baseline, newSpeciesPublishedAt);
   const pinned = commit === undefined ? [] : pinCatalogMedia(catalog, commit, baseline);
   catalog.revision = digest(jsonBytes(catalog.species));
   validatePublicAppCatalog(catalog);
@@ -253,79 +289,6 @@ async function readPublic(url, maxBytes, type, { fetchImpl = globalThis.fetch, a
   return Buffer.concat(chunks, length);
 }
 
-// A native, public regional card is an independent proof of publication while the sitemap lags.
-// A robots exclusion always wins over this optional secondary source.
-export async function verifyRegionalCatalogAdditions(sitemapPages, pending, { fetchImpl = globalThis.fetch } = {}) {
-  const found = new Map();
-  if (!pending.length || pending.length > 24 || !pending.every(slug => typeof slug === "string" && slug.length <= 120 && candidateSlug.test(slug))) return found;
-  const overviewUrls = [...new Set(sitemapPages.flatMap(({ url }) => {
-    const candidate = new URL(url), parent = candidate.pathname.slice(0, candidate.pathname.lastIndexOf("/"));
-    return candidate.origin === websiteOrigin && regionPath.test(parent) ? [`${websiteOrigin}${parent}`] : [];
-  }))];
-  if (!overviewUrls.length || overviewUrls.length > 12) return found;
-  let disallowed;
-  try {
-    const robots = (await readPublic(`${websiteOrigin}/robots.txt`, 64 * 1024, "text/plain", { fetchImpl })).toString("utf8");
-    disallowed = robots.split(/\r?\n/u).flatMap(line => {
-      const path = /^\s*disallow\s*:\s*(\/[^\s#]*)/iu.exec(line)?.[1];
-      return path ? [path] : [];
-    });
-  } catch { return found; }
-  const mayRead = url => !disallowed.some(pattern => {
-    const pathname = new URL(url).pathname, anchored = pattern.endsWith("$");
-    const [prefix, ...middle] = (anchored ? pattern.slice(0, -1) : pattern).split("*");
-    if (!pathname.startsWith(prefix)) return false;
-    if (anchored && !middle.length) return pathname === prefix;
-    const suffix = anchored ? middle.pop() : "";
-    if (!pathname.endsWith(suffix)) return false;
-    const limit = pathname.length - suffix.length;
-    let offset = prefix.length;
-    for (const part of middle) {
-      const position = pathname.indexOf(part, offset);
-      if (position === -1) return false;
-      offset = position + part.length;
-    }
-    return offset <= limit;
-  });
-  const eligible = overviewUrls.filter(mayRead);
-  const regionalFetch = async (url, options) => {
-    const response = await fetchPublicCatalogSource(url, { ...options, credentials: "omit" }, fetchImpl);
-    if (response.redirected || response.url && response.url !== String(url) || websiteCrawlerExcluded(response.headers.get("x-robots-tag"))) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error("Die Adresse besitzt keine eindeutige frei erreichbare Seite.");
-    }
-    return response;
-  };
-  const overviews = await captureSpeciesPages(new Map(eligible.map(url => [url, url])), { fetchImpl: regionalFetch });
-  if (overviews.issues.length) return found;
-  const candidates = new Map(pending.map(slug => [slug, []]));
-  for (const { url: overviewUrl, html } of overviews.pages.values()) {
-    let observed;
-    try { observed = observeWebsitePublicHtmlIdentity(html); } catch { return found; }
-    if (observed.canonicalUrl !== overviewUrl || observed.robotsExcluded) continue;
-    for (const [slug, matches] of candidates) {
-      const url = `${overviewUrl}/${slug}`;
-      if (!html.includes(`${new URL(overviewUrl).pathname}/${slug}`) || !mayRead(url)) continue;
-      try {
-        if (parseWebsiteSpeciesOverviewCard(html, overviewUrl, url, { requireUnambiguous: true })) matches.push({ url, overviewUrl });
-      } catch { return found; }
-    }
-  }
-  const uniqueCandidates = new Map([...candidates].filter(([, matches]) => matches.length === 1).map(([slug, matches]) => [slug, matches[0]]));
-  const captured = await captureSpeciesPages(new Map([...uniqueCandidates].map(([slug, match]) => [slug, match.url])), { fetchImpl: regionalFetch });
-  for (const [slug, page] of captured.pages) {
-    try {
-      const identity = observeWebsitePublicHtmlIdentity(page.html);
-      if (identity.canonicalUrl !== page.url || identity.robotsExcluded) continue;
-      const editorial = parseWebsiteEditorialPage(page.html, page.url);
-      if (editorial.sections.some(section => section.heading && section.paragraphs.length > 0)) {
-        found.set(slug, { ...page, overviewUrl: uniqueCandidates.get(slug).overviewUrl });
-      }
-    } catch { /* Keep an unverifiable page pending. */ }
-  }
-  return found;
-}
-
 function publicWebsitePageFetcher(fetchImpl) {
   return async (url, init) => {
     const response = await fetchPublicCatalogSource(url, { ...init, headers: { ...init.headers, "Cache-Control": "no-cache" } }, fetchImpl);
@@ -373,16 +336,37 @@ export async function readPublicCatalogOverviewTexts(pages, { fetchImpl, timeout
   return texts;
 }
 
-export async function discoverPublicCatalogSources(speciesData, sitemapPages, baseline, options) {
+export async function discoverPublicCatalogSources(speciesData, sitemapPages, baseline, aliases = validatePublicSpeciesAliases(), options) {
+  const aliasSlugs = aliasesBySourceSlug(aliases);
   const previous = new Map(baseline.species.map(entry => [entry.id, entry.websiteUrl]));
-  const { selected: sitemapSelected, issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
-  const missing = issues.filter(issue => issue.code === "missing-species-page");
-  const regional = await verifyRegionalCatalogAdditions(sitemapPages, missing.map(issue => issue.slug), options);
+  const { issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
+  const missing = issues.filter(issue => issue.code === "missing-species-page" && !aliasSlugs.has(issue.slug));
+  const fetchImpl = (url, init) => fetchPublicCatalogSource(url, init, options?.fetchImpl);
+  const regional = await verifyRegionalWebsiteSpecies(sitemapPages, missing.map(issue => issue.slug), {
+    timeoutMs: 20_000, ...options, fetchImpl,
+  });
   for (const [slug, { url }] of regional) {
     if (previous.has(slug) && previous.get(slug) !== url) regional.delete(slug);
   }
-  const selection = selectPublicCatalogSpecies(speciesData, [...sitemapPages, ...regional.values()], baseline);
-  return { ...selection, sitemapSelected, regional };
+  const { selected } = selectPublicCatalogSpecies(speciesData, [...sitemapPages, ...regional.values()], baseline, aliases);
+  const sitemapSelected = new Map([...selected].filter(([slug]) => !regional.has(slug)));
+
+  const captured = await captureSpeciesPages(sitemapSelected, {
+    timeoutMs: options?.timeoutMs ?? 20_000,
+    fetchImpl: publicWebsitePageFetcher(options?.fetchImpl),
+  });
+  const pages = new Map(regional);
+  for (const [slug, page] of captured.pages) {
+    try {
+      const identity = observeWebsitePublicHtmlIdentity(page.html);
+      if (identity.canonicalUrl !== page.url || identity.robotsExcluded) continue;
+      const editorial = parseWebsiteEditorialPage(page.html, page.url);
+      if (editorial.sections.some(section => section.heading && section.paragraphs.length > 0)) pages.set(slug, page);
+    } catch { /* Unconfirmed sitemap entries are handled by the final selection. */ }
+  }
+  // Reuse the selection rules: unconfirmed new entries wait, while prior species and aliases must be present.
+  const selection = selectPublicCatalogSpecies(speciesData, [...pages.values()], baseline, aliases);
+  return { ...selection, pages, regional };
 }
 
 export async function readPublicCatalogBaseline({ fetchImpl = globalThis.fetch } = {}) {
@@ -448,12 +432,24 @@ async function readGitCatalogSha256(commit) {
   return manifest.catalogSha256;
 }
 
+async function readPublicSpeciesAliases(commit, maximum) {
+  const filename = PUBLIC_SPECIES_ALIASES_FILE;
+  const listed = await readGit(["ls-tree", "-z", "--name-only", commit, "--", filename]);
+  const [published, tracked] = await Promise.all([
+    readPublic(new URL(filename, pagesRoot), maximum, "application/json", { allowMissing: true }),
+    listed.length ? readGit(["show", `${commit}:${filename}`], maximum) : null,
+  ]);
+  assert.ok(published === null ? tracked === null : tracked && published.equals(tracked),
+    "Pages und Git enthalten unterschiedliche Artadressenregister.");
+  return { value: validatePublicSpeciesAliases(published === null ? undefined : JSON.parse(published)), bytes: published };
+}
+
 async function prepareFromPublicSources({ verifyUnchangedMedia = false, newSpeciesPublishedAt } = {}) {
   const assetsRoot = fileURLToPath(new URL("../../species-assets/", import.meta.url));
   const filenames = ["speciesData.json", "species_list.json", "species-assets-overrides.json", "fehlende_elemente_report.json"];
   const inputLimit = 4 * 1024 * 1024;
   const commit = (await readGit(["rev-parse", "--verify", "HEAD^{commit}"])).toString("utf8").trim();
-  const [inputs, sitemap, baseline, checkoutCatalogSha256] = await Promise.all([
+  const [inputs, sitemap, baseline, checkoutCatalogSha256, aliases] = await Promise.all([
     Promise.all(filenames.map(async name => {
       const [published, tracked] = await Promise.all([
         readPublic(new URL(name, pagesRoot), inputLimit, "application/json"),
@@ -465,18 +461,22 @@ async function prepareFromPublicSources({ verifyUnchangedMedia = false, newSpeci
     createWebsiteSpeciesPagesService({ timeoutMs: 20_000, fetchImpl: fetchPublicCatalogSource }).snapshot(),
     readPublicCatalogBaseline(),
     readGitCatalogSha256(commit),
+    readPublicSpeciesAliases(commit, inputLimit),
   ]);
   assert.equal(checkoutCatalogSha256, baseline.source === "published" ? baseline.sha256 : null,
     "Die öffentliche Katalogfassung und der geprüfte Git-Stand stimmen nicht überein.");
   assert.equal(sitemap.status, "ready", sitemap.error);
   const [sourceSpeciesData, speciesList, mediaRegistry, missingMediaReport] = inputs.map(bytes => JSON.parse(bytes));
-  const { speciesData, pending, regional, sitemapSelected } = await discoverPublicCatalogSources(sourceSpeciesData, sitemap.pages, baseline.catalog);
-  const captured = await captureSpeciesPages(sitemapSelected, { fetchImpl: fetchPublicCatalogSource });
-  assert.deepEqual(captured.issues, [], "Einige veröffentlichte Artseiten konnten nicht gelesen werden.");
-  const pages = new Map([...captured.pages, ...regional]);
-  const overviewTexts = await readPublicCatalogOverviewTexts(pages);
+  const { speciesData, pending, pages } = await discoverPublicCatalogSources(sourceSpeciesData, sitemap.pages,
+    baseline.catalog, aliases.value);
+  await verifyInParallel(Object.values(aliases.value.species), async record => {
+    assert.ok(await verifyWebsiteSpeciesAlias(record, { fetchImpl: fetchPublicCatalogSource }),
+      `Die alte Website-Adresse leitet nicht direkt auf die geprüfte Artseite weiter: ${record.catalogUrl}`);
+  });
   const snapshot = await exportSpeciesCatalog({ speciesData, speciesList, pages, assetsRoot, missingMediaReport });
-  const release = await buildPublicCatalogRelease({ snapshot, speciesData, pages, mediaRegistry, missingMediaReport, baseline, commit, verifyUnchangedMedia, overviewTexts, newSpeciesPublishedAt,
+  const overviewTexts = await readPublicCatalogOverviewTexts(pages);
+  const release = await buildPublicCatalogRelease({ snapshot, speciesData, pages, mediaRegistry, missingMediaReport, baseline, commit, verifyUnchangedMedia,
+    publicAliases: aliases.value, newSpeciesPublishedAt, overviewTexts,
     async verifyMedia(media) {
       const bytes = await readPublic(media.url, media.bytes, media.mimeType, { pinned: media.pinned === true });
       assert.ok(bytes.length === media.bytes && digest(bytes) === media.sha256,
@@ -488,6 +488,7 @@ async function prepareFromPublicSources({ verifyUnchangedMedia = false, newSpeci
     } });
   assert.equal((await readGit(["rev-parse", "--verify", "HEAD^{commit}"])).toString("utf8").trim(), commit,
     "Der Git-Zielstand hat sich während der Prüfung geändert.");
+  if (aliases.bytes !== null) { filenames.push(PUBLIC_SPECIES_ALIASES_FILE); inputs.push(aliases.bytes); }
   return { release, pending, filenames, inputs, pages, commit, checkoutCatalogSha256 };
 }
 
