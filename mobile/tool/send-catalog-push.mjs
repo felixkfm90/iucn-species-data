@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { sign } from "node:crypto";
 import { appendFileSync } from "node:fs";
+import { setTimeout as pause } from "node:timers/promises";
 import { decodePublicAppCatalogManifest, decodePublicAppCatalogPayload } from "../../species-explorer/species-content/public-app-catalog.mjs";
 import { readPublicCatalogBaseline } from "./stage-public-catalog.mjs";
 
@@ -52,12 +53,19 @@ async function post(fetchImpl, url, headers, body, label) {
 }
 
 export async function sendCatalogPush({ previous, readPublished, expectedSha256, project, credential,
-  fetchImpl = globalThis.fetch, clock = Date.now }) {
+  fetchImpl = globalThis.fetch, clock = Date.now, wait = pause }) {
   if (!sha256.test(expectedSha256 ?? "")) throw new Error("Die Prüfsumme des veröffentlichten Katalogs fehlt.");
-  const published = await readPublished();
-  if (published.source !== "published" || published.sha256 !== expectedSha256) {
-    throw new Error("Die bestätigte Katalogfassung ist im öffentlichen Katalog nicht erreichbar.");
+  // The notification job can see a different Pages cache from the deployment job.
+  let published;
+  for (const delay of [0, 4_000, 12_000]) {
+    if (delay) await wait(delay);
+    const observed = await readPublished();
+    if (observed.source === "published" && observed.sha256 === expectedSha256) {
+      published = observed;
+      break;
+    }
   }
+  if (!published) throw new Error("Die bestätigte Katalogfassung ist im öffentlichen Katalog nicht erreichbar.");
   const message = newSpeciesMessage(previous, published.catalog);
   if (!message) return false;
   if (!projectId.test(project ?? "")) throw new Error("Das Firebase-Projekt des Arten-Explorers fehlt.");

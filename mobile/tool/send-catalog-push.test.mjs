@@ -22,20 +22,29 @@ test("Nur neue öffentliche Arten lösen Push aus, ohne private Angaben oder Art
 
 test("Ein anderer öffentlicher Stand oder ein fremder Zugang löst keinen Versand aus", async () => {
   const fetchImpl = async () => assert.fail("Hier darf kein Netzwerkaufruf versucht werden.");
-  await assert.rejects(sendCatalogPush({ previous, readPublished, expectedSha256: revision, fetchImpl }), /nicht erreichbar/);
+  const waits = [];
+  let reads = 0;
+  await assert.rejects(sendCatalogPush({ previous, readPublished: () => { reads++; return readPublished(); },
+    expectedSha256: revision, fetchImpl, wait: async delay => waits.push(delay) }), /nicht erreichbar/);
+  assert.equal(reads, 3);
+  assert.deepEqual(waits, [4_000, 12_000]);
   await assert.rejects(sendCatalogPush({ previous, readPublished, expectedSha256, project, fetchImpl,
     credential: JSON.stringify({ type: "service_account", project_id: "anderes-projekt" }),
   }), /gehört nicht zum Projekt/);
   assert.equal(await sendCatalogPush({ previous: catalog, readPublished, expectedSha256, fetchImpl }), false);
 });
 
-test("Geprüfte neue Arten gehen über Google OAuth und die FCM-HTTP-v1-Schnittstelle", async () => {
+test("Nach einer alten Pages-Fassung geht die geprüfte neue Art einmal über Google OAuth und FCM", async () => {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const email = `publisher@${project}.iam.gserviceaccount.com`;
   const credential = JSON.stringify({ type: "service_account", project_id: project, client_email: email,
     private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });
-  const calls = [];
+  const calls = [], waits = [];
+  let reads = 0;
+  const readWhileDeploying = async () => ++reads === 1
+    ? { source: "published", sha256: "c".repeat(64), catalog: previous } : readPublished();
   const fetchImpl = async (url, options) => {
+    assert.equal(reads, 2, "Firebase wird erst nach dem Rücklesen der exakten neuen Fassung aufgerufen");
     calls.push(url);
     assert.equal(options.redirect, "error");
     if (url === "https://oauth2.googleapis.com/token") {
@@ -50,6 +59,19 @@ test("Geprüfte neue Arten gehen über Google OAuth und die FCM-HTTP-v1-Schnitts
     assert.deepEqual(JSON.parse(options.body), { message: newSpeciesMessage(previous, catalog) });
     return Response.json({ name: `projects/${project}/messages/test` });
   };
-  assert.equal(await sendCatalogPush({ previous, readPublished, expectedSha256, project, credential, fetchImpl }), true);
+  assert.equal(await sendCatalogPush({ previous, readPublished: readWhileDeploying, expectedSha256, project, credential, fetchImpl,
+    wait: async delay => waits.push(delay) }), true);
+  assert.deepEqual(waits, [4_000]);
+  assert.deepEqual(calls, ["https://oauth2.googleapis.com/token", `https://fcm.googleapis.com/v1/projects/${project}/messages:send`]);
+
+  calls.length = 0;
+  await assert.rejects(sendCatalogPush({ previous, readPublished, expectedSha256, project, credential,
+    wait: () => assert.fail("Nach dem Firebase-Aufruf wird nicht wiederholt."),
+    fetchImpl: async (url, options) => {
+      if (url === "https://oauth2.googleapis.com/token") return fetchImpl(url, options);
+      calls.push(url);
+      return new Response(null, { status: 503 });
+    },
+  }), /Firebase Cloud Messaging meldet HTTP 503/);
   assert.deepEqual(calls, ["https://oauth2.googleapis.com/token", `https://fcm.googleapis.com/v1/projects/${project}/messages:send`]);
 });
