@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
 import test from "node:test";
 import { newSpeciesMessage, sendCatalogPush } from "./send-catalog-push.mjs";
+import { readPublicCatalogBaseline } from "./stage-public-catalog.mjs";
 
 const revision = "a".repeat(64);
 const expectedSha256 = "b".repeat(64);
@@ -34,17 +35,28 @@ test("Ein anderer öffentlicher Stand oder ein fremder Zugang löst keinen Versa
   assert.equal(await sendCatalogPush({ previous: catalog, readPublished, expectedSha256, fetchImpl }), false);
 });
 
-test("Nach einer alten Pages-Fassung geht die geprüfte neue Art einmal über Google OAuth und FCM", async () => {
+test("Nach einer vorübergehend fehlenden und einer alten Pages-Fassung wird genau einmal gesendet", async () => {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const email = `publisher@${project}.iam.gserviceaccount.com`;
   const credential = JSON.stringify({ type: "service_account", project_id: project, client_email: email,
     private_key: privateKey.export({ format: "pem", type: "pkcs8" }) });
-  const calls = [], waits = [];
+  const calls = [], waits = [], pagesReads = [];
+  const previousSha = "c".repeat(64);
   let reads = 0;
-  const readWhileDeploying = async () => ++reads === 1
-    ? { source: "published", sha256: "c".repeat(64), catalog: previous } : readPublished();
+  const readWhileDeploying = async () => {
+    reads++;
+    if (reads === 1) return readPublicCatalogBaseline({ fetchImpl: async url => {
+      const filename = new URL(url).pathname.split("/").at(-1);
+      pagesReads.push(filename);
+      if (filename === "manifest.json") return Response.json({ schemaVersion: 1, kind: "fn-public-catalog",
+        catalogSha256: previousSha, catalogBytes: 20, revision, generatedAt: "2026-11-29T10:00:00.000Z", speciesCount: 1 });
+      return new Response(null, { status: 404 });
+    } });
+    if (reads === 2) return { source: "published", sha256: previousSha, catalog: previous };
+    return readPublished();
+  };
   const fetchImpl = async (url, options) => {
-    assert.equal(reads, 2, "Firebase wird erst nach dem Rücklesen der exakten neuen Fassung aufgerufen");
+    assert.equal(reads, 3, "Firebase wird erst nach dem Rücklesen der exakten neuen Fassung aufgerufen");
     calls.push(url);
     assert.equal(options.redirect, "error");
     if (url === "https://oauth2.googleapis.com/token") {
@@ -61,7 +73,8 @@ test("Nach einer alten Pages-Fassung geht die geprüfte neue Art einmal über Go
   };
   assert.equal(await sendCatalogPush({ previous, readPublished: readWhileDeploying, expectedSha256, project, credential, fetchImpl,
     wait: async delay => waits.push(delay) }), true);
-  assert.deepEqual(waits, [4_000]);
+  assert.deepEqual(pagesReads, ["manifest.json", `${previousSha}.json`]);
+  assert.deepEqual(waits, [4_000, 12_000]);
   assert.deepEqual(calls, ["https://oauth2.googleapis.com/token", `https://fcm.googleapis.com/v1/projects/${project}/messages:send`]);
 
   calls.length = 0;
@@ -74,4 +87,14 @@ test("Nach einer alten Pages-Fassung geht die geprüfte neue Art einmal über Go
     },
   }), /Firebase Cloud Messaging meldet HTTP 503/);
   assert.deepEqual(calls, ["https://oauth2.googleapis.com/token", `https://fcm.googleapis.com/v1/projects/${project}/messages:send`]);
+});
+
+test("Anhaltende Fehler beim öffentlichen Lesen bleiben nach drei Versuchen ohne Firebase-Aufruf", async () => {
+  const failure = new Error("Die öffentliche Katalogdatei weicht von ihrer Freigabedatei ab.");
+  let reads = 0;
+  await assert.rejects(sendCatalogPush({ previous, expectedSha256, wait: async () => {},
+    readPublished: async () => { reads++; throw failure; },
+    fetchImpl: async () => assert.fail("Hier darf Firebase nicht aufgerufen werden."),
+  }), { message: "Die bestätigte Katalogfassung ist im öffentlichen Katalog nicht erreichbar.", cause: failure });
+  assert.equal(reads, 3);
 });

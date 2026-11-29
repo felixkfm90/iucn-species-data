@@ -55,17 +55,24 @@ async function post(fetchImpl, url, headers, body, label) {
 export async function sendCatalogPush({ previous, readPublished, expectedSha256, project, credential,
   fetchImpl = globalThis.fetch, clock = Date.now, wait = pause }) {
   if (!sha256.test(expectedSha256 ?? "")) throw new Error("Die Prüfsumme des veröffentlichten Katalogs fehlt.");
-  // The notification job can see a different Pages cache from the deployment job.
-  let published;
+  // A stale Pages manifest can still point to a payload that has already been removed.
+  let published, readError;
   for (const delay of [0, 4_000, 12_000]) {
     if (delay) await wait(delay);
-    const observed = await readPublished();
+    let observed;
+    try {
+      observed = await readPublished();
+      readError = undefined;
+    } catch (error) {
+      readError = error;
+      continue;
+    }
     if (observed.source === "published" && observed.sha256 === expectedSha256) {
       published = observed;
       break;
     }
   }
-  if (!published) throw new Error("Die bestätigte Katalogfassung ist im öffentlichen Katalog nicht erreichbar.");
+  if (!published) throw new Error("Die bestätigte Katalogfassung ist im öffentlichen Katalog nicht erreichbar.", { cause: readError });
   const message = newSpeciesMessage(previous, published.catalog);
   if (!message) return false;
   if (!projectId.test(project ?? "")) throw new Error("Das Firebase-Projekt des Arten-Explorers fehlt.");
