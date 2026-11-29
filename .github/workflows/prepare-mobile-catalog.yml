@@ -120,6 +120,7 @@ jobs:
     timeout-minutes: 15
     outputs:
       commit: ${{ steps.push.outputs.commit }}
+      catalog_sha256: ${{ steps.verify.outputs.catalog_sha256 }}
     steps:
       - name: Checkout the verified source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -140,6 +141,7 @@ jobs:
           path: ${{ runner.temp }}/mobile-catalog-candidate/mobile/catalog
 
       - name: Verify sources again and commit only the catalog files
+        id: verify
         env:
           BASELINE: ${{ needs.prepare.outputs.baseline }}
           SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
@@ -157,6 +159,19 @@ jobs:
           git diff --cached --check
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m 'Update public mobile catalog'
+          node --input-type=module - "$verified" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { appendFileSync } from 'node:fs';
+          import { decodePublicAppCatalogManifest } from './species-explorer/species-content/public-app-catalog.mjs';
+
+          const result = JSON.parse(process.argv[2]);
+          assert.equal(result.status, 'verified-candidate');
+          assert.match(result.catalogSha256, /^[a-f0-9]{64}$/u);
+          const manifest = decodePublicAppCatalogManifest(execFileSync('git', ['show', 'HEAD:mobile/catalog/manifest.json']));
+          assert.equal(manifest.catalogSha256, result.catalogSha256);
+          appendFileSync(process.env.GITHUB_OUTPUT, `catalog_sha256=${manifest.catalogSha256}\n`);
+          NODE
 
       - name: Push the single fast-forward commit
         id: push
@@ -172,20 +187,64 @@ jobs:
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   deploy:
-    name: Start the existing Pages quality gate
+    name: Deploy and verify the published catalog
     needs: publish
     permissions:
       actions: write
+      contents: read
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 180
     steps:
-      - name: Dispatch Pages for the catalog commit
+      - name: Checkout the published catalog commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Run the Pages quality gate and confirm the public catalog
         env:
           GH_TOKEN: ${{ github.token }}
           CATALOG_COMMIT: ${{ needs.publish.outputs.commit }}
+          CATALOG_SHA256: ${{ needs.publish.outputs.catalog_sha256 }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$CATALOG_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f catalog_commit="$CATALOG_COMMIT"
-          echo "Pages requested for $CATALOG_COMMIT. Its quality and deployment results appear in Deploy GitHub Pages." >> "$GITHUB_STEP_SUMMARY"
+          [[ "$(git rev-parse HEAD)" == "$CATALOG_COMMIT" ]]
+          node mobile/tool/deploy-public-catalog.mjs
+
+  notify:
+    name: Notify Android after public catalog verification
+    needs: [publish, deploy]
+    if: vars.PUBLIC_MOBILE_PUSH_ENABLED == 'true'
+    permissions:
+      contents: read
+    environment: public-mobile-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout the catalog commit and its baseline
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Send a neutral notice about new species
+        env:
+          CATALOG_SHA256: ${{ needs.publish.outputs.catalog_sha256 }}
+          PUBLIC_MOBILE_FCM_PROJECT: ${{ vars.PUBLIC_MOBILE_FCM_PROJECT }}
+          PUBLIC_MOBILE_FCM_SERVICE_ACCOUNT: ${{ secrets.PUBLIC_MOBILE_FCM_SERVICE_ACCOUNT }}
+        run: node mobile/tool/send-catalog-push.mjs
