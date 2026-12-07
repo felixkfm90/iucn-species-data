@@ -601,5 +601,14 @@
     "size": "ca. 47-55 cm",
     "weight": "ca. 450-860 g",
     "life_expectancy": "ca. 4 Jahre"
+  },
+  {
+    "german": "Schwarzer Leguan",
+    "english": "Black Ctenosaur",
+    "genus": "Ctenosaura",
+    "species": "similis",
+    "size": "ca. 80-130 cm",
+    "weight": "ca. 1-2 kg",
+    "life_expectancy": "ca. 15-25 Jahre"
   }
 ]

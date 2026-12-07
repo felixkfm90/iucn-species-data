@@ -1701,5 +1701,31 @@
     "Generationsdauer": "5,5 Jahre",
     "Letztes IUCN Update": "2021",
     "Daten abgerufen": "2026-11-26"
+  },
+  {
+    "URLSlug": "ctenosaurasimilis",
+    "Wissenschaftlicher Name": "Ctenosaura similis",
+    "Deutscher Name": "Schwarzer Leguan",
+    "Englischer Name": "Black Ctenosaur",
+    "Gewicht": "ca. 1-2 kg",
+    "Größe": "ca. 80-130 cm",
+    "Lebenserwartung": "ca. 15-25 Jahre",
+    "Genus": "Ctenosaura",
+    "Species": "similis",
+    "Kingdom": "Animalia",
+    "Phylum": "Chordata",
+    "Subphylum": "Vertebrata",
+    "Class": "Reptilia",
+    "Order": "Squamata",
+    "Family": "Iguanidae",
+    "Assessment ID": 73611567,
+    "Taxon ID": "174480",
+    "Kategorie": "Nicht gefährdet",
+    "Status": "LC",
+    "Trend": "Stabil",
+    "Populationgröße": "n/a",
+    "Generationsdauer": "n/a",
+    "Letztes IUCN Update": "2015",
+    "Daten abgerufen": "2026-12-05"
   }
 ]

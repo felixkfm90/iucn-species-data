@@ -1906,6 +1906,18 @@
         "soundSha256": "83bcf5eeea5222c6c9db70a0ffc7cae3e82a3f67cf32866e8395625729bf5d71",
         "spectrogramSha256": "a8f3c5236e0cfc965300dd1a85da6c6cfa239468f301d3825253c0f76681c034"
       }
+    },
+    "Schwarzer Leguan": {
+      "map": {
+        "manual": true,
+        "protectFromPipeline": true,
+        "careMode": "manual",
+        "sha256": "bb351827111041e2de801e8fad4a81c1cb6a1bf93d5ae9051d453bd2a4cc0c7b"
+      },
+      "portrait": {
+        "sha256": "173fc6fee2596de8b9734943973d17598e49166964061d930acf33450968bfb3",
+        "metadataSha256": "a63748633718b1c85060cf7dc40fdb80979718e0d9331c6defb2145baf3bc7b8"
+      }
     }
   },
   "spectrogramGenerator": {
