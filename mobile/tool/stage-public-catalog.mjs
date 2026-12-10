@@ -342,8 +342,12 @@ export async function discoverPublicCatalogSources(speciesData, sitemapPages, ba
   const { issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
   const missing = issues.filter(issue => issue.code === "missing-species-page" && !aliasSlugs.has(issue.slug));
   const fetchImpl = (url, init) => fetchPublicCatalogSource(url, init, options?.fetchImpl);
-  const regional = await verifyRegionalWebsiteSpecies(sitemapPages, missing.map(issue => issue.slug), {
-    timeoutMs: 20_000, ...options, fetchImpl,
+  // Previous URLs only locate regional overviews; they never confirm the current detail page.
+  const regionHints = [...sitemapPages, ...baseline.species.filter(entry => entry.websiteUrl)
+    .map(entry => ({ url: entry.websiteUrl }))];
+  const regional = await verifyRegionalWebsiteSpecies(regionHints, missing.map(issue => issue.slug), {
+    // The catalog supplies the finite candidate list; detail fetches use at most four workers.
+    timeoutMs: 20_000, ...options, maximumPending: speciesData.length, fetchImpl,
   });
   for (const [slug, { url }] of regional) {
     if (previous.has(slug) && previous.get(slug) !== url) regional.delete(slug);

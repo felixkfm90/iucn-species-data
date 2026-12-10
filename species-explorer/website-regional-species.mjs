@@ -30,10 +30,11 @@ async function publicRobots(fetchImpl, timeoutMs) {
 // A native, public regional card is an independent proof of publication while the sitemap lags.
 // A robots exclusion always wins over this optional secondary source.
 export async function verifyRegionalWebsiteSpecies(sitemapPages, pending, { fetchImpl = globalThis.fetch, timeoutMs = 8000,
-  onUnavailable = () => {} } = {}) {
+  onUnavailable = () => {}, maximumPending = 24 } = {}) {
   const found = new Map();
   const unavailable = () => { onUnavailable(pending); return found; };
-  if (!pending.length || pending.length > 24 || !pending.every(slug => typeof slug === "string" && slug.length <= 120 && websiteSpeciesSlug.test(slug))) return found;
+  if (!Number.isSafeInteger(maximumPending) || maximumPending < 1 || !pending.length
+      || pending.length > maximumPending || !pending.every(slug => typeof slug === "string" && slug.length <= 120 && websiteSpeciesSlug.test(slug))) return found;
   const overviewUrls = [...new Set(sitemapPages.flatMap(({ url }) => {
     const candidate = new URL(url), parent = candidate.pathname.slice(0, candidate.pathname.lastIndexOf("/"));
     return candidate.origin === websiteOrigin && regionPath.test(parent) ? [`${websiteOrigin}${parent}`] : [];

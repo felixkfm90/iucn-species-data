@@ -171,6 +171,29 @@ test("öffentliche Artkachel bestätigt einen neuen Steckbrief und erhält seine
   await assert.rejects(discoverPublicCatalogSources(removedFromData, regionalSitemap, nowKnown, undefined, site), /previous-public-species-missing-from-data/);
 });
 
+test("regional fallback verifies 36 prior species absent from an incomplete sitemap", async () => {
+  const ids = Array.from({ length: 36 }, (_, i) => `fixturebird${i + 1}`);
+  const details = ids.map(id => `${africa}/${id}`);
+  const cards = [sable, ...details].map(url => regionalCard(new URL(url).pathname)).join("");
+  const speciesData = [record(), record("hippotragusniger"), ...ids.map(id => record(id))];
+  const previous = { species: ids.map((id, i) => ({ id, websiteUrl: details[i] })) };
+  const routes = Object.fromEntries(details.map(url => [url, () => htmlResponse(pageHtml(url, html))]));
+  const site = regionalWebsite({ ...routes, [africa]: () => htmlResponse(regionHtml(africa, cards)) });
+  const incompleteSitemap = [{ url: pageUrl }];
+  const result = await discoverPublicCatalogSources(speciesData, incompleteSitemap, previous, undefined, site);
+  assert.equal(result.selected.size, 38);
+  assert.equal(result.regional.size, 37);
+  assert.deepEqual(result.pending, []);
+  assert.equal(site.requests.filter(url => url === africa).length, 1);
+  assert.equal(site.requests.filter(url => url === `${publicWebsite}/robots.txt`).length, 1);
+  assert.equal(new Set(site.requests.filter(url => details.includes(url))).size, 36);
+
+  const missing = regionalWebsite({ ...routes, [africa]: () => htmlResponse(regionHtml(africa, cards)),
+    [details.at(-1)]: () => new Response(null, { status: 404 }) });
+  await assert.rejects(discoverPublicCatalogSources(speciesData, incompleteSitemap, previous, undefined, missing),
+    /fixturebird36/);
+});
+
 test("Ein Sitemap-Eintrag kommt erst mit bestätigter öffentlicher Artseite in den Katalog", async () => {
   const speciesData = [record(), record("hippotragusniger"), record("pantheraleo")];
   const sitemap = [...regionalSitemap, { url: lion }];
