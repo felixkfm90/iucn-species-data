@@ -114,6 +114,10 @@
         quote.style.gridTemplateColumns = 'minmax(0, 1fr)';
         quote.style.alignItems = 'center';
         quote.style.justifyItems = 'stretch';
+        // Squarespace can cap the scaled line below the available tablet width.
+        for (const line of quote.querySelectorAll(':scope > .sqsrte-scaled-text-container')) {
+          line.style.justifyContent = 'center';
+        }
         quote.style.rowGap = 'clamp(4px, 1.65vw, 32px)';
         dash.style.setProperty('display', 'block', 'important');
         dash.style.gridArea = '2 / 1';

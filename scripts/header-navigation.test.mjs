@@ -113,7 +113,8 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
     textContent, tagName:i < 4 ? 'H3' : 'H4', matches:()=>false, closest:()=>null,
     setAttribute(k,v){this[k]=v;}, querySelector:()=>thanks,
   }));
-  const quote = {matches:()=>true, contains:()=>true, style:{setProperty(){}}, lastElementChild:{style:{}}};
+  const lines = [{style:{}},{style:{}}];
+  const quote = {querySelectorAll:()=>lines, matches:()=>true, contains:()=>true, style:{setProperty(){}}, lastElementChild:{style:{}}};
   headings[1].parentElement = quote;
   headings[1].style = {setProperty(k,v){this[k]=v;}};
   const main = {querySelector:()=>({contains:h=>headings.indexOf(h)<3}),querySelectorAll:()=>headings};
@@ -122,6 +123,7 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
   assert.deepEqual(headings.map(h=>h['aria-level'] || h['aria-hidden'] || h.role),['1','true','true','2','2','none']);
   assert.equal(headings[0]['aria-label'],'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
   assert.equal(thanks.textContent,'Vielen Dank!');
+  assert.deepEqual(lines.map(line=>line.style.justifyContent),['center','center']);
   assert.equal(quote.style.justifyItems,'stretch');
   assert.equal(headings[1].style.display,'block');
   assert.equal(headings[1].style.justifySelf,'center');
