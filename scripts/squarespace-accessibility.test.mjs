@@ -10,6 +10,26 @@ const [statusSource, portraitSource, mapSource, lightboxSource] = await Promise.
   readFile(new URL("../lightbox-zoom.js", import.meta.url), "utf8"),
 ]);
 
+test("Reiseporträts brauchen passendes Foto und Motiv und behalten den Galerieanker", () => {
+  const source = lightboxSource.slice(lightboxSource.indexOf("// Travel portraits"));
+  const file = "_7R58613-Verbessert-RR.JPG";
+  function linksFor(src, alt, editing = false) {
+    const image = Object.freeze({src, alt, getAttribute: () => null});
+    const main = {querySelector: () => null, querySelectorAll: () => [image, image], append() {}};
+    const links = [];
+    vm.runInNewContext(source, {
+      window: {location: new URL("https://www.fnwildlifetravel.de/reisen/2024-costarica/puntarenas")},
+      document: {querySelector: () => main, body: {matches: () => editing},
+        createElement: () => ({style: {}, setAttribute() {}, append(node) { if (node.href) links.push(node.href); }})}
+    });
+    return links;
+  }
+  assert.deepEqual(linksFor(file, "Der schwarze Leguan"), ["/wildlife/costarica/ctenosaurasimilis"]);
+  assert.deepEqual(linksFor(file, "Grüner Leguan"), []);
+  assert.deepEqual(linksFor("anderes.jpg", "Der schwarze Leguan"), []);
+  assert.deepEqual(linksFor(file, "Der schwarze Leguan", true), []);
+});
+
 test("Überlappende Überschrift lässt die Karte anklicken, Editor und Links bleiben bedienbar", () => {
   const source = mapSource.slice(mapSource.indexOf("function freeMapHitArea"), mapSource.indexOf("function sourceHtml"));
   const window = {};

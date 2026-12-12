@@ -603,3 +603,83 @@
 
   updateButtonVisibility();
 })();
+
+// Travel portraits are separate links. The native gallery anchors still open the lightbox.
+(() => {
+  const site = window.location;
+  if (!site || !/^(?:www\.)?fnwildlifetravel\.de$/.test(site.hostname) || window.self !== window.top) return;
+  const travel = /^\/reisen\/(2024-costarica|2025-island)\/([a-z0-9-]+)\/?$/.exec(site.pathname);
+  if (!travel || document.body.matches('.sqs-edit-mode,.sqs-edit-mode-active')) return;
+  const region = travel[1].slice(5);
+  const pictures = {
+    'island/dyrholaey': { '_8020813.JPG': 'fraterculaarctica' },
+    'island/reykjavik': { '_7311732.JPG': 'megapteranovaeangliae' },
+    'costarica/cordillera-de-talamanca': { '_7R54911.JPG': 'pharomachrusmocinno' },
+    'costarica/corcovado': {
+      '_7R57054-Verbessert-RR.JPG': 'cebusimitator', 'DSC04106.JPG': 'atelesgeoffroyi',
+      'DSC_8380.JPG': 'aramacao', 'DSC_8752.JPG': 'iguanaiguana',
+    },
+    'costarica/puntarenas': { '_7R58613-Verbessert-RR.JPG': 'ctenosaurasimilis', '_7R58442-Verbessert-RR.JPG': 'aramacao' },
+    'costarica/riobebedero': {
+      '_7R51186-Verbessert-RR.JPG': 'iguanaiguana', 'S3_20240323_1654T01-Verbessert-SR.JPG': 'ctenosaurasimilis',
+      '_7R50921-Verbessert-RR.JPG': 'eumomotasuperciliosa',
+    },
+    'costarica/rincondelavieja': { 'DSC04668-Verbessert-RR.JPG': 'eumomotasuperciliosa' },
+    'costarica/vulkanarenal': {
+      '_7R52855-Verbessert-RR.JPG': 'amazonaautumnalis', 'DSC04988-Verbessert-RR.JPG': 'oophagapumilio',
+      '_7R51720.JPG': 'ramphastosambiguus',
+    },
+    'costarica/bocatapada': {
+      '_7R54402-Verbessert-RR.JPG': 'agalychniscallidryas', '_7R53945-Verbessert-RR.JPG': 'iguanaiguana',
+      '_7R54255-2.JPG': 'atelesgeoffroyi', '_7R54167-2-Verbessert-RR.JPG': 'pteroglossustorquatus',
+    },
+    'costarica/tirimbina': {
+      'DSC06080.JPG': 'dendrobatesauratus', '_7R54550-2-Verbessert-RR.JPG': 'oophagapumilio',
+      '_7R54633-2-Verbessert-RR.JPG': 'iguanaiguana', '_7R54478-2.JPG': 'amazonaautumnalis',
+      '_7R54666-2.JPG': 'ramphastossulfuratus', '_7R54595-2.JPG': 'ramphastosambiguus',
+    },
+    'costarica/tortuguero': {
+      '_7R55614-2-Verbessert-RR.JPG': 'iguanaiguana', 'DSC_0069-2.JPG': 'atelesgeoffroyi',
+      '_7R55948-Verbessert-RR.JPG': 'pteroglossustorquatus', '_7R55844-2-Verbessert-RR.JPG': 'cebusimitator',
+    },
+  }[region + '/' + travel[2]];
+  if (!pictures) return;
+  const labels = {
+    fraterculaarctica: 'Papageientaucher', megapteranovaeangliae: 'Buckelwal', pharomachrusmocinno: 'Quetzal',
+    cebusimitator: 'Panama-Kapuzineraffe', atelesgeoffroyi: 'Geoffroy-Klammeraffe', aramacao: 'Scharlachara',
+    iguanaiguana: 'Grüner Leguan', ctenosaurasimilis: 'Schwarzer Leguan', eumomotasuperciliosa: 'Brauenmotmot',
+    amazonaautumnalis: 'Rotstirnamazone', oophagapumilio: 'Erdbeerfröschchen', ramphastosambiguus: 'Goldkehltukan',
+    agalychniscallidryas: 'Rotaugenlaubfrosch', pteroglossustorquatus: 'Halsbandarassari',
+    dendrobatesauratus: 'Goldbaumsteiger', ramphastossulfuratus: 'Fischertukan',
+  };
+  const main = document.querySelector('main#page');
+  if (!main || main.querySelector('[data-fn-travel-portraits]')) return;
+  const found = new Map();
+  for (const image of main.querySelectorAll('a.gallery-grid-lightbox-link img')) {
+    const file = (image.getAttribute('data-src') || image.src).split('?')[0].split('/').pop();
+    if (!Object.hasOwn(pictures, file)) continue;
+    const slug = pictures[file], label = labels[slug];
+    const term = slug === 'iguanaiguana' ? 'grüne leguan' : slug === 'ctenosaurasimilis' ? 'schwarze leguan' : label.toLowerCase();
+    const href = '/wildlife/' + region + '/' + slug;
+    if (image.alt.toLowerCase().includes(term) && !main.querySelector('a[href="' + href + '"]')) found.set(label, href);
+  }
+  if (!found.size) return;
+  const nav = document.createElement('nav');
+  nav.setAttribute('data-fn-travel-portraits', '');
+  nav.setAttribute('aria-label', 'Tierporträts zur Reise');
+  nav.style.cssText = 'background:#fff;color:#161616;padding:2rem 5%;text-align:center';
+  const heading = document.createElement('strong');
+  heading.textContent = 'Tiere dieser Reise im Porträt';
+  nav.append(heading);
+  const links = document.createElement('div');
+  links.style.cssText = 'display:flex;flex-wrap:wrap;justify-content:center;gap:.5rem 1.5rem;margin-top:.75rem';
+  for (const [label, href] of [...found].sort(([a],[b]) => a.localeCompare(b, 'de'))) {
+    const link = document.createElement('a');
+    link.href = href;
+    link.textContent = label;
+    link.style.cssText = 'color:#165746;text-decoration:underline;padding:.5rem 0;overflow-wrap:anywhere';
+    links.append(link);
+  }
+  nav.append(links);
+  main.append(nav);
+})();
