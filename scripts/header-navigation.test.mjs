@@ -113,24 +113,34 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
     textContent, tagName:i < 4 ? 'H3' : 'H4', matches:()=>false, closest:()=>null,
     setAttribute(k,v){this[k]=v;}, querySelector:()=>thanks,
   }));
+  const quote = {matches:()=>true, contains:()=>true, style:{setProperty(){}}, lastElementChild:{style:{}}};
+  headings[1].parentElement = quote;
+  headings[1].style = {setProperty(k,v){this[k]=v;}};
   const main = {querySelector:()=>({contains:h=>headings.indexOf(h)<3}),querySelectorAll:()=>headings};
   const document = {body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main]};
   vm.runInNewContext(source.slice(source.indexOf('// Keep Squarespace')), {document,window:{location:new URL('https://www.fnwildlifetravel.de/spenden')}});
   assert.deepEqual(headings.map(h=>h['aria-level'] || h['aria-hidden'] || h.role),['1','true','true','2','2','none']);
   assert.equal(headings[0]['aria-label'],'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
   assert.equal(thanks.textContent,'Vielen Dank!');
+  assert.equal(headings[1].style.display,'block');
+  assert.equal(headings[1].style.justifySelf,'center');
+  assert.equal(headings[1].style.translate,'none');
+  assert.equal(quote.lastElementChild.style.gridArea,'3 / 1');
 });
 
 test('Mobiler Artentitel überschreibt die geschützte Umbruchregel nur am Sommergoldhähnchen', () => {
-  const styles = [];
+  const styles = [], rules = [];
   const title = { tagName:'H3', textContent:'Sommergoldhähnchen – Farbenpracht im Nadelwald',
     matches:()=>false, closest:()=>null, setAttribute(){}, style:{setProperty(...args){styles.push(args);}} };
   const main = { querySelector:()=>({contains:()=>true}), querySelectorAll:()=>[title] };
-  const document = { body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main] };
+  const document = { body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main], createElement:()=>({}), head:{append:s=>rules.push(s.textContent)} };
   for (const slug of ['regulusregulus','regulusignicapilla']) {
     const window = { location:new URL('https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/'+slug) };
     vm.runInNewContext(source.slice(source.indexOf('// Keep Squarespace')), {document,window});
     if (slug === 'regulusregulus') assert.equal(styles.length,0);
   }
-  assert.deepEqual(styles,[['hyphens','auto','important'],['overflow-wrap','anywhere','important']]);
+  assert.deepEqual(styles,[['hyphens','none','important'],['overflow-wrap','normal','important'],['word-break','normal','important']]);
+  assert.equal(rules.length,1);
+  assert.match(rules[0],/5.3vw/);
+  assert.match(rules[0],/@container .*294px/);
 });

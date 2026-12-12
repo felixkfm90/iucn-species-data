@@ -105,6 +105,23 @@
       const words = headings.map(h => h.textContent.trim());
       if (words[0] !== '“Ihre Hilfe ist unser Antrieb' || words[1] !== '-' || words[2] !== 'Gemeinsam die Welt erleben”'
           || !/^Vielen Dank!$/i.test(words[4]) || words[5] !== 'Wir schätzen Ihre Unterstützung sehr!') return;
+      // The old layout put the dash in the second line or hid it on phones.
+      const dash = headings[1];
+      const quote = dash.parentElement;
+      if (quote?.matches('#block-488d21a166f51004def2 .sqs-html-content')
+          && quote.contains(title) && quote.contains(headings[2])) {
+        quote.style.setProperty('display', 'grid', 'important');
+        quote.style.gridTemplateColumns = 'minmax(0, 1fr)';
+        quote.style.placeItems = 'center';
+        quote.style.rowGap = 'clamp(4px, 1.65vw, 32px)';
+        dash.style.setProperty('display', 'block', 'important');
+        dash.style.gridArea = '2 / 1';
+        dash.style.justifySelf = 'center';
+        dash.style.alignSelf = 'center';
+        dash.style.translate = 'none';
+        dash.style.margin = '0';
+        quote.lastElementChild.style.gridArea = '3 / 1';
+      }
       title.setAttribute('aria-level', '1');
       title.setAttribute('aria-label', 'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
       for (const h of headings.slice(1,3)) h.setAttribute('aria-hidden', 'true');
@@ -121,8 +138,40 @@
     if (/^\/wildlife\/heimische-tierwelt(?:\/regulusignicapilla)?\/?$/.test(location.pathname)) {
       for (const h of headings) {
         if (/^Sommergoldhähnchen\b/.test(h.textContent.trim())) {
-          h.style.setProperty('hyphens', 'auto', 'important');
-          h.style.setProperty('overflow-wrap', 'anywhere', 'important');
+          h.style.setProperty('hyphens', 'none', 'important');
+          h.style.setProperty('overflow-wrap', 'normal', 'important');
+          h.style.setProperty('word-break', 'normal', 'important');
+          h.style.textWrap = 'balance';
+          if (species && h === title) {
+            h.setAttribute('data-fn-whole-title', '');
+            const style = document.createElement('style');
+            style.textContent = `
+              @media (width < 768px) {
+                main#page h3[data-fn-whole-title] {
+                  font-size: clamp(17px, 5.3vw, 24px) !important;
+                }
+              }
+              #species-info .left-frame { container-type: inline-size; }
+              @container (width < 365px) {
+                #species-info .species-info-row {
+                  font-size: clamp(14px, 4.65cqi, 16px);
+                  grid-template-columns: 46% minmax(0, 1fr);
+                  column-gap: 6px;
+                }
+              }
+              @container (width < 294px) {
+                #species-info .species-info-row {
+                  grid-template-columns: minmax(0, 1fr);
+                  font-size: 16px;
+                  line-height: 1.4;
+                  margin-block: 0 12px;
+                }
+                #species-info .species-info-label { font-weight: bold; }
+              }
+              #species-info .species-info-values { overflow-wrap: normal; word-break: normal; }
+            `;
+            document.head.append(style);
+          }
         }
       }
     }
