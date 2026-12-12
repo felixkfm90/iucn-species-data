@@ -147,3 +147,21 @@ test('Mobiler Artentitel überschreibt die geschützte Umbruchregel nur am Somme
   assert.match(rules[0],/5.3vw/);
   assert.match(rules[0],/@container .*294px/);
 });
+
+test('Galerie gibt Tastaturfokus nach Bildwechsel zurück und respektiert einen inzwischen gewählten Fokus', () => {
+  const events = {}, body = {}, dialog = {getAttribute:()=> 'false',contains:()=>false};
+  let callback, calls=0;
+  const document = {body,activeElement:body,addEventListener:(key,f)=>{events[key]=f;}};
+  class Observer {constructor(f){callback=f;} observe(){} disconnect(){}}
+  const code=source.slice(source.indexOf('// Restore the keyboard'),source.indexOf('// Keep Squarespace'));
+  vm.runInNewContext(code,{document,window:{location:new URL('https://www.fnwildlifetravel.de/reisen/2025-island/reykjavik')},MutationObserver:Observer,requestAnimationFrame:f=>f()});
+  const origin={isConnected:true,focus(){calls++;}};
+  function open(){
+    events.keydown({key:'Enter',target:{closest:()=>origin}});
+    events.focusin({target:{closest:()=>dialog}});
+    events.keydown({key:'ArrowRight'});
+  }
+  open(); callback(); assert.equal(calls,1);
+  open(); document.activeElement={}; callback(); assert.equal(calls,1);
+  open(); document.activeElement=body; origin.isConnected=false; callback(); assert.equal(calls,1);
+});

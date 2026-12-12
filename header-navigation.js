@@ -1,4 +1,4 @@
-/* FN header navigation accessibility 1.0.2. */
+/* FN header navigation accessibility 1.0.7. */
 (() => {
   'use strict';
   const READY='data-fn-header-hover-a11y', DISMISSED='data-fn-header-dismissed';
@@ -81,6 +81,36 @@
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{discover();schedule();},{once:true});
   else{discover();schedule();}
   root.setAttribute(READY,'1.0.0');
+})();
+
+// Restore the keyboard origin after the native gallery closes, including after slide changes.
+(() => {
+  if (window.self !== window.top || !/^(?:www\.)?fnwildlifetravel\.de$/.test(window.location?.hostname)
+      || !/^\/(reisen|wildlife)\//.test(window.location.pathname) || !document.addEventListener) return;
+  let pending = null;
+  document.addEventListener('keydown', event => {
+    pending = event.key === 'Enter' && !event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey
+      ? event.target.closest?.('main a.gallery-grid-lightbox-link') : null;
+  }, true);
+  document.addEventListener('pointerdown', () => { pending = null; }, true);
+  document.addEventListener('focusin', event => {
+    const origin = pending;
+    pending = null;
+    if (!origin) return;
+    const dialog = event.target.closest?.('.gallery-lightbox[role="dialog"]');
+    if (!dialog) return;
+    const observer = new MutationObserver(() => {
+      if (dialog.getAttribute('data-open') !== 'false') return;
+      observer.disconnect();
+      requestAnimationFrame(() => {
+        if (origin.isConnected && dialog.getAttribute('data-open') === 'false'
+            && (document.activeElement === document.body || dialog.contains(document.activeElement))) {
+          origin.focus();
+        }
+      });
+    });
+    observer.observe(dialog, { attributes: true, attributeFilter: ['data-open'] });
+  }, true);
 })();
 
 // Keep Squarespace's typography and Fluid Engine grid. Expose a single page
