@@ -34,6 +34,15 @@ test("Reiseporträts brauchen passendes Foto und Motiv und behalten den Galeriea
   const notes = [];
   assert.deepEqual(linksFor("bild.jpg", "Der Weißwedelhirsch", false, undefined, notes), []);
   assert.equal(notes.length, 1);
+  const photoNotes = [];
+  for (const [page, src, alt] of [
+    ["2020-wendtorf/haithabu", "schafe.jpg", "Skudden grasen bei Haithabu"],
+    ["2025-nordthailandlaos/mekong", "_7R57978-Verbessert-RR.JPG", "Sandbänke"],
+    ["2025-nordthailandlaos/luangprabang", "_1200121-Verbessert-RR.JPG", "Reisanbau"],
+  ]) assert.deepEqual(linksFor(src, alt, false, page, photoNotes), []);
+  assert.equal(photoNotes.length, 3);
+  linksFor("fluss.jpg", "Sandbänke", false, "2025-nordthailandlaos/mekong", photoNotes);
+  assert.equal(photoNotes.length, 3);
   assert.deepEqual(linksFor("_1M28985.JPG", "Eine Bachstelze", false, "2025-island/sonstige"),
     ["/wildlife/heimische-tierwelt/motacillaalba"]);
   assert.deepEqual(linksFor("_7R56270.JPG", "Das Totenkopfäffchen", false, "2024-costarica/corcovado"),

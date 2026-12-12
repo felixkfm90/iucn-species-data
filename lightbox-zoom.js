@@ -618,7 +618,7 @@
   }[page];
   // Evidence of additional animals on a page. These terms never generate links.
   const pending = {
-    '2025-nordthailandlaos/sonstige': ['_1230070-Verbessert-RR.JPG'],
+    '2020-wendtorf/haithabu': ['Skudden'],
     '2025-island/reykjavik': ['Seevögel'],
     '2019-griechenland/delphi': ['Katze'],
     '2019-griechenland/meteora': ['Katze'],
@@ -641,6 +641,19 @@
     '2024-costarica/gandocamanzanillo': ['Zweifingerfaultier', 'Dreifingerfaultier', 'Königs-Schwalbenschwanz', 'Gelbkopfgecko'],
     '2024-costarica/tirimbina': ['Io-Motte', 'Blattschneiderameise', 'Fangschrecke', 'Seidenspinne', 'Glasflügelschmetterling', 'Stirnlappenbasilisk', 'Schlankanolis', 'Rostbauchguan'],
     '2024-costarica/tortuguero': ['Brillenkaiman', 'Stirnlappenbasilisk', 'Nacktkehlreiher', 'Königsspecht', 'Sanderlinge', 'Soldatenara', 'Kahnschnabel', 'Schlangenhalsvogel', 'Rotbrustfischer', 'Zweifarbenfischer', 'Eichhornkuckuck', 'Cayenne-Ralle', 'Montezuma-Oropendola', 'Rallenkranich', 'Silberreiher', 'Grünreiher', 'Schieferschwanztrogon', 'Schwarzbussard', 'Gelbstirn-Blatthühnchen'],
+  }[page] || [];
+  // The text on these photographs describes the trip, not the pictured animals.
+  const pendingPhotos = {
+    '2025-nordthailandlaos/sonstige': ['_1230070-Verbessert-RR.JPG'], // grünes Insekt
+    '2025-nordthailandlaos/luangprabang': [
+      '_7R59635-Verbessert-RR.JPG', // Küken
+      '_1200121-Verbessert-RR.JPG', // Wasserbüffel
+      '_7R59782-Verbessert-RR.JPG', // Libelle
+    ],
+    '2025-nordthailandlaos/mekong': [
+      '_7R57978-Verbessert-RR.JPG', // Rinder
+      '_7R57851-Verbessert-RR.JPG', // Vögel auf den Felsen, Art ungeklärt
+    ],
   }[page] || [];
   const pictures = {
     '2025-island/sonstige': { '_1M28985.JPG': 'motacillaalba' },
@@ -675,7 +688,7 @@
       '_7R55948-Verbessert-RR.JPG': 'pteroglossustorquatus', '_7R55844-2-Verbessert-RR.JPG': 'cebusimitator',
     },
   }[page] || {};
-  if (!overview && !pending.length && !Object.keys(pictures).length) return;
+  if (!overview && !pending.length && !pendingPhotos.length && !Object.keys(pictures).length) return;
   const labels = {
     motacillaalba: 'Bachstelze', saimirioerstedii: 'Mittelamerikanischer Totenkopfaffe', alouattapalliata: 'Mantelbrüllaffe',
     fraterculaarctica: 'Papageientaucher', megapteranovaeangliae: 'Buckelwal', pharomachrusmocinno: 'Quetzal',
@@ -702,6 +715,7 @@
     const alt = (image.alt || '').toLowerCase();
     if (pending.some(term => alt.includes(term.toLowerCase()))) missing = true;
     const file = url.split('/').pop();
+    if (pendingPhotos.includes(file)) missing = true;
     if (!Object.hasOwn(pictures, file)) continue;
     const slug = pictures[file], label = labels[slug];
     const term = aliases[slug] || label.toLowerCase();
