@@ -105,3 +105,18 @@ test('Visitor heading levels preserve the native tags, dimensions and editor', (
   }
   assert.deepEqual(run('/spenden', ['H3','H3']), ['H3','H3']);
 });
+
+test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohne Rasterumbau', () => {
+  const thanks = {textContent:'Vielen dank!'};
+  const headings = ['“Ihre Hilfe ist unser Antrieb','-','Gemeinsam die Welt erleben”','„Ihre Unterstützung hilft uns, weiter zu wachsen!“',
+    'Vielen dank!', 'Wir schätzen Ihre Unterstützung sehr!'].map((textContent,i) => ({
+    textContent, tagName:i < 4 ? 'H3' : 'H4', matches:()=>false, closest:()=>null,
+    setAttribute(k,v){this[k]=v;}, querySelector:()=>thanks,
+  }));
+  const main = {querySelector:()=>({contains:h=>headings.indexOf(h)<3}),querySelectorAll:()=>headings};
+  const document = {body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main]};
+  vm.runInNewContext(source.slice(source.indexOf('// Keep Squarespace')), {document,window:{location:new URL('https://www.fnwildlifetravel.de/spenden')}});
+  assert.deepEqual(headings.map(h=>h['aria-level'] || h['aria-hidden'] || h.role),['1','true','true','2','2','none']);
+  assert.equal(headings[0]['aria-label'],'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
+  assert.equal(thanks.textContent,'Vielen Dank!');
+});

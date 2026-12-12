@@ -608,14 +608,9 @@
 (() => {
   const site = window.location;
   if (!site || !/^(?:www\.)?fnwildlifetravel\.de$/.test(site.hostname) || window.self !== window.top) return;
-  const travel = /^\/reisen\/(uebersicht|\d{4}-[a-z0-9-]+)(?:\/([a-z0-9-]+))?\/?$/.exec(site.pathname);
+  const travel = /^\/reisen\/(\d{4}-[a-z0-9-]+)\/([a-z0-9-]+)\/?$/.exec(site.pathname);
   if (!travel || document.body.matches('.sqs-edit-mode,.sqs-edit-mode-active')) return;
-  const page = travel[1] + (travel[2] ? '/' + travel[2] : '');
-  // Visually verified overview images without descriptive alt text. Require the exact CDN asset.
-  const overview = {
-    uebersicht: ['f0fc9044-9f48-4068-8aea-b8d9eca56fd9/_7R54757.JPG', 'pharomachrusmocinno'],
-    '2024-costarica': ['35bc1048-a48b-4173-9f98-29d13fd145cd/_7R54411-Verbessert-RR-Bearbeitet.JPG', 'agalychniscallidryas'],
-  }[page];
+  const page = travel[1] + '/' + travel[2];
   // Evidence of additional animals on a page. These terms never generate links.
   const pending = {
     '2020-wendtorf/haithabu': ['Skudden'],
@@ -688,7 +683,7 @@
       '_7R55948-Verbessert-RR.JPG': 'pteroglossustorquatus', '_7R55844-2-Verbessert-RR.JPG': 'cebusimitator',
     },
   }[page] || {};
-  if (!overview && !pending.length && !pendingPhotos.length && !Object.keys(pictures).length) return;
+  if (!pending.length && !pendingPhotos.length && !Object.keys(pictures).length) return;
   const labels = {
     motacillaalba: 'Bachstelze', saimirioerstedii: 'Mittelamerikanischer Totenkopfaffe', alouattapalliata: 'Mantelbrüllaffe',
     fraterculaarctica: 'Papageientaucher', megapteranovaeangliae: 'Buckelwal', pharomachrusmocinno: 'Quetzal',
@@ -704,14 +699,9 @@
   let missing = false;
   const aliases = { iguanaiguana: 'grüne leguan', ctenosaurasimilis: 'schwarze leguan',
     saimirioerstedii: 'totenkopfäffchen', alouattapalliata: 'brüllaffe' };
-  for (const image of main.querySelectorAll(overview ? 'img' : 'a.gallery-grid-lightbox-link img')) {
+  for (const image of main.querySelectorAll('a.gallery-grid-lightbox-link img')) {
     const url = (image.getAttribute('data-src') || image.src || '').split('?')[0];
-    if (overview) {
-      const href = '/wildlife/costarica/' + overview[1];
-      if (url === 'https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/' + overview[0]
-          && !main.querySelector('a[href="' + href + '"]')) found.set(labels[overview[1]], href);
-      continue;
-    }
+
     const alt = (image.alt || '').toLowerCase();
     if (pending.some(term => alt.includes(term.toLowerCase()))) missing = true;
     const file = url.split('/').pop();
@@ -727,25 +717,24 @@
   if (!found.size && !missing) return;
   const nav = document.createElement(found.size ? 'nav' : 'div');
   nav.setAttribute('data-fn-travel-portraits', '');
-  if (found.size) nav.setAttribute('aria-label', 'Tierporträts zur Reise');
+  if (found.size) nav.setAttribute('aria-label', 'Tiere auf dieser Seite');
   nav.style.cssText = 'background:#fff;color:#161616;padding:2rem 5%;text-align:center';
-  const heading = document.createElement('strong');
-  heading.textContent = 'Tiere dieser Reise im Porträt';
-  if (found.size) nav.append(heading);
+  const heading = document.createElement('h2');
+  heading.textContent = 'Tiere auf dieser Seite';
+  nav.append(heading);
   const links = document.createElement('div');
   links.style.cssText = 'display:flex;flex-wrap:wrap;justify-content:center;gap:.5rem 1.5rem;margin-top:.75rem';
   for (const [label, href] of [...found].sort(([a],[b]) => a.localeCompare(b, 'de'))) {
     const link = document.createElement('a');
     link.href = href;
     link.textContent = label;
-    link.style.cssText = 'color:#165746;text-decoration:underline;padding:.5rem 0;overflow-wrap:anywhere';
+    link.style.cssText = 'background:#ffca00;color:#111;border-radius:999px;padding:.85rem 1.6rem;max-width:100%;box-sizing:border-box;font-weight:700;text-decoration:none;overflow-wrap:anywhere';
     links.append(link);
   }
   if (found.size) nav.append(links);
   if (missing) {
     const note = document.createElement('p');
-    note.textContent = found.size ? 'Weitere Arten werden ergänzt, sobald ihre Artporträts veröffentlicht sind.'
-      : 'Die hier gezeigten Tiere verlinken wir, sobald ihre Artporträts veröffentlicht sind.';
+    note.textContent = 'Weitere Arten werden ergänzt, sobald ihre Artporträts veröffentlicht sind.';
     nav.append(note);
   }
   main.append(nav);

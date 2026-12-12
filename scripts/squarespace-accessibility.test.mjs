@@ -52,7 +52,8 @@ test("Reiseporträts brauchen passendes Foto und Motiv und behalten den Galeriea
   }
   assert.deepEqual(linksFor("_7R54757.JPG", "", false, "uebersicht"), []);
   assert.deepEqual(linksFor("https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/f0fc9044-9f48-4068-8aea-b8d9eca56fd9/_7R54757.JPG?format=300w", "", false, "uebersicht"),
-    ["/wildlife/costarica/pharomachrusmocinno"]);
+    []);
+  assert.deepEqual(linksFor("_7R54411-Verbessert-RR-Bearbeitet.JPG", "Rotaugenlaubfrosch", false, "2024-costarica"), []);
 });
 
 test("Überlappende Überschrift lässt die Karte anklicken, Editor und Links bleiben bedienbar", () => {

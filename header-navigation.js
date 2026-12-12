@@ -1,4 +1,4 @@
-/* FN header navigation accessibility 1.0.1. */
+/* FN header navigation accessibility 1.0.2. */
 (() => {
   'use strict';
   const READY='data-fn-header-hover-a11y', DISMISSED='data-fn-header-dismissed';
@@ -88,7 +88,7 @@
 (() => {
   const location = window.location;
   if (!location || window.self !== window.top || !/^(?:www\.)?fnwildlifetravel\.de$/.test(location.hostname)
-      || !/^\/(?:reisen\/|wildlife\/|about\/?$|contact\/?$|impressum\/?$)/.test(location.pathname)) return;
+      || !/^\/(?:reisen\/|wildlife\/|about\/?$|contact\/?$|impressum\/?$|spenden\/?$)/.test(location.pathname)) return;
   function setHeadingLevels() {
     if (document.body.matches('.sqs-edit-mode-active,.sqs-edit-mode')
         || document.querySelector('h1,[role="heading"][aria-level="1"]')) return;
@@ -97,10 +97,35 @@
     const main = mains[0], first = main.querySelector('section.page-section');
     const headings = [...main.querySelectorAll('h2,h3,h4,h5,h6')];
     const title = headings[0];
+    if (/^\/spenden\/?$/.test(location.pathname)) {
+      // The visible quotation is split across three native blocks, including the dash.
+      if (headings.map(h => h.tagName).join() !== 'H3,H3,H3,H3,H4,H4'
+          || headings.some((h,i) => first?.contains(h) !== (i < 3) || h.matches('[role],[aria-level]')
+            || h.closest('[hidden],[aria-hidden="true"],[contenteditable]'))) return;
+      const words = headings.map(h => h.textContent.trim());
+      if (words[0] !== '“Ihre Hilfe ist unser Antrieb' || words[1] !== '-' || words[2] !== 'Gemeinsam die Welt erleben”'
+          || !/^Vielen Dank!$/i.test(words[4]) || words[5] !== 'Wir schätzen Ihre Unterstützung sehr!') return;
+      title.setAttribute('aria-level', '1');
+      title.setAttribute('aria-label', 'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
+      for (const h of headings.slice(1,3)) h.setAttribute('aria-hidden', 'true');
+      for (const h of headings.slice(3,5)) h.setAttribute('aria-level', '2');
+      const thanks = headings[4].querySelector('strong');
+      if (thanks?.textContent === 'Vielen dank!') thanks.textContent = 'Vielen Dank!';
+      headings[5].setAttribute('role', 'none');
+      return;
+    }
     if (!title || !first?.contains(title) || !title.textContent.trim()
         || (!/^\/impressum\/?$/.test(location.pathname) && headings.slice(1).some(node => first.contains(node)))
         || headings.some(node => node.matches('[role],[aria-level]') || node.closest('[hidden],[aria-hidden="true"],[contenteditable]'))) return;
     const species = /^\/wildlife\/[^/]+\/[^/]+\/?$/.test(location.pathname);
+    if (/^\/wildlife\/heimische-tierwelt(?:\/regulusignicapilla)?\/?$/.test(location.pathname)) {
+      for (const h of headings) {
+        if (/^Sommergoldhähnchen\b/.test(h.textContent.trim())) {
+          h.style.hyphens = 'auto';
+          h.style.overflowWrap = 'anywhere';
+        }
+      }
+    }
     if (species && (title.tagName !== 'H3' || headings.slice(1).some(node => node.tagName !== 'H4'))) return;
     if (!species && !['H2', 'H3'].includes(title.tagName)) return;
     title.setAttribute('aria-level', '1');
