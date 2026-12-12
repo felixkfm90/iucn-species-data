@@ -11,7 +11,8 @@ const MODULE_HASHES = Object.freeze({
   "species-sound.js": ["c4b84e9b75a40b8f6ce7cf7d9af2ea3cc204ff2c10bf93ad3e79ed12e79654e0"],
   "map-loader.js": ["aee7fccc809047c686238645d88d3618f6e5486bd980dcfc4279a4e647ed35df",
     "17389bf87f03ba653eeb2bea248229374242877d0a70a0c603f20d5eece185bf",
-    "638b425d31657b7f86accf18e512cb708b2f1bf84357768243e14fa0977c831f"],
+    "638b425d31657b7f86accf18e512cb708b2f1bf84357768243e14fa0977c831f",
+    "e1477f36092ee71d34f7646e6e88382848487c3e4db72c41de19aadf1401efb2"],
   "species-portrait.js": ["f1e8f7b0ac200737609a43d6ab488f388e54c46c0aee1e9a317f3202cc203c4a"],
 });
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");

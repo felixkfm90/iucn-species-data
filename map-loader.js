@@ -1,4 +1,4 @@
-// Map loader 1.0.13: keep overlapping heading cells from blocking map clicks.
+// Map loader 1.0.14: allow a wrapping map title to use vacant grid columns.
 (async function () {
   const ASSET_BASE = "https://felixkfm90.github.io/iucn-species-data";
   let closeActiveMap = null;
@@ -90,9 +90,27 @@
         && Number(label.gridColumnStart) < Number(map.gridColumnEnd)
         && Number(label.gridColumnEnd) > Number(map.gridColumnStart))) return noop;
     const style = headingBlock.style;
+    const heading = headingBlock.querySelector("h2,h3,h4");
+    const oldEnd = style.getPropertyValue("grid-column-end"), oldPriority = style.getPropertyPriority("grid-column-end");
+    const first = Number(label.gridRowStart), last = Number(label.gridRowEnd);
+    const left = Number(label.gridColumnEnd), right = Number(map.gridColumnEnd);
+    const expand = heading && left < right && label.gridColumnStart === map.gridColumnStart
+      && heading.getBoundingClientRect().height > parseFloat(getComputedStyle(heading).lineHeight) * 1.5
+      && heading.getBoundingClientRect().bottom > mapBlock.getBoundingClientRect().top
+      && [...headingBlock.parentElement.children].every(other => {
+        if (other === headingBlock || other === mapBlock || !other.matches(".fe-block")) return true;
+        const cell = getComputedStyle(other);
+        return Number(cell.gridRowEnd) <= first || Number(cell.gridRowStart) >= last
+          || Number(cell.gridColumnEnd) <= left || Number(cell.gridColumnStart) >= right;
+      });
+    if (expand) style.setProperty("grid-column-end", String(right), "important");
     const previous = style.getPropertyValue("pointer-events"), priority = style.getPropertyPriority("pointer-events");
     style.setProperty("pointer-events", "none");
     return () => {
+      if (expand && style.getPropertyValue("grid-column-end") === String(right)) {
+        if (oldEnd) style.setProperty("grid-column-end", oldEnd, oldPriority);
+        else style.removeProperty("grid-column-end");
+      }
       if (style.getPropertyValue("pointer-events") !== "none") return;
       if (previous) style.setProperty("pointer-events", previous, priority);
       else style.removeProperty("pointer-events");

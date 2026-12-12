@@ -45,6 +45,17 @@ test("Überlappende Überschrift lässt die Karte anklicken, Editor und Links bl
     const release = free(label, map);
     assert.equal(values.get("pointer-events"), "none");
     release();
+    const heading = {lineHeight: "25px", getBoundingClientRect: () => ({height: 51, bottom: 80})};
+    const children = [];
+    const wrapped = {...label, parentElement: {children}, querySelector: s => s.startsWith("h2") ? heading : null};
+    const target = {...map, getBoundingClientRect: () => ({top: 55})};
+    const restore = free(wrapped, target);
+    assert.equal(values.get("grid-column-end"), columns === 26 ? "26" : undefined);
+    restore();
+    children.push({matches: () => true, gridRowStart: "37", gridRowEnd: "38", gridColumnStart: "10", gridColumnEnd: "18"});
+    const undo = free(wrapped, target);
+    assert.equal(values.has("grid-column-end"), false);
+    undo();
     free({ ...label, querySelector: () => ({}) }, map);
     free(label, { ...map, gridRowStart: "39" });
     window.top = {};
