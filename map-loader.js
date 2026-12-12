@@ -1,4 +1,4 @@
-// Map loader 1.0.12: keep legacy map headings visible on narrow screens.
+// Map loader 1.0.13: keep overlapping heading cells from blocking map clicks.
 (async function () {
   const ASSET_BASE = "https://felixkfm90.github.io/iucn-species-data";
   let closeActiveMap = null;
@@ -16,15 +16,19 @@
   function keepLegacyMapHeadingVisible(wrapper, outputEl) {
     if (!/^\/wildlife\/[a-z0-9-]+\/[a-z0-9-]+\/?$/.test(window.location?.pathname || "")
         || !["www.fnwildlifetravel.de", "fnwildlifetravel.de"].includes(window.location.hostname)
-        || outputEl.parentElement !== wrapper || wrapper.closest('[data-fn-map-section="1"]')) return;
+        || outputEl.parentElement !== wrapper) return;
+    const grouped = wrapper.closest('[data-fn-map-section="1"]');
     const mapBlock = wrapper.closest(".fe-block"), grid = mapBlock?.parentElement;
     if (!grid?.matches(".fluid-engine") || document.querySelectorAll("#map-wrapper,#map-output").length !== 2) return;
-    const headings = [...grid.querySelectorAll("h4")].filter(node => node.textContent.trim().toLowerCase() === "verbreitungskarte");
+    const headings = [...grid.querySelectorAll("h2,h3,h4")].filter(node => node.textContent.trim().toLowerCase() === "verbreitungskarte");
     const [heading] = headings, headingBlock = heading?.closest(".fe-block");
     if (headings.length !== 1 || !headingBlock || headingBlock === mapBlock || headingBlock.parentElement !== grid
         || headingBlock.innerText.trim() !== heading.innerText.trim()) return;
 
     const mobile = window.matchMedia("(width < 768px)");
+    // Fluid Engine stretches the heading's transparent cell over the map.
+    // Leave editor controls and any interactive heading untouched.
+    let releaseHitArea;
     const properties = ["grid-row-start", "grid-row-end"];
     let previous, frame = null, stopped = false;
     function restoreRows() {
@@ -38,8 +42,10 @@
     }
     function fit() {
       frame = null;
+      releaseHitArea?.();
       restoreRows();
-      if (!mobile.matches || !mapBlock.isConnected || !heading.isConnected) return;
+      releaseHitArea = freeMapHitArea(headingBlock, mapBlock);
+      if (grouped || !mobile.matches || !mapBlock.isConnected || !heading.isConnected) return;
       const map = getComputedStyle(mapBlock), label = getComputedStyle(headingBlock);
       const start = Number(map.gridRowStart), end = Number(map.gridRowEnd), labelEnd = Number(label.gridRowEnd);
       if (![start, end, labelEnd].every(value => Number.isSafeInteger(value) && value > 0)
@@ -69,7 +75,27 @@
       stopped = true;
       window.removeEventListener("resize", schedule);
       if (frame !== null) window.cancelAnimationFrame(frame);
+      releaseHitArea?.();
       restoreRows();
+    };
+  }
+
+  function freeMapHitArea(headingBlock, mapBlock) {
+    const noop = () => {};
+    if (window.self !== window.top || document.body.matches(".sqs-edit-mode-active,.sqs-edit-mode")
+        || headingBlock.querySelector("a,button,input,select,textarea,iframe,[tabindex],[contenteditable],[role=button]")) return noop;
+    const label = getComputedStyle(headingBlock), map = getComputedStyle(mapBlock);
+    if (!(Number(label.gridRowStart) < Number(map.gridRowStart)
+        && Number(label.gridRowEnd) > Number(map.gridRowStart)
+        && Number(label.gridColumnStart) < Number(map.gridColumnEnd)
+        && Number(label.gridColumnEnd) > Number(map.gridColumnStart))) return noop;
+    const style = headingBlock.style;
+    const previous = style.getPropertyValue("pointer-events"), priority = style.getPropertyPriority("pointer-events");
+    style.setProperty("pointer-events", "none");
+    return () => {
+      if (style.getPropertyValue("pointer-events") !== "none") return;
+      if (previous) style.setProperty("pointer-events", previous, priority);
+      else style.removeProperty("pointer-events");
     };
   }
 

@@ -10,6 +10,30 @@ const [statusSource, portraitSource, mapSource, lightboxSource] = await Promise.
   readFile(new URL("../lightbox-zoom.js", import.meta.url), "utf8"),
 ]);
 
+test("Überlappende Überschrift lässt die Karte anklicken, Editor und Links bleiben bedienbar", () => {
+  const source = mapSource.slice(mapSource.indexOf("function freeMapHitArea"), mapSource.indexOf("function sourceHtml"));
+  const window = {};
+  const free = vm.runInNewContext(`(${source.trim()})`, {
+    window, document: { body: { matches: () => false } }, getComputedStyle: block => block
+  });
+  for (const columns of [10, 26]) {
+    const values = new Map();
+    const label = { gridRowStart: "37", gridRowEnd: "39", gridColumnStart: "2", gridColumnEnd: "10",
+      querySelector: () => null, style: { getPropertyValue: k => values.get(k), getPropertyPriority: () => "",
+        setProperty: (k,v) => values.set(k,v), removeProperty: k => values.delete(k) } };
+    const map = { gridRowStart: "38", gridColumnStart: "2", gridColumnEnd: String(columns) };
+    const release = free(label, map);
+    assert.equal(values.get("pointer-events"), "none");
+    release();
+    free({ ...label, querySelector: () => ({}) }, map);
+    free(label, { ...map, gridRowStart: "39" });
+    window.top = {};
+    free(label, map);
+    delete window.top;
+    assert.equal(values.size, 0);
+  }
+});
+
 test("Status- und Trendsymbole benennen ihre sichtbare Bedeutung", () => {
   assert.match(statusSource, /alt="IUCN-Status: \$\{categoryText\}"/);
   assert.match(statusSource, /alt="Populationstrend: \$\{trendText\}"/);
@@ -78,7 +102,10 @@ async function mapFixture({ width = 767, available = true, legacyLayout } = {}) 
     const label = { textContent: "Verbreitungskarte", innerText: "VERBREITUNGSKARTE", isConnected: true, getBoundingClientRect: () => ({ bottom: 157 }) };
     const grid = { matches: selector => selector === ".fluid-engine", querySelectorAll: () => [label] };
     const gridItem = { gridColumnStart: "2", gridColumnEnd: "10" };
-    const headingCell = { parentElement: grid, matches: () => true, innerText: label.innerText };
+    document.body.matches = () => false;
+    const headingCell = { parentElement: grid, matches: () => true, innerText: label.innerText, querySelector: () => null,
+      style: { getPropertyValue: () => content.pointerEvents, getPropertyPriority: () => "",
+        setProperty: (_, value) => { content.pointerEvents = value; }, removeProperty: () => { delete content.pointerEvents; } } };
     const mapCell = { parentElement: grid, matches: () => true, isConnected: true, style: mapRows };
     grid.children = [headingCell, mapCell];
     label.closest = () => headingCell;
@@ -86,7 +113,7 @@ async function mapFixture({ width = 767, available = true, legacyLayout } = {}) 
     content.getBoundingClientRect = () => ({ left: 20, right: 305, top: styles.size || legacyLayout === "clear" ? 180 : 130 });
     document.querySelectorAll = () => [content, output];
     document.createRange = () => ({ selectNodeContents() {}, getClientRects: () => [{ left: 20, right: 240, width: 220, height: 27, bottom: 158 }] });
-    layout = node => node === headingCell ? { ...gridItem, gridRowEnd: "52" }
+    layout = node => node === headingCell ? { ...gridItem, gridRowStart: "50", gridRowEnd: "52" }
       : { ...gridItem, gridRowStart: "51", gridRowEnd: "58" };
   }
   const context = vm.createContext({ window, document, getComputedStyle: layout, fetch: async () => ({ ok: available }),
@@ -110,6 +137,7 @@ test("Nur überlappende alte Kartenraster werden mobil versetzt und beim Verbrei
     const f = await mapFixture({ width: 320, legacyLayout });
     const rows = () => [f.mapRows.getPropertyValue("grid-row-start"), f.mapRows.getPropertyValue("grid-row-end")];
     f.flush();
+    assert.equal(f.content.pointerEvents, "none", legacyLayout);
     assert.deepEqual(rows(), legacyLayout === "overlap" ? ["52", "59"] : ["", ""]);
     f.window.innerWidth = 768;
     f.events.get("resize")?.();
