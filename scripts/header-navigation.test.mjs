@@ -82,3 +82,26 @@ const fullCSS=await fs.readFile(new URL('../docs/squarespace-custom.css',import.
 const rules=[...fullCSS.matchAll(/header\s+\.header-display-desktop\s+\.header-nav-item--folder\[data-fn-header-dismissed="true"\]\s*>\s*\.header-nav-folder-content\s*\{[^}]*\}/g)];
 assert.equal(rules.length,1);
 runHeaderNavigationProviderTests(source,rules[0][0],{register:test});
+
+test('Visitor heading levels preserve the native tags, dimensions and editor', () => {
+  const start = source.indexOf('// Keep Squarespace');
+  assert.ok(start > 0);
+  const run = (pathname, tags, { editor = false, existing = false, firstCount = 1 } = {}) => {
+    const headings = tags.map(tagName => ({
+      tagName, textContent: 'Titel', matches: () => false, closest: () => null,
+      setAttribute(key, value) { assert.equal(key, 'aria-level'); this.level = value; },
+    }));
+    const first = { contains: node => headings.indexOf(node) < firstCount };
+    const main = { querySelector: () => first, querySelectorAll: () => headings };
+    const document = { body: { matches: () => editor }, querySelector: () => existing, querySelectorAll: () => [main] };
+    vm.runInNewContext(source.slice(start), { document, window: { location: { pathname, hostname: 'www.fnwildlifetravel.de' } } });
+    return headings.map(node => node.level ?? node.tagName);
+  };
+  assert.deepEqual(run('/reisen/2025-island', ['H2','H2']), ['1','2']);
+  assert.deepEqual(run('/reisen/2025-island/dyrholaey', ['H3']), ['1']);
+  assert.deepEqual(run('/wildlife/costarica/ctenosaurasimilis', ['H3','H4','H4']), ['1','2','2']);
+  for (const options of [{editor:true},{existing:true},{firstCount:2}]) {
+    assert.deepEqual(run('/reisen/2025-island', ['H2','H2'], options), ['H2','H2']);
+  }
+  assert.deepEqual(run('/spenden', ['H3','H3']), ['H3','H3']);
+});

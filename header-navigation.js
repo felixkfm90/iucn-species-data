@@ -1,4 +1,4 @@
-/* FN header navigation accessibility 1.0.0. */
+/* FN header navigation accessibility 1.0.1. */
 (() => {
   'use strict';
   const READY='data-fn-header-hover-a11y', DISMISSED='data-fn-header-dismissed';
@@ -81,4 +81,33 @@
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{discover();schedule();},{once:true});
   else{discover();schedule();}
   root.setAttribute(READY,'1.0.0');
+})();
+
+// Keep Squarespace's typography and Fluid Engine grid. Expose a single page
+// title to assistive technology only on the reviewed visitor templates.
+(() => {
+  const location = window.location;
+  if (!location || window.self !== window.top || !/^(?:www\.)?fnwildlifetravel\.de$/.test(location.hostname)
+      || !/^\/(?:reisen\/|wildlife\/|about\/?$|contact\/?$|impressum\/?$)/.test(location.pathname)) return;
+  function setHeadingLevels() {
+    if (document.body.matches('.sqs-edit-mode-active,.sqs-edit-mode')
+        || document.querySelector('h1,[role="heading"][aria-level="1"]')) return;
+    const mains = document.querySelectorAll('main#page');
+    if (mains.length !== 1) return;
+    const main = mains[0], first = main.querySelector('section.page-section');
+    const headings = [...main.querySelectorAll('h2,h3,h4,h5,h6')];
+    const title = headings[0];
+    if (!title || !first?.contains(title) || !title.textContent.trim()
+        || (!/^\/impressum\/?$/.test(location.pathname) && headings.slice(1).some(node => first.contains(node)))
+        || headings.some(node => node.matches('[role],[aria-level]') || node.closest('[hidden],[aria-hidden="true"],[contenteditable]'))) return;
+    const species = /^\/wildlife\/[^/]+\/[^/]+\/?$/.test(location.pathname);
+    if (species && (title.tagName !== 'H3' || headings.slice(1).some(node => node.tagName !== 'H4'))) return;
+    if (!species && !['H2', 'H3'].includes(title.tagName)) return;
+    title.setAttribute('aria-level', '1');
+    for (const node of headings.slice(1)) {
+      if (species || node.tagName === title.tagName) node.setAttribute('aria-level', '2');
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', setHeadingLevels, { once: true });
+  else setHeadingLevels();
 })();
