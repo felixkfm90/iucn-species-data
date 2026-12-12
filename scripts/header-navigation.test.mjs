@@ -120,3 +120,17 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
   assert.equal(headings[0]['aria-label'],'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
   assert.equal(thanks.textContent,'Vielen Dank!');
 });
+
+test('Mobiler Artentitel überschreibt die geschützte Umbruchregel nur am Sommergoldhähnchen', () => {
+  const styles = [];
+  const title = { tagName:'H3', textContent:'Sommergoldhähnchen – Farbenpracht im Nadelwald',
+    matches:()=>false, closest:()=>null, setAttribute(){}, style:{setProperty(...args){styles.push(args);}} };
+  const main = { querySelector:()=>({contains:()=>true}), querySelectorAll:()=>[title] };
+  const document = { body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main] };
+  for (const slug of ['regulusregulus','regulusignicapilla']) {
+    const window = { location:new URL('https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/'+slug) };
+    vm.runInNewContext(source.slice(source.indexOf('// Keep Squarespace')), {document,window});
+    if (slug === 'regulusregulus') assert.equal(styles.length,0);
+  }
+  assert.deepEqual(styles,[['hyphens','auto','important'],['overflow-wrap','anywhere','important']]);
+});

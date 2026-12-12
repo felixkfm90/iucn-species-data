@@ -121,8 +121,8 @@
     if (/^\/wildlife\/heimische-tierwelt(?:\/regulusignicapilla)?\/?$/.test(location.pathname)) {
       for (const h of headings) {
         if (/^Sommergoldhähnchen\b/.test(h.textContent.trim())) {
-          h.style.hyphens = 'auto';
-          h.style.overflowWrap = 'anywhere';
+          h.style.setProperty('hyphens', 'auto', 'important');
+          h.style.setProperty('overflow-wrap', 'anywhere', 'important');
         }
       }
     }
