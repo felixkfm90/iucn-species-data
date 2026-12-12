@@ -122,6 +122,7 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
   assert.deepEqual(headings.map(h=>h['aria-level'] || h['aria-hidden'] || h.role),['1','true','true','2','2','none']);
   assert.equal(headings[0]['aria-label'],'Ihre Hilfe ist unser Antrieb – Gemeinsam die Welt erleben');
   assert.equal(thanks.textContent,'Vielen Dank!');
+  assert.equal(quote.style.justifyItems,'stretch');
   assert.equal(headings[1].style.display,'block');
   assert.equal(headings[1].style.justifySelf,'center');
   assert.equal(headings[1].style.translate,'none');

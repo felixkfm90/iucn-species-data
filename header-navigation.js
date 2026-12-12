@@ -112,7 +112,8 @@
           && quote.contains(title) && quote.contains(headings[2])) {
         quote.style.setProperty('display', 'grid', 'important');
         quote.style.gridTemplateColumns = 'minmax(0, 1fr)';
-        quote.style.placeItems = 'center';
+        quote.style.alignItems = 'center';
+        quote.style.justifyItems = 'stretch';
         quote.style.rowGap = 'clamp(4px, 1.65vw, 32px)';
         dash.style.setProperty('display', 'block', 'important');
         dash.style.gridArea = '2 / 1';
