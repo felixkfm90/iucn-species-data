@@ -13,14 +13,17 @@ const [statusSource, portraitSource, mapSource, lightboxSource] = await Promise.
 test("Reiseporträts brauchen passendes Foto und Motiv und behalten den Galerieanker", () => {
   const source = lightboxSource.slice(lightboxSource.indexOf("// Travel portraits"));
   const file = "_7R58613-Verbessert-RR.JPG";
-  function linksFor(src, alt, editing = false) {
+  function linksFor(src, alt, editing = false, page = "2024-costarica/puntarenas", notes = []) {
     const image = Object.freeze({src, alt, getAttribute: () => null});
     const main = {querySelector: () => null, querySelectorAll: () => [image, image], append() {}};
     const links = [];
     vm.runInNewContext(source, {
-      window: {location: new URL("https://www.fnwildlifetravel.de/reisen/2024-costarica/puntarenas")},
+      window: {location: new URL("https://www.fnwildlifetravel.de/reisen/" + page)},
       document: {querySelector: () => main, body: {matches: () => editing},
-        createElement: () => ({style: {}, setAttribute() {}, append(node) { if (node.href) links.push(node.href); }})}
+        createElement: () => ({style: {}, setAttribute() {}, append(node) {
+          if (node.href) links.push(node.href);
+          if (node.textContent?.includes("veröffentlicht")) notes.push(node.textContent);
+        }})}
     });
     return links;
   }
@@ -28,6 +31,19 @@ test("Reiseporträts brauchen passendes Foto und Motiv und behalten den Galeriea
   assert.deepEqual(linksFor(file, "Grüner Leguan"), []);
   assert.deepEqual(linksFor("anderes.jpg", "Der schwarze Leguan"), []);
   assert.deepEqual(linksFor(file, "Der schwarze Leguan", true), []);
+  const notes = [];
+  assert.deepEqual(linksFor("bild.jpg", "Der Weißwedelhirsch", false, undefined, notes), []);
+  assert.equal(notes.length, 1);
+  assert.deepEqual(linksFor("_1M28985.JPG", "Eine Bachstelze", false, "2025-island/sonstige"),
+    ["/wildlife/heimische-tierwelt/motacillaalba"]);
+  assert.deepEqual(linksFor("_7R56270.JPG", "Das Totenkopfäffchen", false, "2024-costarica/corcovado"),
+    ["/wildlife/costarica/saimirioerstedii"]);
+  for (const [page, photo] of [["rincondelavieja", "_7R50280-Verbessert-RR.JPG"], ["tirimbina", "_7R54496-2-Verbessert-RR.JPG"]]) {
+    assert.deepEqual(linksFor(photo, "Brüllaffen", false, "2024-costarica/" + page), ["/wildlife/costarica/alouattapalliata"]);
+  }
+  assert.deepEqual(linksFor("_7R54757.JPG", "", false, "uebersicht"), []);
+  assert.deepEqual(linksFor("https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/f0fc9044-9f48-4068-8aea-b8d9eca56fd9/_7R54757.JPG?format=300w", "", false, "uebersicht"),
+    ["/wildlife/costarica/pharomachrusmocinno"]);
 });
 
 test("Überlappende Überschrift lässt die Karte anklicken, Editor und Links bleiben bedienbar", () => {

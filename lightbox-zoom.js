@@ -608,43 +608,76 @@
 (() => {
   const site = window.location;
   if (!site || !/^(?:www\.)?fnwildlifetravel\.de$/.test(site.hostname) || window.self !== window.top) return;
-  const travel = /^\/reisen\/(2024-costarica|2025-island)\/([a-z0-9-]+)\/?$/.exec(site.pathname);
+  const travel = /^\/reisen\/(uebersicht|\d{4}-[a-z0-9-]+)(?:\/([a-z0-9-]+))?\/?$/.exec(site.pathname);
   if (!travel || document.body.matches('.sqs-edit-mode,.sqs-edit-mode-active')) return;
-  const region = travel[1].slice(5);
+  const page = travel[1] + (travel[2] ? '/' + travel[2] : '');
+  // Visually verified overview images without descriptive alt text. Require the exact CDN asset.
+  const overview = {
+    uebersicht: ['f0fc9044-9f48-4068-8aea-b8d9eca56fd9/_7R54757.JPG', 'pharomachrusmocinno'],
+    '2024-costarica': ['35bc1048-a48b-4173-9f98-29d13fd145cd/_7R54411-Verbessert-RR-Bearbeitet.JPG', 'agalychniscallidryas'],
+  }[page];
+  // Evidence of additional animals on a page. These terms never generate links.
+  const pending = {
+    '2025-nordthailandlaos/sonstige': ['_1230070-Verbessert-RR.JPG'],
+    '2025-island/reykjavik': ['Seevögel'],
+    '2019-griechenland/delphi': ['Katze'],
+    '2019-griechenland/meteora': ['Katze'],
+    '2020-sizilien/sonstige': ['Ziegen'],
+    '2020-kreta/cretamaris': ['Katze'],
+    '2021-neapel/vesuv': ['Eidechse'],
+    '2021-neapel/capri': ['Ziegen', 'Katze'],
+    '2025-island/sonstige': ['Regenbrachvogel', 'Seeschwalbe', 'Zwergmöwen', 'Zaunkönig', 'Rotdrossel', 'Islandpferd', 'Schaf'],
+    '2025-nordthailandlaos/chiangmai': ['Eisenschmiedbartvogel', 'Rotohrbülbül', 'Asienkoel', 'Grünrücken-Nektarvogel', 'Schönhörnchen', 'Rotflecken-Isabel'],
+    '2025-nordthailandlaos/chiangrai': ['Purpurnektarvogel', 'Schwarzhalsstar'],
+    '2025-nordthailandlaos/vangvieng': ['Rotstirnschneidervogel', 'Wasserbüffel', 'Rinder'],
+    '2024-costarica/vulkanirazu': ['Großschwanzgrackel'],
+    '2024-costarica/cordillera-de-talamanca': ['Vulkanelfe', 'Glitzerbrillantkolibri', 'Berg-Veilchenohr', 'Orangekehl-Elfe', 'Weißkehlnymphe', 'Grünstirn-Brillantkolibri', 'Montezuma-Oropendola'],
+    '2024-costarica/corcovado': ['Weißbauchtölpel', 'Schlankdelfin', 'Schneesichler', 'Krabbenreiher', 'Krabbenbussard', 'Tapir', 'Dreifingerfaultier', 'Weißrüsselnasenbär', 'Sackfledermaus', 'Landeinsiedlerkrebs', 'Nacktkehlreiher', 'Amazonasfischer', 'Urutau-Tagschläfer', 'Schwefelmaskentyrann', 'Bischofstangare', 'Streifenbasilisk', 'Helmbasilisk', 'Morphofalter'],
+    '2024-costarica/puntarenas': ['Weißwedelhirsch', 'Spitzkrokodile', 'Hühnerfresser', 'Basilisk', 'Schwarzkehltrogon', 'Schlangenhalsvogel', 'Weißstirnamazone', 'Amazonasfischer', 'Zwergsultanshuhn', 'Grünreiher', 'Großschwanzgrackel'],
+    '2024-costarica/rincondelavieja': ['Jamaika-Fruchtfledermaus', 'Weißkehl-Elsternhäher', 'Mangroven-Greischeule', 'Langschwanzpipra', 'Ameisenbär', 'Bunthörnchen'],
+    '2024-costarica/riobebedero': ['Weißrüsselnasenbär', 'Spitzkrokodil', 'Helmbasilisk', 'Nasenfledermäuse', 'Tovisittiche', 'Nacktkehlreiher', 'Bronzekiebitz', 'Schwarznacken-Stelzenläufer'],
+    '2024-costarica/vulkanarenal': ['Zimtflügelspecht', 'Tuberkelhokko', 'Buntkehlsaltator', 'Weißkehl-Würgertangare', 'Schwefelmaskentyrann', 'Passerinitangare', 'Rostbauchguan', 'Greifschwanz', 'Zimtbrustmotmot', 'Lachfalke'],
+    '2024-costarica/bocatapada': ['Sanduhr-Laubfrosch', 'Stirnlappenbasilisk', 'Amerikanische Erdschildkröte', 'Schlangenhalsvogel', 'Sommertangare', 'Azurnaschvogel', 'Südoppossum', 'Beutelratte', 'Schieferschwanztrogon', 'Bischofstangare', 'Grauwangenpapagei', 'Amazonasfischer', 'Rallenkranich', 'Silberreiher', 'Moschusente', 'Kahnschnabel', 'Trauertyrann', 'Schläfenfleckspecht', 'Kappennaschvogel', 'Montezuma-Oropendola'],
+    '2024-costarica/gandocamanzanillo': ['Zweifingerfaultier', 'Dreifingerfaultier', 'Königs-Schwalbenschwanz', 'Gelbkopfgecko'],
+    '2024-costarica/tirimbina': ['Io-Motte', 'Blattschneiderameise', 'Fangschrecke', 'Seidenspinne', 'Glasflügelschmetterling', 'Stirnlappenbasilisk', 'Schlankanolis', 'Rostbauchguan'],
+    '2024-costarica/tortuguero': ['Brillenkaiman', 'Stirnlappenbasilisk', 'Nacktkehlreiher', 'Königsspecht', 'Sanderlinge', 'Soldatenara', 'Kahnschnabel', 'Schlangenhalsvogel', 'Rotbrustfischer', 'Zweifarbenfischer', 'Eichhornkuckuck', 'Cayenne-Ralle', 'Montezuma-Oropendola', 'Rallenkranich', 'Silberreiher', 'Grünreiher', 'Schieferschwanztrogon', 'Schwarzbussard', 'Gelbstirn-Blatthühnchen'],
+  }[page] || [];
   const pictures = {
-    'island/dyrholaey': { '_8020813.JPG': 'fraterculaarctica' },
-    'island/reykjavik': { '_7311732.JPG': 'megapteranovaeangliae' },
-    'costarica/cordillera-de-talamanca': { '_7R54911.JPG': 'pharomachrusmocinno' },
-    'costarica/corcovado': {
-      '_7R57054-Verbessert-RR.JPG': 'cebusimitator', 'DSC04106.JPG': 'atelesgeoffroyi',
+    '2025-island/sonstige': { '_1M28985.JPG': 'motacillaalba' },
+    '2025-island/dyrholaey': { '_8020813.JPG': 'fraterculaarctica' },
+    '2025-island/reykjavik': { '_7311732.JPG': 'megapteranovaeangliae' },
+    '2024-costarica/cordillera-de-talamanca': { '_7R54911.JPG': 'pharomachrusmocinno' },
+    '2024-costarica/corcovado': {
+      '_7R56270.JPG': 'saimirioerstedii', '_7R57054-Verbessert-RR.JPG': 'cebusimitator', 'DSC04106.JPG': 'atelesgeoffroyi',
       'DSC_8380.JPG': 'aramacao', 'DSC_8752.JPG': 'iguanaiguana',
     },
-    'costarica/puntarenas': { '_7R58613-Verbessert-RR.JPG': 'ctenosaurasimilis', '_7R58442-Verbessert-RR.JPG': 'aramacao' },
-    'costarica/riobebedero': {
+    '2024-costarica/puntarenas': { '_7R58613-Verbessert-RR.JPG': 'ctenosaurasimilis', '_7R58442-Verbessert-RR.JPG': 'aramacao' },
+    '2024-costarica/riobebedero': {
       '_7R51186-Verbessert-RR.JPG': 'iguanaiguana', 'S3_20240323_1654T01-Verbessert-SR.JPG': 'ctenosaurasimilis',
       '_7R50921-Verbessert-RR.JPG': 'eumomotasuperciliosa',
     },
-    'costarica/rincondelavieja': { 'DSC04668-Verbessert-RR.JPG': 'eumomotasuperciliosa' },
-    'costarica/vulkanarenal': {
+    '2024-costarica/rincondelavieja': { '_7R50280-Verbessert-RR.JPG': 'alouattapalliata', 'DSC04668-Verbessert-RR.JPG': 'eumomotasuperciliosa' },
+    '2024-costarica/vulkanarenal': {
       '_7R52855-Verbessert-RR.JPG': 'amazonaautumnalis', 'DSC04988-Verbessert-RR.JPG': 'oophagapumilio',
       '_7R51720.JPG': 'ramphastosambiguus',
     },
-    'costarica/bocatapada': {
+    '2024-costarica/bocatapada': {
       '_7R54402-Verbessert-RR.JPG': 'agalychniscallidryas', '_7R53945-Verbessert-RR.JPG': 'iguanaiguana',
       '_7R54255-2.JPG': 'atelesgeoffroyi', '_7R54167-2-Verbessert-RR.JPG': 'pteroglossustorquatus',
     },
-    'costarica/tirimbina': {
-      'DSC06080.JPG': 'dendrobatesauratus', '_7R54550-2-Verbessert-RR.JPG': 'oophagapumilio',
+    '2024-costarica/tirimbina': {
+      '_7R54496-2-Verbessert-RR.JPG': 'alouattapalliata', 'DSC06080.JPG': 'dendrobatesauratus', '_7R54550-2-Verbessert-RR.JPG': 'oophagapumilio',
       '_7R54633-2-Verbessert-RR.JPG': 'iguanaiguana', '_7R54478-2.JPG': 'amazonaautumnalis',
       '_7R54666-2.JPG': 'ramphastossulfuratus', '_7R54595-2.JPG': 'ramphastosambiguus',
     },
-    'costarica/tortuguero': {
+    '2024-costarica/tortuguero': {
       '_7R55614-2-Verbessert-RR.JPG': 'iguanaiguana', 'DSC_0069-2.JPG': 'atelesgeoffroyi',
       '_7R55948-Verbessert-RR.JPG': 'pteroglossustorquatus', '_7R55844-2-Verbessert-RR.JPG': 'cebusimitator',
     },
-  }[region + '/' + travel[2]];
-  if (!pictures) return;
+  }[page] || {};
+  if (!overview && !pending.length && !Object.keys(pictures).length) return;
   const labels = {
+    motacillaalba: 'Bachstelze', saimirioerstedii: 'Mittelamerikanischer Totenkopfaffe', alouattapalliata: 'Mantelbrüllaffe',
     fraterculaarctica: 'Papageientaucher', megapteranovaeangliae: 'Buckelwal', pharomachrusmocinno: 'Quetzal',
     cebusimitator: 'Panama-Kapuzineraffe', atelesgeoffroyi: 'Geoffroy-Klammeraffe', aramacao: 'Scharlachara',
     iguanaiguana: 'Grüner Leguan', ctenosaurasimilis: 'Schwarzer Leguan', eumomotasuperciliosa: 'Brauenmotmot',
@@ -655,22 +688,36 @@
   const main = document.querySelector('main#page');
   if (!main || main.querySelector('[data-fn-travel-portraits]')) return;
   const found = new Map();
-  for (const image of main.querySelectorAll('a.gallery-grid-lightbox-link img')) {
-    const file = (image.getAttribute('data-src') || image.src).split('?')[0].split('/').pop();
+  let missing = false;
+  const aliases = { iguanaiguana: 'grüne leguan', ctenosaurasimilis: 'schwarze leguan',
+    saimirioerstedii: 'totenkopfäffchen', alouattapalliata: 'brüllaffe' };
+  for (const image of main.querySelectorAll(overview ? 'img' : 'a.gallery-grid-lightbox-link img')) {
+    const url = (image.getAttribute('data-src') || image.src || '').split('?')[0];
+    if (overview) {
+      const href = '/wildlife/costarica/' + overview[1];
+      if (url === 'https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/' + overview[0]
+          && !main.querySelector('a[href="' + href + '"]')) found.set(labels[overview[1]], href);
+      continue;
+    }
+    const alt = (image.alt || '').toLowerCase();
+    if (pending.some(term => alt.includes(term.toLowerCase()))) missing = true;
+    const file = url.split('/').pop();
     if (!Object.hasOwn(pictures, file)) continue;
     const slug = pictures[file], label = labels[slug];
-    const term = slug === 'iguanaiguana' ? 'grüne leguan' : slug === 'ctenosaurasimilis' ? 'schwarze leguan' : label.toLowerCase();
+    const term = aliases[slug] || label.toLowerCase();
+    const region = slug === 'motacillaalba' ? 'heimische-tierwelt'
+      : ['fraterculaarctica', 'megapteranovaeangliae'].includes(slug) ? 'island' : 'costarica';
     const href = '/wildlife/' + region + '/' + slug;
-    if (image.alt.toLowerCase().includes(term) && !main.querySelector('a[href="' + href + '"]')) found.set(label, href);
+    if (alt.includes(term) && !main.querySelector('a[href="' + href + '"]')) found.set(label, href);
   }
-  if (!found.size) return;
-  const nav = document.createElement('nav');
+  if (!found.size && !missing) return;
+  const nav = document.createElement(found.size ? 'nav' : 'div');
   nav.setAttribute('data-fn-travel-portraits', '');
-  nav.setAttribute('aria-label', 'Tierporträts zur Reise');
+  if (found.size) nav.setAttribute('aria-label', 'Tierporträts zur Reise');
   nav.style.cssText = 'background:#fff;color:#161616;padding:2rem 5%;text-align:center';
   const heading = document.createElement('strong');
   heading.textContent = 'Tiere dieser Reise im Porträt';
-  nav.append(heading);
+  if (found.size) nav.append(heading);
   const links = document.createElement('div');
   links.style.cssText = 'display:flex;flex-wrap:wrap;justify-content:center;gap:.5rem 1.5rem;margin-top:.75rem';
   for (const [label, href] of [...found].sort(([a],[b]) => a.localeCompare(b, 'de'))) {
@@ -680,6 +727,12 @@
     link.style.cssText = 'color:#165746;text-decoration:underline;padding:.5rem 0;overflow-wrap:anywhere';
     links.append(link);
   }
-  nav.append(links);
+  if (found.size) nav.append(links);
+  if (missing) {
+    const note = document.createElement('p');
+    note.textContent = found.size ? 'Weitere Arten werden ergänzt, sobald ihre Artporträts veröffentlicht sind.'
+      : 'Die hier gezeigten Tiere verlinken wir, sobald ihre Artporträts veröffentlicht sind.';
+    nav.append(note);
+  }
   main.append(nav);
 })();
