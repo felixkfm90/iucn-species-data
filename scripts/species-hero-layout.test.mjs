@@ -596,3 +596,15 @@ test("Mobil fließen Fotoblock und Titelcontainer nacheinander, ohne absolut üb
     assert.equal(styles.wrapper.inset, "auto");
   }
 });
+
+test("Sommergoldhähnchen: schmaler Titel auch im Editor, nur erkanntes Mobilporträt mit Bildüberlagerung", () => {
+  const part = stylesheet.split("/* Sommergoldhähnchen:")[1]?.split("/*")[0];
+  assert.match(part, /@media \(width < 768px\)/);
+  assert.match(part, /#block-327bf858e8703745f5db .*h3\s*\{[^}]*word-break: normal/);
+  assert.match(part, /--fn-species-hero-title-mode: overlay/);
+  assert.match(part, /\.section-border\s*\{[^}]*position: absolute/);
+  assert.match(part, /\.content-wrapper\s*\{[^}]*margin: auto 0 0/);
+  for (const selector of part.matchAll(/^  (\S.*?)(?:,| \{)$/gm)) {
+    assert.ok(selector[1].startsWith('section[data-section-id="6ad62cba76ae4a2a342344c2"]'));
+  }
+});

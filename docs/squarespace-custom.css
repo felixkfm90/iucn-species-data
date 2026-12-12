@@ -1680,3 +1680,39 @@ main#page section:has(#species-search) + section[data-sqsp-section="auto-layout"
   margin-top: 0 !important;
   padding-top: clamp(14px, 1.6vw, 24px);
 }
+
+/* Sommergoldhähnchen: keep the original two mobile blocks on the photograph.
+   The editor does not run the visitor-only heading script. */
+@media (width < 768px) {
+  section[data-section-id="6ad62cba76ae4a2a342344c2"] #block-327bf858e8703745f5db .sqs-html-content h3 {
+    font-size: clamp(17px, 5.3vw, 24px) !important;
+    line-height: 1.25 !important;
+    overflow-wrap: normal !important;
+    word-break: normal !important;
+    hyphens: none !important;
+    text-wrap: balance;
+  }
+  section[data-section-id="6ad62cba76ae4a2a342344c2"][data-fn-species-hero="full-bleed-responsive-title-v3"] {
+    --fn-species-hero-title-mode: overlay;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: flex-end !important;
+    min-height: max(440px, 66vh) !important;
+  }
+  section[data-section-id="6ad62cba76ae4a2a342344c2"][data-fn-species-hero] > .section-border {
+    position: absolute !important;
+    inset: 0 !important;
+    height: 100% !important;
+  }
+  section[data-section-id="6ad62cba76ae4a2a342344c2"][data-fn-species-hero] > .content-wrapper {
+    flex: none !important;
+    margin: auto 0 0 !important;
+    background: linear-gradient(transparent, rgba(0,0,0,.62) 30%, rgba(0,0,0,.45));
+    padding-top: 54px !important;
+  }
+  section[data-section-id="6ad62cba76ae4a2a342344c2"][data-fn-species-hero] .sqs-html-content h3,
+  section[data-section-id="6ad62cba76ae4a2a342344c2"][data-fn-species-hero] .sqs-html-content h3 * {
+    color: white !important;
+    text-shadow: 0 1px 3px #000 !important;
+  }
+}
