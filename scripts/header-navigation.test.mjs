@@ -131,21 +131,21 @@ test('Spenden trägt ein gemeinsames Zitat und zwei Abschnittsüberschriften ohn
   assert.equal(quote.lastElementChild.style.gridArea,'3 / 1');
 });
 
-test('Mobiler Artentitel überschreibt die geschützte Umbruchregel nur am Sommergoldhähnchen', () => {
-  const styles = [], rules = [];
-  const title = { tagName:'H3', textContent:'Sommergoldhähnchen – Farbenpracht im Nadelwald',
-    matches:()=>false, closest:()=>null, setAttribute(){}, style:{setProperty(...args){styles.push(args);}} };
-  const main = { querySelector:()=>({contains:()=>true}), querySelectorAll:()=>[title] };
-  const document = { body:{matches:()=>false}, querySelector:()=>null, querySelectorAll:()=>[main], createElement:()=>({}), head:{append:s=>rules.push(s.textContent)} };
-  for (const slug of ['regulusregulus','regulusignicapilla']) {
-    const window = { location:new URL('https://www.fnwildlifetravel.de/wildlife/heimische-tierwelt/'+slug) };
-    vm.runInNewContext(source.slice(source.indexOf('// Keep Squarespace')), {document,window});
-    if (slug === 'regulusregulus') assert.equal(styles.length,0);
+test('Neue Art, kurzer Name, neue Fensterbreite und regionale Artkachel', () => {
+  for (const route of ['/wildlife/island/neue-art','/wildlife/afrika','/wildlife/costarica/neue-art','/wildlife/heimische-tierwelt/calidrisalpina']) {
+    const location = new URL('https://www.fnwildlifetravel.de'+route);
+    const props = new Map(), events = {};
+    const h = {clientWidth:280,scrollWidth:322,style:{removeProperty:k=>props.delete(k),setProperty:(k,v)=>props.set(k,v)},
+      removeAttribute:k=>props.delete(k),setAttribute:(k,v)=>props.set(k,v),
+      closest:()=>({querySelector:()=>new URL('/wildlife/afrika/neue-art',location)})};
+    const main = {querySelector:s=>s==='section.page-section'?{querySelector:()=>h}:null,querySelectorAll:()=>[h]};
+    const document = {body:{matches:()=>false},querySelector:()=>main};
+    const window = {location,requestAnimationFrame:f=>f(),addEventListener:(k,f)=>events[k]=f,getComputedStyle:()=>({fontSize:'24px'})};
+    vm.runInNewContext(source.slice(source.indexOf('// Fit visitor'),source.indexOf('// Restore the keyboard')), {document,window});
+    assert.equal(props.get('--fn-fit-size'),'20.2px');
+    h.clientWidth=400; events.resize(); assert.equal(props.size,0);
+    h.scrollWidth=100; events.pageshow(); assert.equal(props.size,0);
   }
-  assert.deepEqual(styles,[['hyphens','none','important'],['overflow-wrap','normal','important'],['word-break','normal','important']]);
-  assert.equal(rules.length,1);
-  assert.match(rules[0],/5.3vw/);
-  assert.match(rules[0],/@container .*294px/);
 });
 
 test('Galerie gibt Tastaturfokus nach Bildwechsel zurück und respektiert einen inzwischen gewählten Fokus', () => {

@@ -1,4 +1,4 @@
-/* FN header navigation accessibility 1.0.7. */
+/* FN header navigation accessibility 1.0.8. */
 (() => {
   'use strict';
   const READY='data-fn-header-hover-a11y', DISMISSED='data-fn-header-dismissed';
@@ -81,6 +81,74 @@
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{discover();schedule();},{once:true});
   else{discover();schedule();}
   root.setAttribute(READY,'1.0.0');
+})();
+
+// Fit visitor portraits and linked regional cards, including newly created species.
+(() => {
+  const path = window.location?.pathname;
+  const region = /^\/wildlife\/(heimische-tierwelt|costarica|island|afrika)(?:\/([a-z0-9-]+))?\/?$/.exec(path);
+  if (!region || window.self !== window.top || !/^(?:www\.)?fnwildlifetravel\.de$/.test(window.location.hostname)
+      || typeof window.requestAnimationFrame !== 'function') return;
+  function start() {
+    const main = document.querySelector('main#page');
+    if (!main || document.body.matches('.sqs-edit-mode-active,.sqs-edit-mode')) return;
+    const portrait = !!region[2];
+    const headings = portrait
+      ? [main.querySelector('section.page-section')?.querySelector('.sqs-html-content :is(h1,h2,h3)')].filter(Boolean)
+      : [...main.querySelectorAll('li.list-item h2.list-item-content__title')].filter(h => {
+          const link = h.closest('li').querySelector('a[href*="/wildlife/"]');
+          return link?.origin === window.location.origin &&
+            link.pathname.startsWith('/wildlife/' + region[1] + '/') &&
+            /^\/wildlife\/[^/]+\/[a-z0-9-]+\/?$/.test(link.pathname);
+        });
+    const info = portrait && main.querySelector('#species-info');
+    let pending = false;
+    function fit() {
+      pending = false;
+      if (window.location.pathname !== path) return;
+      for (const h of headings) {
+        h.style.removeProperty('--fn-fit-size');
+        h.removeAttribute('data-fn-fit');
+        h.setAttribute('data-fn-measure', '');
+      }
+      const sizes = headings.map(h => {
+        const width = h.clientWidth, needed = h.scrollWidth;
+        if (!width || needed <= width) return null;
+        const size = parseFloat(window.getComputedStyle(h).fontSize);
+        return Math.min(size, Math.max(portrait ? 17 : 13, Math.floor(size * width / needed * 9.7) / 10));
+      });
+      headings.forEach((h, i) => {
+        h.removeAttribute('data-fn-measure');
+        if (sizes[i]) {
+          h.style.setProperty('--fn-fit-size', sizes[i] + 'px');
+          h.setAttribute('data-fn-fit', '');
+        }
+      });
+      if (info) {
+        const rows = [...info.querySelectorAll('.species-info-row')];
+        for (const row of rows) row.removeAttribute('data-fn-stack');
+        const spills = row => [...row.children].some(el => el.clientWidth && el.scrollWidth > el.clientWidth);
+        info.removeAttribute('data-fn-compact');
+        if (rows.some(spills)) info.setAttribute('data-fn-compact', '');
+        const wide = rows.filter(spills);
+        for (const row of wide) row.setAttribute('data-fn-stack', '');
+      }
+    }
+    function schedule() {
+      if (!pending) {
+        pending = true;
+        window.requestAnimationFrame(fit);
+      }
+    }
+    if (info) new MutationObserver(schedule).observe(info, {childList:true, subtree:true, characterData:true});
+    window.addEventListener('resize', schedule, {passive:true});
+    window.addEventListener('pageshow', schedule);
+    document.fonts?.ready.then(schedule);
+    document.fonts?.addEventListener?.('loadingdone', schedule);
+    schedule();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, {once:true});
+  else start();
 })();
 
 // Restore the keyboard origin after the native gallery closes, including after slide changes.
@@ -170,46 +238,6 @@
         || (!/^\/impressum\/?$/.test(location.pathname) && headings.slice(1).some(node => first.contains(node)))
         || headings.some(node => node.matches('[role],[aria-level]') || node.closest('[hidden],[aria-hidden="true"],[contenteditable]'))) return;
     const species = /^\/wildlife\/[^/]+\/[^/]+\/?$/.test(location.pathname);
-    if (/^\/wildlife\/heimische-tierwelt(?:\/regulusignicapilla)?\/?$/.test(location.pathname)) {
-      for (const h of headings) {
-        if (/^Sommergoldhähnchen\b/.test(h.textContent.trim())) {
-          h.style.setProperty('hyphens', 'none', 'important');
-          h.style.setProperty('overflow-wrap', 'normal', 'important');
-          h.style.setProperty('word-break', 'normal', 'important');
-          h.style.textWrap = 'balance';
-          if (species && h === title) {
-            h.setAttribute('data-fn-whole-title', '');
-            const style = document.createElement('style');
-            style.textContent = `
-              @media (width < 768px) {
-                main#page h3[data-fn-whole-title] {
-                  font-size: clamp(17px, 5.3vw, 24px) !important;
-                }
-              }
-              #species-info .left-frame { container-type: inline-size; }
-              @container (width < 365px) {
-                #species-info .species-info-row {
-                  font-size: clamp(14px, 4.65cqi, 16px);
-                  grid-template-columns: 46% minmax(0, 1fr);
-                  column-gap: 6px;
-                }
-              }
-              @container (width < 294px) {
-                #species-info .species-info-row {
-                  grid-template-columns: minmax(0, 1fr);
-                  font-size: 16px;
-                  line-height: 1.4;
-                  margin-block: 0 12px;
-                }
-                #species-info .species-info-label { font-weight: bold; }
-              }
-              #species-info .species-info-values { overflow-wrap: normal; word-break: normal; }
-            `;
-            document.head.append(style);
-          }
-        }
-      }
-    }
     if (species && (title.tagName !== 'H3' || headings.slice(1).some(node => node.tagName !== 'H4'))) return;
     if (!species && !['H2', 'H3'].includes(title.tagName)) return;
     title.setAttribute('aria-level', '1');

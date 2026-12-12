@@ -1694,9 +1694,31 @@ main#page section:has(#species-search) + section[data-sqsp-section="auto-layout"
   }
 }
 
-/* Match only this portrait card in the three-column overview. */
-@media (768px <= width < 1120px) {
-  main#page li.list-item:has(a[href="/wildlife/heimische-tierwelt/regulusignicapilla"]) h2.list-item-content__title {
-    font-size: clamp(13px, 1.68vw, 18px) !important;
+/* Only measure species headings selected by the visitor script. */
+main#page :is(h1,h2,h3)[data-fn-measure],
+main#page :is(h1,h2,h3)[data-fn-fit] {
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  hyphens: none !important;
+}
+main#page :is(h1,h2,h3)[data-fn-fit] {
+  font-size: var(--fn-fit-size) !important;
+  text-wrap: balance;
+  overflow-wrap: anywhere !important;
+}
+#species-info .left-frame { container-type: inline-size; }
+@container (width < 365px) {
+  #species-info[data-fn-compact] .species-info-row {
+    font-size: clamp(14px, 4.65cqi, 16px);
+    grid-template-columns: 46% minmax(0, 1fr);
+    column-gap: 6px;
   }
 }
+#species-info .species-info-values { overflow-wrap: normal; word-break: normal; }
+#species-info .species-info-row[data-fn-stack] {
+  grid-template-columns: minmax(0, 1fr);
+  line-height: 1.4;
+  margin-block: 0 12px;
+}
+#species-info [data-fn-stack] .species-info-label { font-weight: bold; white-space: normal; }
+#species-info [data-fn-stack] .species-info-values { overflow-wrap: anywhere; }
