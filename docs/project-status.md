@@ -5,23 +5,23 @@ Diese Datei ist die einzige dokumentarische Quelle für aktuelle Zähler und akt
 Sie wird aus den produktiven JSON-Dateien, dem Explorer-Modell und den vorhandenen Assets erzeugt. Historische
 Zahlen in datierten Audit- und Verlaufsdokumenten sind Zeitaufnahmen und kein aktueller Projektstatus.
 
-Report-Datenstand: `2026-12-07T02:53:26.468Z`
+Report-Datenstand: `2026-12-13T16:11:53.792Z`
 
 | Bereich | Anzahl |
 |---|---:|
-| Eingaben in `species_list.json` | 68 |
-| Aktive Arten | 68 |
-| Arten in `speciesData.json` | 68 |
-| Vollständige Art-Assetordner | 68 |
-| Karten | 68 |
+| Eingaben in `species_list.json` | 69 |
+| Aktive Arten | 69 |
+| Arten in `speciesData.json` | 69 |
+| Vollständige Art-Assetordner | 69 |
+| Karten | 69 |
 | Sounds | 63 |
 | Credits | 63 |
 | Spektrogramme | 63 |
-| Artporträts | 68 |
+| Artporträts | 69 |
 | Assetprobleme | 0 |
 | Validierungsprobleme | 0 |
 
-## Geschützte Karten (14)
+## Geschützte Karten (15)
 
 - Blaukehlchen
 - Brautente
@@ -37,6 +37,7 @@ Report-Datenstand: `2026-12-07T02:53:26.468Z`
 - Sommergoldhähnchen
 - Wendehals
 - Wintergoldhähnchen
+- Wolf
 
 ## IUCN-Browserimporte laut Nutzerangabe (6)
 
@@ -49,7 +50,7 @@ Report-Datenstand: `2026-12-07T02:53:26.468Z`
 
 Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein technischer Bildnachweis.
 
-## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (8)
+## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (9)
 
 - Blaukehlchen
 - Brautente
@@ -59,6 +60,7 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Schwarzer Leguan
 - Sommergoldhähnchen
 - Wintergoldhähnchen
+- Wolf
 
 ## Aktive NC-Soundlizenzen (12)
 
@@ -75,10 +77,11 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Rotstirnamazone
 - Scharlachara
 
-## Bewusst fehlende Tierstimmen (5)
+## Bewusst fehlende Tierstimmen (6)
 
 - Gepard
 - Goldbaumsteiger
 - Grüner Leguan
 - Rappenantilope
 - Schwarzer Leguan
+- Wolf
