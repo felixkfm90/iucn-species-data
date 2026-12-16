@@ -1,15 +1,15 @@
 {
-  "generatedAt": "2026-12-13T16:11:53.792Z",
+  "generatedAt": "2026-12-07T02:53:26.468Z",
   "counts": {
-    "totalSpecies": 69,
-    "missingSoundMp3": 6,
+    "totalSpecies": 68,
+    "missingSoundMp3": 5,
     "missingSoundCredits": 0,
     "missingMap": 0,
     "missingAssessmentId": 0,
     "missingStatus": 0,
     "missingCategory": 0,
     "missingTrend": 0,
-    "missingSpeciesAssets": 6,
+    "missingSpeciesAssets": 5,
     "ncSoundLicensesAll": 12
   },
   "missing": {
@@ -18,8 +18,7 @@
       "Gepard",
       "Goldbaumsteiger",
       "Rappenantilope",
-      "Schwarzer Leguan",
-      "Wolf"
+      "Schwarzer Leguan"
     ],
     "soundCredits": [],
     "maps": [],
@@ -63,15 +62,6 @@
       {
         "german": "Schwarzer Leguan",
         "safeName": "Schwarzer Leguan",
-        "missing": [
-          "sound.mp3",
-          "credits.json",
-          "spectrogram.webp"
-        ]
-      },
-      {
-        "german": "Wolf",
-        "safeName": "Wolf",
         "missing": [
           "sound.mp3",
           "credits.json",

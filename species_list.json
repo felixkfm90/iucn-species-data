@@ -610,14 +610,5 @@
     "size": "ca. 80-130 cm",
     "weight": "ca. 1-2 kg",
     "life_expectancy": "ca. 15-25 Jahre"
-  },
-  {
-    "german": "Wolf",
-    "english": "American Wolf",
-    "genus": "Canis",
-    "species": "lupus",
-    "size": "ca. 123 cm",
-    "weight": "ca. 101 g",
-    "life_expectancy": "ca. 11 Jahre"
   }
 ]

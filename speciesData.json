@@ -1727,31 +1727,5 @@
     "Generationsdauer": "n/a",
     "Letztes IUCN Update": "2015",
     "Daten abgerufen": "2026-12-05"
-  },
-  {
-    "URLSlug": "canislupus",
-    "Wissenschaftlicher Name": "Canis lupus",
-    "Deutscher Name": "Wolf",
-    "Englischer Name": "American Wolf",
-    "Gewicht": "ca. 101 g",
-    "Größe": "ca. 123 cm",
-    "Lebenserwartung": "ca. 11 Jahre",
-    "Genus": "Canis",
-    "Species": "lupus",
-    "Kingdom": "Animalia",
-    "Phylum": "Chordata",
-    "Subphylum": "Vertebrata",
-    "Class": "Mammalia",
-    "Order": "Carnivora",
-    "Family": "Canidae",
-    "Assessment ID": 226161232,
-    "Taxon ID": "3746",
-    "Kategorie": "Nicht gefährdet",
-    "Status": "LC",
-    "Trend": "Stabil",
-    "Populationgröße": "145.000 - 200.000",
-    "Generationsdauer": "4,3-4.7 Jahre",
-    "Letztes IUCN Update": "2026",
-    "Daten abgerufen": "2026-11-30"
   }
 ]
