@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-07T02:53:26.468Z",
+  "generatedAt": "2026-12-17T07:05:41.305Z",
   "counts": {
-    "totalSpecies": 68,
+    "totalSpecies": 69,
     "missingSoundMp3": 5,
     "missingSoundCredits": 0,
     "missingMap": 0,
@@ -10,7 +10,7 @@
     "missingCategory": 0,
     "missingTrend": 0,
     "missingSpeciesAssets": 5,
-    "ncSoundLicensesAll": 12
+    "ncSoundLicensesAll": 13
   },
   "missing": {
     "soundMp3": [
@@ -86,6 +86,7 @@
     "Löwe",
     "Rotaugenlaubfrosch",
     "Rotstirnamazone",
-    "Scharlachara"
+    "Scharlachara",
+    "Wolf"
   ]
 }
