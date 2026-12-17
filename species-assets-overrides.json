@@ -1918,6 +1918,23 @@
         "sha256": "173fc6fee2596de8b9734943973d17598e49166964061d930acf33450968bfb3",
         "metadataSha256": "a63748633718b1c85060cf7dc40fdb80979718e0d9331c6defb2145baf3bc7b8"
       }
+    },
+    "Leopard": {
+      "map": {
+        "manual": true,
+        "protectFromPipeline": true,
+        "careMode": "manual",
+        "sha256": "c5c6d2da9ca2e4414cfd6a97fe1d46085bd82b70643b984bb169be823a2cf6c5"
+      },
+      "portrait": {
+        "sha256": "759e134804d8296278c05fec5abcf3620e798962b30e53e93799cea984600498",
+        "metadataSha256": "fc33b14402734ab4816bf22a1dc9b984c6e81b49880849a40ac58809b435273c"
+      },
+      "spectrogram": {
+        "stale": false,
+        "soundSha256": "76651715a1631211f2e95fef6b637b20be1235d18923494bfcbaeeefae1200fb",
+        "spectrogramSha256": "44685f629a4ae0f97028daee4e67c9a187f6b8561ac332a4afdd6eeb1db1291a"
+      }
     }
   },
   "spectrogramGenerator": {

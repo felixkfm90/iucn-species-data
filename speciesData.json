@@ -1727,5 +1727,31 @@
     "Generationsdauer": "n/a",
     "Letztes IUCN Update": "2015",
     "Daten abgerufen": "2026-12-05"
+  },
+  {
+    "URLSlug": "pantherapardus",
+    "Wissenschaftlicher Name": "Panthera pardus",
+    "Deutscher Name": "Leopard",
+    "Englischer Name": "Leopard",
+    "Gewicht": "Männchen: ca. 30-90 kg; Weibchen: ca. 20-60 kg",
+    "Größe": "ca. 45-80 cm",
+    "Lebenserwartung": "ca. 10-12 Jahre",
+    "Genus": "Panthera",
+    "Species": "pardus",
+    "Kingdom": "Animalia",
+    "Phylum": "Chordata",
+    "Subphylum": "Vertebrata",
+    "Class": "Mammalia",
+    "Order": "Carnivora",
+    "Family": "Felidae",
+    "Assessment ID": 254576956,
+    "Taxon ID": "15954",
+    "Kategorie": "Gefährdet",
+    "Status": "VU",
+    "Trend": "Abnehmend",
+    "Populationgröße": "n/a",
+    "Generationsdauer": "7,42 Jahre",
+    "Letztes IUCN Update": "2024",
+    "Daten abgerufen": "2026-12-17"
   }
 ]
