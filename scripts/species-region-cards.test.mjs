@@ -132,13 +132,62 @@ function fixture({ pages = [contentPage()], paths = [`${region}/art-a`, expected
   environment.window = environment;
   environment.top = environment;
   return {
-    events, requests, list, items,
+    events, requests, list, items, environment,
     async run() {
       vm.runInNewContext(source, environment, { filename: "species-region-cards.js" });
       await new Promise(resolve => setImmediate(resolve));
     },
   };
 }
+
+function nativeFixture({ index = "2", mobile = "0,1", tablet = "0.5,0.3", foreign = false,
+  filename = "fn-0fa2ff9761af19d57e312884-7.jpg", duplicate = false, ...options } = {}) {
+  const src = photo.replace("01.jpg", filename);
+  const attrs = { id:"species-output","data-fn-overview-index":index, "data-fn-overview-mobile":mobile };
+  if (tablet !== null) attrs["data-fn-overview-tablet"] = tablet;
+  const marker = element("div", attrs);
+  const figure = url => element("figure", { class:"gallery-grid-item" }, element("img", { "data-src":url, src:url }));
+  const grid = element("div", { class:"gallery-grid", "data-controller":"GalleryGrid" }, figure(photo), figure(foreign ? photo : src));
+  const page = element("root",{}, element("link",{rel:"canonical",href:origin+expectedPath}),
+    element("main",{id:"page"},marker,grid,...(duplicate ? [element("div", attrs)] : [])));
+  const f = fixture({paths:[], includeTarget:true, pages:[page], ...options});
+  const image = element("img",{class:"list-image","data-src":src,"data-image":src,src});
+  f.items[1].append(image);
+  const queries = [];
+  f.environment.matchMedia = query => {
+    const media = { matches:query.startsWith("(width"), addEventListener(name,fn){ this.change = fn; } };
+    queries.push(media);
+    return media;
+  };
+  image.addEventListener = (name,fn) => { image.onload = fn; };
+  image.style = { position:"36% 75%", getPropertyValue(){return this.position;},getPropertyPriority(){return "";},
+    setProperty(key,value,priority){ assert.equal(key,"object-position"); this.position=value;this.priority=priority; } };
+  return { ...f, image, queries };
+}
+
+test("native overview reads the matching gallery photo without a sitemap hit and restores the original crop",async()=>{
+  const f=nativeFixture();
+  await f.run();
+  assert.equal(f.requests.filter(r=>r.path===expectedPath).length,1);
+  assert.equal(f.image.style.position,"0% 100%");
+  f.queries[0].matches=false; f.queries[1].matches=true; f.queries[0].change();
+  assert.equal(f.image.style.position,"50% 30%");
+  f.queries[1].matches=false; f.queries[1].change();
+  assert.equal(f.image.style.position,"36% 75%");
+  assert.equal(f.image.style.priority,"");
+  f.queries[0].matches=true; f.queries[0].change();
+  f.image.setAttribute("src",photo); f.image.onload();
+  assert.equal(f.image.style.position,"36% 75%");
+});
+
+test("native focus rejects uncertain associations and never fetches ordinary photos", async()=>{
+  for (const options of [{index:"1"},{index:"0"},{index:"03"},{foreign:true},{duplicate:true},
+    {mobile:"1.01,0"},{tablet:"0.1, "},{headers:{"x-robots-tag":"noindex"}},{status:404},{filename:"plain.jpg"}]) {
+    const f=nativeFixture(options); await f.run();
+    assert.equal(f.image.style.position,"36% 75%");
+    if(options.filename) assert.equal(f.requests.some(r=>r.path===expectedPath),false);
+  }
+});
 
 function rootList(items) {
   const list = element("ul", { class: "user-items-list-simple", "data-section-id": sectionId }, ...items);

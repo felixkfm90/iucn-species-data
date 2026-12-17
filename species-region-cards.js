@@ -1,4 +1,4 @@
-// The native cards remain the first source for each species link in a region.
+// species-region-cards.js v1.0.4 — native links and image-bound responsive focus.
 (function () {
   "use strict";
 
@@ -161,7 +161,7 @@
     } catch { return null; }
   }
 
-  function readCard(html, path) {
+  function publicMain(html, path) {
     // The template keeps scripts and resource references inert. Nothing from its DOM is inserted into the public page.
     const view = document.createElement("template");
     view.innerHTML = html;
@@ -177,8 +177,14 @@
     if (!canonical || canonical.search || canonical.hash || speciesPath(canonical.href) !== path) return null;
     const main = view.content.querySelectorAll("main#page");
     if (main.length !== 1) return null;
-    const markers = main[0].querySelectorAll('[data-fn-region-card]');
-    const galleries = main[0].querySelectorAll('[data-fn-art-gallery]');
+    return main[0];
+  }
+
+  function readCard(html, path) {
+    const root = publicMain(html, path);
+    if (!root) return null;
+    const markers = root.querySelectorAll('[data-fn-region-card]');
+    const galleries = root.querySelectorAll('[data-fn-art-gallery]');
     if (markers.length !== 1 || galleries.length !== 1) return null;
     const [marker] = markers, [gallery] = galleries;
     if (!marker.matches('div[hidden][data-fn-region-card="1"]') || marker.children.length
@@ -280,7 +286,82 @@
     }
   }
 
+  function nativeSource(img) {
+    const sources = ["data-src", "data-image", "src"].map(key => img.getAttribute(key)).filter(Boolean);
+    if (img.currentSrc) sources.push(img.currentSrc);
+    let path;
+    for (const source of sources) {
+      if (!source.startsWith("https://images.squarespace-cdn.com/")) return null;
+      const url = new URL(source);
+      if (url.origin !== "https://images.squarespace-cdn.com" || url.username || url.password || url.hash
+          || url.search && !/^\?format=\d+w$/u.test(url.search) || !artworkPath.test(url.pathname)
+          || !/\/fn-[a-f0-9]{24}-[1-9]\d{0,2}\.(?:jpg|png|webp)$/u.test(url.pathname)
+          || path && path !== url.pathname) return null;
+      path = url.pathname;
+    }
+    return path;
+  }
+
+  function nativeFocus(root, src) {
+    if (!root) return null;
+    const markers = root.querySelectorAll("#species-output"), grids = root.querySelectorAll('div.gallery-grid[data-controller="GalleryGrid"]');
+    if (markers.length !== 1 || grids.length !== 1 || !markers[0].matches("div") || markers[0].closest("code,pre")) return null;
+    const marker = markers[0], index = marker.getAttribute("data-fn-overview-index");
+    if (!/^[1-9]\d{0,2}$/u.test(index || "")) return null;
+    const figures = grids[0].querySelectorAll("figure.gallery-grid-item");
+    const photos = figures[Number(index) - 1]?.querySelectorAll("img");
+    if (figures.length > 200 || photos?.length !== 1 || nativeSource(photos[0]) !== src) return null;
+    const rules = {};
+    for (const device of ["mobile", "tablet"]) {
+      const raw = marker.getAttribute("data-fn-overview-" + device);
+      if (raw === null) continue;
+      const pair = raw.split(",");
+      if (pair.length !== 2 || pair.some(value => focus(value) === null || String(Number(value)) !== value)) return null;
+      rules[device] = pair.map(value => Number(value) * 100 + "%").join(" ");
+    }
+    return Object.keys(rules).length ? rules : null;
+  }
+
+  async function applyNativeFocus(binding, item) {
+    const images = item.querySelectorAll("img.list-image"), link = item.querySelector(cardLink);
+    if (images.length !== 1 || !link || item.hasAttribute("data-fn-public-region-card")) return;
+    const image = images[0], src = nativeSource(image), path = speciesPath(link.getAttribute("href"));
+    if (!src || !path || fnUrl(link.getAttribute("href"))?.href !== site.origin + path) return;
+    const html = await fetchText(new URL(path, site.origin), "text/html", AbortSignal.timeout(requestBudgetMs));
+    const positions = nativeFocus(publicMain(html, path), src);
+    if (!positions || readList()?.list !== binding.list) return;
+    const desktop = image.style.getPropertyValue("object-position"), priority = image.style.getPropertyPriority("object-position");
+    const mobile = window.matchMedia("(width < 768px)"), tablet = window.matchMedia("(768px <= width <= 1024px)");
+    function update() {
+      let position;
+      try {
+        if (location.href === site.href && item.parentElement === binding.list && item.querySelector("img.list-image") === image
+            && item.querySelector(cardLink) === link && fnUrl(link.getAttribute("href"))?.href === site.origin + path && nativeSource(image) === src)
+          position = mobile.matches ? positions.mobile : tablet.matches ? positions.tablet : null;
+      } finally {
+        image.style.setProperty("object-position", position || desktop, position ? "important" : priority);
+      }
+    }
+    mobile.addEventListener("change", update);
+    tablet.addEventListener("change", update);
+    image.addEventListener("load", update);
+    update();
+  }
+
+  async function loadNativeFocus() {
+    const binding = readList();
+    if (!binding || typeof window.matchMedia !== "function") return;
+    const pending = binding.items.values();
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      for (const item of pending) {
+        try { await applyNativeFocus(binding, item); }
+        catch { /* Leave the native crop untouched on incomplete evidence. */ }
+      }
+    }));
+  }
+
   function start() {
+    void loadNativeFocus().catch(() => {});
     void load().catch(() => {});
   }
 

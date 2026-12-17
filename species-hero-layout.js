@@ -1,8 +1,9 @@
-// species-hero-layout.js v1.0.4 — native full-bleed photo and responsive species title.
+// species-hero-layout.js v1.0.6 — native full-bleed photo and responsive species title.
 (function () {
   const route = /^\/wildlife\/(heimische-tierwelt|costarica|island|afrika)\/[a-z0-9-]+\/?$/;
   if (!route.test(window.location.pathname)) return;
   const originalPath = window.location.pathname;
+  const previewHost = window.location.origin === "https://vanilla-gerbil-jwnp.squarespace.com";
   const region = originalPath.split("/")[2];
   const marker = "full-bleed-responsive-title-v3";
   const markerName = "data-fn-species-hero";
@@ -37,6 +38,7 @@
     if (!main || !header || !hero || !document.documentElement || hero[ownerKey] || typeof MutationObserver !== "function") return;
 
     function inspect() {
+      if (previewHost && document.body.classList.contains("sqs-edit-mode-active")) return null;
       const pages = document.querySelectorAll("main#page"), headers = document.querySelectorAll("#header");
       if (window.location.pathname !== originalPath || pages.length !== 1 || pages[0] !== main
           || headers.length !== 1 || headers[0] !== header || !main.contains(hero)) return null;
@@ -71,7 +73,9 @@
           || buttonBlock.querySelector(headingSelector) || buttonBlock.querySelector("img, p, button, form, iframe, input, select, textarea, video")) return null;
       let target;
       try { target = new URL(links[0].getAttribute("href"), document.baseURI); } catch { return null; }
-      if (target.origin !== "https://www.fnwildlifetravel.de" || target.search || target.hash
+      const localPreview = previewHost
+        && target.origin === window.location.origin && links[0].getAttribute("href") === target.pathname;
+      if ((!localPreview && target.origin !== "https://www.fnwildlifetravel.de") || target.search || target.hash
           || target.pathname.replace(/\/$/, "") !== "/wildlife/" + region) return null;
       if (!knownContentOnly(hero, images[0], headings[0], links[0])) return null;
       return hero;
@@ -79,16 +83,59 @@
 
     // An unfamiliar page receives neither layout attributes nor observers.
     if (!inspect()) return;
+    let override;
+    function photo(img) {
+      let path;
+      for (const src of [img.getAttribute("data-src"), img.getAttribute("data-image"), img.getAttribute("src"), img.currentSrc]) {
+        if (!src) continue;
+        const match = /^https:\/\/images\.squarespace-cdn\.com(\/content\/v1\/[\da-f]{24}\/[\da-f-]+\/fn-[\da-f]{24}-[1-9]\d{0,2}\.(?:jpg|png|webp))(?:\?format=\d+w)?$/.exec(src);
+        if (!match || path && path !== match[1]) return null;
+        path = match[1];
+      }
+      return path;
+    }
+    function devicePosition(img) {
+      const device = window.innerWidth < 768 ? "mobile" : window.innerWidth <= 1024 ? "tablet" : null;
+      if (!device) return;
+      const output = document.getElementById("species-output");
+      const index = output.getAttribute("data-fn-hero-index");
+      const pair = output.getAttribute("data-fn-hero-" + device)?.split(",");
+      if (!/^[1-9]\d{0,2}$/.test(index) || pair?.length !== 2 ||
+          pair.some(v => !(Number(v) >= 0 && Number(v) <= 1) || String(Number(v)) !== v)) return;
+      const grids = main.querySelectorAll("div.gallery-grid");
+      if (grids.length !== 1 || grids[0].getAttribute("data-controller") !== "GalleryGrid") return;
+      const figures = grids[0].querySelectorAll("figure.gallery-grid-item");
+      const photos = figures[Number(index) - 1]?.querySelectorAll("img");
+      const path = photo(img);
+      if (path && figures.length <= 200 && photos?.length === 1 && path === photo(photos[0]))
+        return pair.map(v => Number(v) * 100 + "%").join(" ");
+    }
+    function focus(img) {
+      const key = "object-position", position = img && devicePosition(img);
+      if (override && (override.img !== img || !position)) {
+        override.img.style.setProperty(key, override.value, override.priority);
+        override = null;
+      }
+      if (!position) return;
+      const style = img.style;
+      override ??= { img, value: style.getPropertyValue(key), priority: style.getPropertyPriority(key) };
+      if (override.position !== position || style.getPropertyValue(key) !== override.applied
+          || style.getPropertyPriority(key) !== "important") style.setProperty(key, position, "important");
+      override.applied = style.getPropertyValue(key);
+      override.position = position;
+    }
     let paused = true, frame = null;
     function apply() {
       if (paused) return;
       const valid = inspect();
       const height = Math.ceil(header.getBoundingClientRect().height);
       if (!valid || !Number.isFinite(height) || height <= 0) {
+        focus(null);
         if (hero.getAttribute(markerName) === marker) hero.removeAttribute(markerName);
         return;
       }
       const value = height + "px";
+      focus(hero.querySelector("img"));
       if (hero.style.getPropertyValue(heightName) !== value) hero.style.setProperty(heightName, value);
       if (hero.getAttribute(markerName) !== marker) hero.setAttribute(markerName, marker);
     }
@@ -99,7 +146,7 @@
     const headerObserver = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
     const structureObserver = new MutationObserver((records) => {
       if (records.some((record) => record.type !== "attributes"
-          || ![markerName, "style"].includes(record.attributeName))) schedule();
+          || ![markerName, "style"].includes(record.attributeName) || record.target === override?.img)) schedule();
     });
     function connect() {
       if (!paused) return;
@@ -111,7 +158,9 @@
       });
       // Module removal, duplicate IDs and replaced page/header anchors can occur
       // outside the hero. Do not wait for a coincidental resize to revoke it.
-      structureObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["id"] });
+      structureObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ["id", "data-fn-hero-index", "data-fn-hero-mobile", "data-fn-hero-tablet", "data-src", "src"] });
+      if (previewHost) structureObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
       window.addEventListener("resize", schedule, { passive: true });
     }
     function pause() {

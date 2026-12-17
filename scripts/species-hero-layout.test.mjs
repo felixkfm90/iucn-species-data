@@ -53,7 +53,7 @@ function heroStylesheet(text = stylesheet) {
   return text.slice(start).trimEnd();
 }
 
-function page({ sample = fixture.samples[0], path = sample.path, loading = false, resizeObserver = true, mutationObserver = true, initialHeight = 83.808, prepare } = {}) {
+function page({ sample = fixture.samples[0], path = sample.path, origin = "https://www.fnwildlifetravel.de", loading = false, resizeObserver = true, mutationObserver = true, initialHeight = 83.808, prepare } = {}) {
   let writes = 0, height = initialHeight, nextFrame = 0;
   const frames = new Map(), events = new Map(), documentEvents = new Map(), observers = [], headerLoads = [], fontLoads = [];
   function matches(node, selector) {
@@ -67,7 +67,8 @@ function page({ sample = fixture.samples[0], path = sample.path, loading = false
   }
   function element(tagName, attrs = {}, children = [], text = "") {
     const node = { nodeType: 1, tagName: tagName.toUpperCase(), children: [], parentElement: null, attributes: new Map(Object.entries(attrs)), classList: new Set((attrs.class || "").split(/\s+/).filter(Boolean)), ownText: text,
-      style: { values: new Map(), getPropertyValue(name) { return this.values.get(name) || ""; }, setProperty(name, value) { this.values.set(name, value); writes++; } },
+      style: { values: new Map(), priorities: new Map(), getPropertyPriority(name) { return this.priorities.get(name) || ""; },
+        getPropertyValue(name) { return this.values.get(name) || ""; }, setProperty(name, value, priority) { this.values.set(name, value); this.priorities.set(name, priority); writes++; } },
       getAttribute(name) { return this.attributes.get(name) ?? null; },
       getAttributeNames() { return [...this.attributes.keys()]; },
       setAttribute(name, value) { this.attributes.set(name, value); writes++; },
@@ -105,14 +106,14 @@ function page({ sample = fixture.samples[0], path = sample.path, loading = false
   header.getBoundingClientRect = () => ({ height });
   const root = element("body", {}, [header, main]);
   const documentElement = element("html", {}, [root]);
-  const document = { documentElement, body: root, readyState: loading ? "loading" : "complete", baseURI: "https://www.fnwildlifetravel.de" + sample.path,
+  const document = { documentElement, body: root, readyState: loading ? "loading" : "complete", baseURI: origin + sample.path,
     querySelectorAll: selector => documentElement.querySelectorAll(selector), querySelector: selector => documentElement.querySelector(selector),
     getElementById: id => documentElement.querySelector("#" + id), addEventListener: (name, callback) => documentEvents.set(name, callback),
     fonts: { ready: { then: callback => fontLoads.push(callback) } },
   };
   const parts = { element, root, documentElement, main, hero, header, grid, titleBlock, titleContent, heading, richText, buttonBlock, link, image, background, border, content, modules };
   prepare?.(parts);
-  const window = { location: { pathname: path }, requestAnimationFrame(callback) { const id = ++nextFrame; frames.set(id, callback); return id; }, cancelAnimationFrame: id => frames.delete(id),
+  const window = { location: { pathname: path, origin }, requestAnimationFrame(callback) { const id = ++nextFrame; frames.set(id, callback); return id; }, cancelAnimationFrame: id => frames.delete(id),
     addEventListener(name, callback) { if (!events.has(name)) events.set(name, new Set()); events.get(name).add(callback); },
     removeEventListener: (name, callback) => events.get(name)?.delete(callback),
   };
@@ -188,7 +189,7 @@ test("Wiederholte Ereignisse, Eigenmutationen und doppelte Skriptladung bleiben 
   const registrations = p.observers.find(o => o.kind === "mutation").registrations;
   assert.ok(registrations.some(entry => entry.target === p.hero && entry.options.subtree));
   assert.ok(registrations.some(entry => entry.target === p.documentElement && entry.options.subtree
-    && JSON.stringify(entry.options.attributeFilter) === '["id"]' && !entry.options.characterData));
+    && JSON.stringify(entry.options.attributeFilter) === '["id","data-fn-hero-index","data-fn-hero-mobile","data-fn-hero-tablet","data-src","src"]' && !entry.options.characterData));
   assert.equal(p.observers.find(o => o.kind === "resize").target, p.header);
 });
 
@@ -225,6 +226,29 @@ test("Ein zunächst noch leerer Header bekommt erst nach gültiger Messung das L
   const p = page({ initialHeight: 0 }); assert.equal(p.hero.getAttribute(markerName), null);
   p.measure(191.2); p.logoLoad(); p.flush(); assert.equal(p.hero.getAttribute(markerName), markerValue);
   assert.equal(p.hero.style.getPropertyValue(heightName), "192px");
+});
+
+test("Nur die eigene Squarespace-Vorschau erkennt den relativen regionalen Rücklink", () => {
+  const origin = "https://vanilla-gerbil-jwnp.squarespace.com";
+  const href = "/wildlife/heimische-tierwelt";
+  const preview = (host, value) => page({ origin: host, prepare({ link }) { link.attributes.set("href", value); } });
+  const p = preview(origin, href);
+  assert.equal(p.hero.getAttribute(markerName), markerValue);
+  assert.equal(p.link.getAttribute("href"), href);
+  const body = p.hero.parentElement.parentElement;
+  body.classList.add("sqs-edit-mode-active");
+  p.attributeMutation("class", body);
+  p.flush();
+  assert.equal(p.hero.getAttribute(markerName), null);
+  body.classList.delete("sqs-edit-mode-active");
+  p.attributeMutation("class", body);
+  p.flush();
+  assert.equal(p.hero.getAttribute(markerName), markerValue);
+  for (const [host, value] of [[origin, origin + href], [origin, "//vanilla-gerbil-jwnp.squarespace.com" + href],
+    [origin, "/wildlife/island"], [origin, href + "?edit"], ["https://other.squarespace.com", href],
+    ["https://www.fnwildlifetravel.de", origin + href]]) {
+    assert.equal(preview(host, value).hero.getAttribute(markerName), null);
+  }
 });
 
 test("Absoluter regionaler Rücklink mit abschließendem Schrägstrich bleibt erhalten", () => {
@@ -606,4 +630,27 @@ test("Sommergoldhähnchen: schmaler Titel auch im Editor, Titel und Button wie �
   for (const selector of part.matchAll(/^  (\S.*?)(?:,| \{)$/gm)) {
     assert.ok(selector[1].startsWith('section[data-section-id="6ad62cba76ae4a2a342344c2"]'));
   }
+});
+test("Scoped hero focus follows viewport and restores the native desktop crop on mismatch", () => {
+  const src = "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/b3c0bae3-154c-4b9a-90c9-2257e8d0250d/fn-0fa2ff9761af19d57e312884-2.jpg";
+  const key = "object-position";
+  const p = page({prepare({modules, main, image, element}) {
+    image.setAttribute("src", src + "?format=750w");
+    image.setAttribute("data-src", src);
+    image.style.setProperty(key, "45% 50%");
+    modules.setAttribute("data-fn-hero-index", "1");
+    modules.setAttribute("data-fn-hero-mobile", "0,1");
+    modules.setAttribute("data-fn-hero-tablet", "0.75,0.2");
+    main.append(element("div", {class:"gallery-grid", "data-controller":"GalleryGrid"},
+      [element("figure", {class:"gallery-grid-item"}, [element("img", {"data-src":src})])]));
+  }});
+  function resize(width, expected) {
+    p.window.innerWidth = width; p.event("resize"); p.flush();
+    assert.equal(p.image.style.getPropertyValue(key), expected);
+  }
+  resize(767, "0% 100%"); resize(768, "75% 20%"); resize(1024, "75% 20%"); resize(1025, "45% 50%");
+  p.modules.removeAttribute("data-fn-hero-tablet"); resize(820, "45% 50%"); resize(390, "0% 100%");
+  p.modules.setAttribute("data-fn-hero-mobile", "1.1,0"); resize(390, "45% 50%");
+  p.modules.setAttribute("data-fn-hero-mobile", "1,0");
+  p.image.setAttribute("src", src.replace("-2.jpg", "-3.jpg")); resize(390, "45% 50%");
 });
