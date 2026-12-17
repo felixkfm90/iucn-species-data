@@ -1,4 +1,4 @@
-// species-hero-layout.js v1.0.6 — native full-bleed photo and responsive species title.
+// species-hero-layout.js v1.0.7 — native full-bleed photo and responsive species title.
 (function () {
   const route = /^\/wildlife\/(heimische-tierwelt|costarica|island|afrika)\/[a-z0-9-]+\/?$/;
   if (!route.test(window.location.pathname)) return;
@@ -83,10 +83,10 @@
 
     // An unfamiliar page receives neither layout attributes nor observers.
     if (!inspect()) return;
-    let override;
-    function photo(img) {
+    let override, replacement, failedImage;
+    function photo(img, native = false) {
       let path;
-      for (const src of [img.getAttribute("data-src"), img.getAttribute("data-image"), img.getAttribute("src"), img.currentSrc]) {
+      for (const src of [img.getAttribute("data-src"), img.getAttribute("data-image"), img.getAttribute("src"), !native && img.currentSrc]) {
         if (!src) continue;
         const match = /^https:\/\/images\.squarespace-cdn\.com(\/content\/v1\/[\da-f]{24}\/[\da-f-]+\/fn-[\da-f]{24}-[1-9]\d{0,2}\.(?:jpg|png|webp))(?:\?format=\d+w)?$/.exec(src);
         if (!match || path && path !== match[1]) return null;
@@ -106,12 +106,44 @@
       if (grids.length !== 1 || grids[0].getAttribute("data-controller") !== "GalleryGrid") return;
       const figures = grids[0].querySelectorAll("figure.gallery-grid-item");
       const photos = figures[Number(index) - 1]?.querySelectorAll("img");
-      const path = photo(img);
-      if (path && figures.length <= 200 && photos?.length === 1 && path === photo(photos[0]))
-        return pair.map(v => Number(v) * 100 + "%").join(" ");
+      const path = photo(img, true);
+      if (!path || figures.length > 200 || photos?.length !== 1 || path !== photo(photos[0])) return;
+      const position = pair.map(v => Number(v) * 100 + "%").join(" ");
+      const choice = output.getAttribute("data-fn-hero-" + device + "-index");
+      if (choice === null) return { position };
+      if (!/^[1-9]\d{0,2}$/.test(choice)) return;
+      const selected = figures[Number(choice) - 1]?.querySelectorAll("img");
+      const file = selected?.length === 1 && photo(selected[0]);
+      if (!file || file.split("/")[3] !== path.split("/")[3]) return;
+      if (file === path) return { position };
+      const width = window.innerWidth * (window.devicePixelRatio || 1);
+      const size = [750, 1000, 1500, 2500].find(n => n >= width) || 2500;
+      const url = "https://images.squarespace-cdn.com" + file + "?format=" + size + "w";
+      if (failedImage !== url) return { position, url };
+    }
+    function selectPhoto(img, url) {
+      if (replacement && (replacement.img !== img || replacement.url !== url)) {
+        const old = replacement;
+        replacement = null;
+        old.img.removeEventListener("error", old.onError);
+        if (old.img.getAttribute("srcset") === old.url) {
+          if (old.original === null) old.img.removeAttribute("srcset");
+          else old.img.setAttribute("srcset", old.original);
+        }
+      }
+      if (!url || replacement) return;
+      const onError = () => {
+        if (replacement?.img !== img || replacement.url !== url) return;
+        failedImage = url;
+        focus(null);
+      };
+      replacement = { img, original: img.getAttribute("srcset"), url, onError };
+      img.addEventListener("error", onError);
+      img.setAttribute("srcset", url);
     }
     function focus(img) {
-      const key = "object-position", position = img && devicePosition(img);
+      const key = "object-position", target = img && devicePosition(img), position = target?.position;
+      selectPhoto(img, target?.url);
       if (override && (override.img !== img || !position)) {
         override.img.style.setProperty(key, override.value, override.priority);
         override = null;
@@ -159,7 +191,8 @@
       // Module removal, duplicate IDs and replaced page/header anchors can occur
       // outside the hero. Do not wait for a coincidental resize to revoke it.
       structureObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ["id", "data-fn-hero-index", "data-fn-hero-mobile", "data-fn-hero-tablet", "data-src", "src"] });
+        attributeFilter: ["id", "data-fn-hero-index", "data-fn-hero-mobile", "data-fn-hero-tablet",
+          "data-fn-hero-mobile-index", "data-fn-hero-tablet-index", "data-src", "src"] });
       if (previewHost) structureObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
       window.addEventListener("resize", schedule, { passive: true });
     }

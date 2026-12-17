@@ -189,7 +189,7 @@ test("Wiederholte Ereignisse, Eigenmutationen und doppelte Skriptladung bleiben 
   const registrations = p.observers.find(o => o.kind === "mutation").registrations;
   assert.ok(registrations.some(entry => entry.target === p.hero && entry.options.subtree));
   assert.ok(registrations.some(entry => entry.target === p.documentElement && entry.options.subtree
-    && JSON.stringify(entry.options.attributeFilter) === '["id","data-fn-hero-index","data-fn-hero-mobile","data-fn-hero-tablet","data-src","src"]' && !entry.options.characterData));
+    && JSON.stringify(entry.options.attributeFilter) === '["id","data-fn-hero-index","data-fn-hero-mobile","data-fn-hero-tablet","data-fn-hero-mobile-index","data-fn-hero-tablet-index","data-src","src"]' && !entry.options.characterData));
   assert.equal(p.observers.find(o => o.kind === "resize").target, p.header);
 });
 
@@ -653,4 +653,37 @@ test("Scoped hero focus follows viewport and restores the native desktop crop on
   p.modules.setAttribute("data-fn-hero-mobile", "1.1,0"); resize(390, "45% 50%");
   p.modules.setAttribute("data-fn-hero-mobile", "1,0");
   p.image.setAttribute("src", src.replace("-2.jpg", "-3.jpg")); resize(390, "45% 50%");
+});
+
+test("Separate gallery photos for mobile and tablet restore native srcset and focus on error or desktop", () => {
+  const src = n => "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/b3c0bae3-154c-4b9a-90c9-2257e8d0250d/fn-0fa2ff9761af19d57e312884-" + n + ".jpg";
+  let error;
+  const p = page({prepare({modules, main, image, element}) {
+    image.setAttribute("src", src(1)); image.setAttribute("data-src", src(1));
+    image.setAttribute("srcset", src(1) + " 1500w");
+    image.style.setProperty("object-position", "30% 50%");
+    image.addEventListener = (_, cb) => { error = cb; };
+    image.removeEventListener = () => { error = null; };
+    modules.setAttribute("data-fn-hero-index", "1");
+    modules.setAttribute("data-fn-hero-mobile-index", "2");
+    modules.setAttribute("data-fn-hero-tablet-index", "3");
+    modules.setAttribute("data-fn-hero-mobile", "0,1");
+    modules.setAttribute("data-fn-hero-tablet", "1,0");
+    main.append(element("div", {class:"gallery-grid", "data-controller":"GalleryGrid"},
+      [1,2,3].map(n => element("figure", {class:"gallery-grid-item"}, [element("img", {"data-src":src(n)})]))));
+  }});
+  function resize(width, file, position) {
+    p.window.innerWidth = width; p.event("resize"); p.flush();
+    assert.equal(p.image.getAttribute("srcset"), file);
+    assert.equal(p.image.style.getPropertyValue("object-position"), position);
+    assert.equal(p.image.getAttribute("src"), src(1));
+  }
+  resize(390, src(2)+"?format=750w", "0% 100%");
+  p.image.currentSrc = src(2)+"?format=750w";
+  resize(820, src(3)+"?format=1000w", "100% 0%");
+  resize(1280, src(1)+" 1500w", "30% 50%");
+  p.modules.setAttribute("data-fn-hero-tablet-index", "4");
+  resize(820, src(1)+" 1500w", "30% 50%");
+  resize(390, src(2)+"?format=750w", "0% 100%");
+  error(); resize(390, src(1)+" 1500w", "30% 50%");
 });
