@@ -50,8 +50,6 @@ function aliasesBySourceSlug(aliases) {
   return new Map(Object.entries(aliases.species).map(([id, record]) => [record.slug, { id, record }]));
 }
 
-// Temporary public Squarespace acceptance test. Remove after the final Wolf teardown.
-const testSpecies = "canislupus";
 export function selectPublicCatalogSpecies(speciesData, sitemapPages, baseline, aliases = validatePublicSpeciesAliases()) {
   assert.ok(Array.isArray(speciesData) && speciesData.length > 0, "Die veröffentlichte Artendatei ist leer oder ungültig.");
   const sourceIds = new Set(speciesData.map(record => record?.URLSlug));
@@ -59,11 +57,9 @@ export function selectPublicCatalogSpecies(speciesData, sitemapPages, baseline, 
     "Ungültige oder doppelte Artkennungen in der veröffentlichten Artendatei.");
   const previous = new Map(baseline.species.map(entry => [entry.id, entry]));
   const publicAliases = aliasesBySourceSlug(aliases);
-  assert.ok(!previous.has(testSpecies) && !publicAliases.has(testSpecies), "Die Testart darf keinen bestehenden Katalogeintrag ersetzen.");
-  speciesData = speciesData.filter(record => record.URLSlug !== testSpecies);
   const effectiveIds = new Set([...sourceIds].map(slug => publicAliases.get(slug)?.id ?? slug));
   const { selected, issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
-  const pending = sourceIds.has(testSpecies) ? [testSpecies] : [], blocked = [];
+  const pending = [], blocked = [];
   for (const issue of issues) {
     if (issue.code === "missing-species-page" && !previous.has(issue.slug) && !publicAliases.has(issue.slug)) pending.push(issue.slug);
     else blocked.push(issue);
@@ -344,7 +340,7 @@ export async function discoverPublicCatalogSources(speciesData, sitemapPages, ba
   const aliasSlugs = aliasesBySourceSlug(aliases);
   const previous = new Map(baseline.species.map(entry => [entry.id, entry.websiteUrl]));
   const { issues } = selectSpeciesPageUrls(speciesData, [], sitemapPages);
-  const missing = issues.filter(issue => issue.code === "missing-species-page" && issue.slug !== testSpecies && !aliasSlugs.has(issue.slug));
+  const missing = issues.filter(issue => issue.code === "missing-species-page" && !aliasSlugs.has(issue.slug));
   const fetchImpl = (url, init) => fetchPublicCatalogSource(url, init, options?.fetchImpl);
   // Previous URLs only locate regional overviews; they never confirm the current detail page.
   const regionHints = [...sitemapPages, ...baseline.species.filter(entry => entry.websiteUrl)

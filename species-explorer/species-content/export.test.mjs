@@ -586,18 +586,6 @@ test("Katalogübernahme prüft genau den vorbereiteten Stand erneut gegen die ak
   assert.throws(() => check(prepared, fresh, { catalogBytes: Buffer.alloc(prepared.bytes.length, 65) }), /weicht von ihrer Freigabedatei ab/);
 });
 
-test("Temporäre Wolf-Probe bleibt trotz echter Artseite außerhalb des App-Katalogs", () => {
-  const known = record(), wolf = record("canislupus"), other = record("canislupus-familiaris");
-  const pages = [known, wolf, other].map(row => ({ url: pageUrl.replace(known.URLSlug, row.URLSlug) }));
-  const baseline = { species: [{ id: known.URLSlug }] };
-  const result = selectPublicCatalogSpecies([known, wolf, other], pages, baseline);
-  assert.deepEqual(result.speciesData, [known, other]);
-  assert.deepEqual([...result.selected.keys()], [known.URLSlug, other.URLSlug]);
-  assert.deepEqual(result.pending, [wolf.URLSlug]);
-  assert.throws(() => selectPublicCatalogSpecies([known, wolf], pages, { species: [{ id: wolf.URLSlug }] }));
-  assert.throws(() => selectPublicCatalogSpecies([known, wolf, wolf], pages, baseline), /doppelte Artkennungen/);
-});
-
 test("App-Katalog stellt nur neue Arten ohne Artseite zurück und behält bestätigte Zugänge", () => {
   const known = record(), ready = record("neu-bestaetigt"), pending = record("neu-unveroeffentlicht");
   const baseline = { species: [{ id: known.URLSlug }] };
