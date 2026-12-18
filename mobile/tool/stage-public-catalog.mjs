@@ -373,6 +373,29 @@ export async function discoverPublicCatalogSources(speciesData, sitemapPages, ba
   return { ...selection, pages, regional };
 }
 
+// Transport retries cannot see a successful but incomplete Sitemap or HTML response.
+export async function confirmPublicCatalogDiscovery(speciesData, baseline, aliases, {
+  readSitemap, fetchImpl, timeoutMs = 20_000, pause = wait, warn = console.warn,
+}) {
+  const prior = new Set(baseline.species.map(entry => entry.id));
+  const read = async refresh => {
+    const sitemap = await readSitemap({ refresh });
+    assert.equal(sitemap.status, "ready", sitemap.error);
+    return discoverPublicCatalogSources(speciesData, sitemap.pages, baseline, aliases, { fetchImpl, timeoutMs });
+  };
+  try { return await read(false); }
+  catch (error) {
+    const issues = error.actual;
+    // Do not retry conflicting identities, missing source data, or a broad outage.
+    if (!(error instanceof assert.AssertionError) || !Array.isArray(issues) || issues.length < 1
+        || issues.length > 3 || !issues.every(issue => issue?.code === "missing-species-page" && prior.has(issue.slug))) throw error;
+    warn(`Öffentliche Artseite vorübergehend nicht bestätigt; erneute vollständige Quellprüfung: ${issues.map(issue => issue.slug).join(", ")}`);
+    await pause(2_000);
+    // New evidence only: re-fetch the Sitemap and discard all partial reads from the first pass.
+    return read(true);
+  }
+}
+
 export async function readPublicCatalogBaseline({ fetchImpl = globalThis.fetch } = {}) {
   const manifestBytes = await readPublic(manifestUrl, PUBLIC_APP_CATALOG_MANIFEST_MAX_BYTES, "application/json", { fetchImpl, allowMissing: true });
   if (manifestBytes === null) {
@@ -453,7 +476,8 @@ async function prepareFromPublicSources({ verifyUnchangedMedia = false, newSpeci
   const filenames = ["speciesData.json", "species_list.json", "species-assets-overrides.json", "fehlende_elemente_report.json"];
   const inputLimit = 4 * 1024 * 1024;
   const commit = (await readGit(["rev-parse", "--verify", "HEAD^{commit}"])).toString("utf8").trim();
-  const [inputs, sitemap, baseline, checkoutCatalogSha256, aliases] = await Promise.all([
+  const sitemapService = createWebsiteSpeciesPagesService({ timeoutMs: 20_000, fetchImpl: fetchPublicCatalogSource });
+  const [inputs, initialSitemap, baseline, checkoutCatalogSha256, aliases] = await Promise.all([
     Promise.all(filenames.map(async name => {
       const [published, tracked] = await Promise.all([
         readPublic(new URL(name, pagesRoot), inputLimit, "application/json"),
@@ -462,17 +486,16 @@ async function prepareFromPublicSources({ verifyUnchangedMedia = false, newSpeci
       assert.ok(published.equals(tracked), `Pages und der geprüfte Git-Stand enthalten unterschiedliche Daten: ${name}.`);
       return published;
     })),
-    createWebsiteSpeciesPagesService({ timeoutMs: 20_000, fetchImpl: fetchPublicCatalogSource }).snapshot(),
+    sitemapService.snapshot(),
     readPublicCatalogBaseline(),
     readGitCatalogSha256(commit),
     readPublicSpeciesAliases(commit, inputLimit),
   ]);
   assert.equal(checkoutCatalogSha256, baseline.source === "published" ? baseline.sha256 : null,
     "Die öffentliche Katalogfassung und der geprüfte Git-Stand stimmen nicht überein.");
-  assert.equal(sitemap.status, "ready", sitemap.error);
   const [sourceSpeciesData, speciesList, mediaRegistry, missingMediaReport] = inputs.map(bytes => JSON.parse(bytes));
-  const { speciesData, pending, pages } = await discoverPublicCatalogSources(sourceSpeciesData, sitemap.pages,
-    baseline.catalog, aliases.value);
+  const { speciesData, pending, pages } = await confirmPublicCatalogDiscovery(sourceSpeciesData, baseline.catalog, aliases.value,
+    { readSitemap: options => options.refresh ? sitemapService.snapshot(options) : initialSitemap });
   await verifyInParallel(Object.values(aliases.value.species), async record => {
     assert.ok(await verifyWebsiteSpeciesAlias(record, { fetchImpl: fetchPublicCatalogSource }),
       `Die alte Website-Adresse leitet nicht direkt auf die geprüfte Artseite weiter: ${record.catalogUrl}`);

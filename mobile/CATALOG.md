@@ -104,6 +104,11 @@ verlinkten Steckbriefs. Die Region muss bereits in der Sitemap vertreten sein. M
 Kacheln, Weiterleitungen, Anmeldeseiten und von der Indexierung ausgeschlossene Seiten werden bei
 dieser Gegenprobe verworfen. Bisher veröffentlichte Arten müssen weiterhin bestätigt sein.
 Über die Regionsseite bleibt ihre bisherige Adresse bindend. Entwürfe warten auf die öffentliche Freigabe.
+Fehlen bei der Quellprüfung ausschließlich bis zu drei bereits veröffentlichte Artseiten, liest der
+Lauf nach zwei Sekunden einmalig die Sitemap und alle benötigten Webseiten neu. Er protokolliert
+die betroffenen Kennungen. Bleibt die Gegenprobe unvollständig, stoppt der Lauf wie bisher, ohne den
+letzten Katalog zu ersetzen. Fehlende Grunddaten und widersprüchliche Zuordnungen bleiben sofort
+blockierend; neue Entwürfe allein lösen keine Wiederholung aus.
 Geänderte Bildreihenfolgen, Alternativtexte und Bildunterschriften fließen in die nächste
 Katalogfassung ein. Bereits gespeicherte Fotos mit derselben Bildquelle können beim
 Abgleich des Fotopakets weiterverwendet werden.

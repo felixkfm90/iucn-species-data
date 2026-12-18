@@ -9,7 +9,7 @@ import { buildSpeciesContent, readSpeciesMedia, exportSpeciesCatalog, createSpec
 import { captureSpeciesPages } from "./capture.mjs";
 import { validateSpeciesSnapshot } from "./validate.mjs";
 import { buildCatalog } from "../shared-project/catalog.mjs";
-import { buildPublicCatalogRelease, discoverPublicCatalogSources, fetchPublicCatalogSource, readPublicCatalogBaseline,
+import { buildPublicCatalogRelease, confirmPublicCatalogDiscovery, discoverPublicCatalogSources, fetchPublicCatalogSource, readPublicCatalogBaseline,
   readPublicCatalogOverviewTexts, selectPublicCatalogSpecies, verifyPublicCatalogCandidate } from "../../mobile/tool/stage-public-catalog.mjs";
 import { verifyRegionalWebsiteSpecies } from "../website-regional-species.mjs";
 import { validatePublicAppCatalog } from "./public-app-catalog.mjs";
@@ -169,6 +169,75 @@ test("öffentliche Artkachel bestätigt einen neuen Steckbrief und erhält seine
   await assert.rejects(discoverPublicCatalogSources(speciesData, regionalSitemap, nowKnown, undefined, removed), /missing-species-page/);
   const removedFromData = speciesData.filter(row => row.URLSlug !== "pantheraleo");
   await assert.rejects(discoverPublicCatalogSources(removedFromData, regionalSitemap, nowKnown, undefined, site), /previous-public-species-missing-from-data/);
+});
+
+test("erneuter Katalogabruf bestätigt einen zeitweise fehlenden bisherigen Steckbrief mit frischen Quellen", async () => {
+  const prior = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "pantheraleo", websiteUrl: lion }] };
+  const site = regionalWebsite({ [africa]: () => htmlResponse(regionHtml(africa, "")) });
+  const calls = [], warning = [], delays = [];
+  const result = await confirmPublicCatalogDiscovery([record(), record("pantheraleo"), record("entwurf")], prior, undefined, {
+    fetchImpl: site.fetchImpl,
+    readSitemap: async ({ refresh }) => {
+      calls.push(refresh);
+      return { status: "ready", pages: refresh ? [...regionalSitemap, { url: lion }] : regionalSitemap };
+    },
+    pause: async delay => { delays.push(delay); }, warn: line => { warning.push(line); },
+  });
+  assert.deepEqual(calls, [false, true]);
+  assert.deepEqual(delays, [2_000]);
+  assert.deepEqual(result.pending, ["entwurf"]);
+  assert.equal(result.pages.get("pantheraleo").url, lion);
+  assert.match(warning[0], /pantheraleo/);
+  assert.equal(site.requests.filter(url => url === `${publicWebsite}/robots.txt`).length, 2);
+});
+
+test("erneuter Katalogabruf lässt einen dauerhaft fehlenden oder nicht öffentlichen Steckbrief blockierend", async () => {
+  const prior = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "pantheraleo", websiteUrl: lion }] };
+  const site = regionalWebsite({ [lion]: () => htmlResponse(pageHtml(lion, html, '<meta name="robots" content="noindex">')) });
+  const calls = [];
+  await assert.rejects(confirmPublicCatalogDiscovery([record(), record("pantheraleo")], prior, undefined, {
+    fetchImpl: site.fetchImpl,
+    readSitemap: async ({ refresh }) => {
+      calls.push(refresh);
+      return { status: "ready", pages: [...regionalSitemap, { url: lion }] };
+    },
+    pause: async () => {}, warn: () => {},
+  }), /missing-species-page/);
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(site.requests.filter(url => url === lion).length, 2);
+});
+
+test("fehlende Grunddaten und nur neue Entwürfe lösen keine Wiederholung der Katalogprüfung aus", async () => {
+  const previous = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "pantheraleo", websiteUrl: lion }] };
+  const site = regionalWebsite();
+  const calls = [];
+  const options = {
+    fetchImpl: site.fetchImpl,
+    readSitemap: async ({ refresh }) => {
+      calls.push(refresh);
+      return { status: "ready", pages: regionalSitemap };
+    },
+    pause: async () => assert.fail("Unzulässige Wiederholung"), warn: () => assert.fail("Unzulässige Warnung"),
+  };
+  await assert.rejects(confirmPublicCatalogDiscovery([record()], previous, undefined, options), /previous-public-species-missing-from-data/);
+  const result = await confirmPublicCatalogDiscovery([record(), record("entwurf")], { species: [previous.species[0]] }, undefined, options);
+  assert.deepEqual(result.pending, ["entwurf"]);
+  assert.deepEqual(calls, [false, false]);
+});
+
+test("mehrdeutige Artadressen lösen keine Wiederholung der Katalogprüfung aus", async () => {
+  const prior = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }, { id: "pantheraleo", websiteUrl: lion }] };
+  const alternate = lion.replace("/afrika/", "/heimische-tierwelt/");
+  const calls = [];
+  await assert.rejects(confirmPublicCatalogDiscovery([record(), record("pantheraleo")], prior, undefined, {
+    fetchImpl: regionalWebsite().fetchImpl,
+    readSitemap: async ({ refresh }) => {
+      calls.push(refresh);
+      return { status: "ready", pages: [{ url: pageUrl }, { url: lion }, { url: alternate }] };
+    },
+    pause: async () => assert.fail("Unzulässige Wiederholung"), warn: () => assert.fail("Unzulässige Warnung"),
+  }), /ambiguous-species-page/);
+  assert.deepEqual(calls, [false]);
 });
 
 test("regional fallback verifies 36 prior species absent from an incomplete sitemap", async () => {
