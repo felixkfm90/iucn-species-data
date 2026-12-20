@@ -6,19 +6,47 @@ import { readPublicCatalogBaseline } from "./stage-public-catalog.mjs";
 
 const revision = "a".repeat(64);
 const expectedSha256 = "b".repeat(64);
-const previous = { species: [{ id: "loewe" }] };
-const catalog = { revision, species: [{ id: "loewe" }, { id: "brautente", name: "Brautente" }] };
+const previous = { revision: "c".repeat(64), species: [{ id: "loewe" }] };
+const catalog = { revision, species: [{ id: "loewe" }, { id: "brautente", commonName: "Brautente", scientificName: "Aix sponsa" }] };
 const readPublished = async () => ({ source: "published", sha256: expectedSha256, catalog });
 const project = "fn-arten-explorer";
 
-test("Nur neue öffentliche Arten lösen Push aus, ohne private Angaben oder Arttexte", () => {
+test("Erstbestand und unveränderte Revision bleiben ohne Versand", () => {
   assert.equal(newSpeciesMessage(null, catalog), null);
-  assert.equal(newSpeciesMessage(previous, { revision, species: [{ id: "loewe", name: "Korrigiert" }] }), null);
-  assert.equal(newSpeciesMessage(catalog, previous), null);
+  assert.equal(newSpeciesMessage(catalog, catalog), null);
+  assert.equal(newSpeciesMessage(previous, { ...catalog, revision: previous.revision }), null);
+});
+
+test("Korrekturen und Entfernungen führen nur zum stillen Katalogabgleich", () => {
+  for (const [before, after] of [[previous, { revision, species: [{ id: "loewe", commonName: "Korrigiert" }] }], [catalog, previous]]) {
+    assert.deepEqual(newSpeciesMessage(before, after), {
+      topic: "public_new_species", data: { schema: "1", type: "catalog_changed", eventId: after.revision },
+      android: { priority: "NORMAL", ttl: "900s" },
+    });
+  }
+});
+
+test("Neue öffentliche Arten lösen eine sichtbare Meldung ohne private Angaben oder Arttexte aus", () => {
   assert.deepEqual(newSpeciesMessage(previous, catalog), {
-    topic: "public_new_species", data: { schema: "1", type: "public_species", eventId: revision },
+    topic: "public_new_species", data: { schema: "1", type: "public_species", eventId: revision,
+      speciesId: "brautente", speciesName: "Brautente" },
     android: { priority: "HIGH", ttl: "900s" },
   });
+});
+
+test("Einzelziel verwendet ersatzweise den wissenschaftlichen Namen, nie fremde Zieladressen", () => {
+  const details = { schema: "1", type: "public_species", eventId: revision };
+  const single = species => newSpeciesMessage(previous, { revision, species: [species] }).data;
+  assert.deepEqual(single({ id: "pantherapardus", commonName: " ", scientificName: "Panthera\npardus", websiteUrl: "https://example.org" }),
+    { ...details, speciesId: "pantherapardus", speciesName: "Panthera pardus" });
+  assert.deepEqual(single({ id: "../ziel", commonName: "Katze" }), details);
+  assert.deepEqual(single({ id: "katze" }), details);
+});
+
+test("Sammelmeldung zählt nur neue Arten und enthält kein Einzelziel", () => {
+  const species = [...catalog.species, { id: "pantherapardus", commonName: "Leopard" }];
+  assert.deepEqual(newSpeciesMessage(previous, { revision, species }).data,
+    { schema: "1", type: "public_species", eventId: revision, speciesCount: "2" });
 });
 
 test("Ein anderer öffentlicher Stand oder ein fremder Zugang löst keinen Versand aus", async () => {

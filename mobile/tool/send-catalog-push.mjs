@@ -15,11 +15,28 @@ const manifestPath = "mobile/catalog/manifest.json";
 export function newSpeciesMessage(previous, published) {
   if (!previous) return null;
   const existing = new Set(previous.species.map(species => species.id));
-  if (!published.species.some(species => !existing.has(species.id))) return null;
+  const added = published.species.filter(species => !existing.has(species.id));
   if (!sha256.test(published.revision ?? "")) throw new Error("Die öffentliche Katalogrevision ist ungültig.");
+  if (previous.revision === published.revision) return null;
+  if (!added.length) return {
+    topic,
+    data: { schema: "1", type: "catalog_changed", eventId: published.revision },
+    android: { priority: "NORMAL", ttl: "900s" },
+  };
+  const data = { schema: "1", type: "public_species", eventId: published.revision };
+  if (added.length === 1) {
+    const { id, commonName, scientificName } = added[0];
+    const name = [commonName, scientificName].find(value => typeof value === "string" && value.trim());
+    if (typeof id === "string" && id.length <= 120 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(id) && name && name.length <= 300) {
+      data.speciesId = id;
+      data.speciesName = name.trim().replace(/\s+/gu, " ");
+    }
+  } else {
+    data.speciesCount = String(added.length);
+  }
   return {
     topic,
-    data: { schema: "1", type: "public_species", eventId: published.revision },
+    data,
     android: { priority: "HIGH", ttl: "900s" },
   };
 }
@@ -102,7 +119,7 @@ if (import.meta.main) {
   const sent = await sendCatalogPush({ previous: previousCatalog(), expectedSha256: env.CATALOG_SHA256,
     readPublished: () => readPublicCatalogBaseline({ fetchImpl: (url, options) => fetch(url, { ...options, cache: "no-store" }) }),
     project: env.PUBLIC_MOBILE_FCM_PROJECT, credential: env.PUBLIC_MOBILE_FCM_SERVICE_ACCOUNT });
-  const status = sent ? "Firebase hat die Benachrichtigung über neue Arten angenommen." : "Keine neue Art im bestätigten App-Katalog.";
+  const status = sent ? "Firebase hat die Katalogmeldung angenommen." : "Kein Versand bei Erstbestand oder unveränderter Katalogrevision.";
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `${status}\n`);
   console.log(status);
 }
