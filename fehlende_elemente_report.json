@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-17T15:44:54.360Z",
+  "generatedAt": "2026-12-21T16:45:33.364Z",
   "counts": {
-    "totalSpecies": 69,
+    "totalSpecies": 70,
     "missingSoundMp3": 5,
     "missingSoundCredits": 0,
     "missingMap": 0,
@@ -10,7 +10,7 @@
     "missingCategory": 0,
     "missingTrend": 0,
     "missingSpeciesAssets": 5,
-    "ncSoundLicensesAll": 13
+    "ncSoundLicensesAll": 14
   },
   "missing": {
     "soundMp3": [
@@ -75,6 +75,7 @@
     "trend": []
   },
   "ncSoundLicensesAll": [
+    "Beutelmeise",
     "Bisamratte",
     "Blaustirn-Blatthühnchen",
     "Brauenmotmot",

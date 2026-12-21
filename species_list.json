@@ -619,5 +619,14 @@
     "size": "ca. 45-80 cm",
     "weight": "Männchen: ca. 30-90 kg; Weibchen: ca. 20-60 kg",
     "life_expectancy": "ca. 10-12 Jahre"
+  },
+  {
+    "german": "Beutelmeise",
+    "english": "Eurasian Penduline Tit",
+    "genus": "Remiz",
+    "species": "pendulinus",
+    "size": "ca. 10-11 cm",
+    "weight": "ca. 8-12 g",
+    "life_expectancy": "ca. 3-5 Jahre"
   }
 ]

@@ -1753,5 +1753,31 @@
     "Generationsdauer": "7,42 Jahre",
     "Letztes IUCN Update": "2024",
     "Daten abgerufen": "2026-12-17"
+  },
+  {
+    "URLSlug": "remizpendulinus",
+    "Wissenschaftlicher Name": "Remiz pendulinus",
+    "Deutscher Name": "Beutelmeise",
+    "Englischer Name": "Eurasian Penduline Tit",
+    "Gewicht": "ca. 8-12 g",
+    "Größe": "ca. 10-11 cm",
+    "Lebenserwartung": "ca. 3-5 Jahre",
+    "Genus": "Remiz",
+    "Species": "pendulinus",
+    "Kingdom": "Animalia",
+    "Phylum": "Chordata",
+    "Subphylum": "Vertebrata",
+    "Class": "Aves",
+    "Order": "Passeriformes",
+    "Family": "Remizidae",
+    "Assessment ID": 156122335,
+    "Taxon ID": "155249960",
+    "Kategorie": "Nicht gefährdet",
+    "Status": "LC",
+    "Trend": "Zunehmend",
+    "Populationgröße": "1.400.000",
+    "Generationsdauer": "3,7 Jahre",
+    "Letztes IUCN Update": "2019",
+    "Daten abgerufen": "2026-12-21"
   }
 ]

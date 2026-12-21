@@ -1935,6 +1935,23 @@
         "soundSha256": "76651715a1631211f2e95fef6b637b20be1235d18923494bfcbaeeefae1200fb",
         "spectrogramSha256": "44685f629a4ae0f97028daee4e67c9a187f6b8561ac332a4afdd6eeb1db1291a"
       }
+    },
+    "Beutelmeise": {
+      "map": {
+        "manual": true,
+        "protectFromPipeline": true,
+        "careMode": "manual",
+        "sha256": "5753a5bb7aaca10d6348bd3bfdaf5890c3f23864e8dec702f89668226db07af2"
+      },
+      "portrait": {
+        "sha256": "d7bd0b4ce7f7fbc8c91d07b84ce7bbef24021aa52cc8703da1e64ca14c7f8eff",
+        "metadataSha256": "a1e8486dcbf0765e37719180bd3504f7dca50f9fab57da98f13e36fb02c0770e"
+      },
+      "spectrogram": {
+        "stale": false,
+        "soundSha256": "edced954a2d7ba17dc5ee359072aa13c0ef0fa5fa2b48a4454f8bf8d21ec995f",
+        "spectrogramSha256": "6ff646092576be895880c2de3e61011114e019b988b4ae1d891becc2fe225d2d"
+      }
     }
   },
   "spectrogramGenerator": {
