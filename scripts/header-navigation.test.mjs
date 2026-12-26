@@ -165,3 +165,26 @@ test('Galerie gibt Tastaturfokus nach Bildwechsel zurück und respektiert einen 
   open(); document.activeElement={}; callback(); assert.equal(calls,1);
   open(); document.activeElement=body; origin.isConnected=false; callback(); assert.equal(calls,1);
 });
+test("Besucherübersichten ordnen Jahre und Ziele ein und erhalten die sichtbaren Tags", () => {
+  for (const travel of [true, false]) {
+    const nodes = [["H4","Motto"],["H1",travel ? "2025":"Wildlife"],["H1","In Arbeit"],["H1",""],["H2","Island"]]
+      .map(([tagName,textContent],i)=>({ tagName,textContent, matches:()=>false, querySelector:()=>i===3,
+        setAttribute(k,v){this[k]=v;} }));
+    const main = {querySelector:()=>null, querySelectorAll:()=>nodes};
+    const document = {body:{matches:()=>false}, querySelectorAll:()=>[main]};
+    const location = new URL("https://www.fnwildlifetravel.de/" + (travel?"reisen":"wildlife")+"/uebersicht");
+    vm.runInNewContext(source.slice(source.indexOf("// Keep Squarespace")), {window:{location},document});
+    assert.deepEqual(nodes.map(n=>n["aria-hidden"] || n.role || n["aria-level"] || n.tagName),
+      travel ? ["1","2","none","true","3"] : ["none","H1","none","true","H2"]);
+  }
+});
+
+test("Rotaugenlaubfrosch ersetzt nur die bekannte Kameraangabe und erhält geprüfte Texte", () => {
+  const images = ["_7R54411.jpg","Eigener Text",""].map((alt,i)=>({alt,
+    getAttribute(key){return key==="alt"?this.alt:"https://cdn.invalid/"+(i===2?"andere.jpg":"_7R54411.jpg?format=750w");}}));
+  const main={querySelector:()=>null,querySelectorAll:()=>images};
+  const document={body:{matches:()=>false},querySelectorAll:()=>[main],querySelector:()=>true,addEventListener(){}};
+  const location=new URL("https://www.fnwildlifetravel.de/wildlife/costarica/agalychniscallidryas");
+  vm.runInNewContext(source.slice(source.indexOf("// Keep Squarespace")), {window:{location},document});
+  assert.deepEqual(images.map(n=>n.alt),["Ein Rotaugenlaubfrosch sitzt auf einem dunkelgrünen Blatt.","Eigener Text",""]);
+});

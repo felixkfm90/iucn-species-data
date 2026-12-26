@@ -72,13 +72,13 @@ Laden auf. Öffentliche Abnahme umfasst die deaktivierte und die aktivierte Arts
 Squarespace Custom CSS enthält nur den kanonischen Import:
 
 ```css
-@import url("https://felixkfm90.github.io/iucn-species-data/docs/squarespace-custom.css?v=1.0.20");
+@import url("https://felixkfm90.github.io/iucn-species-data/docs/squarespace-custom.css?v=1.0.22");
 ```
 
 Die externe Datei bleibt Standard-CSS und wird vom Browser verarbeitet. Der CMS-Compiler LESS 1.3.3
 kann die verwendeten Media-Range-Abfragen nicht kompilieren; deshalb keine CSS-Kopie oder eigene
 LESS-Fassung im CMS pflegen. Taxonomie-Skript und CSS-Import verwenden dieselbe `?v=`-Kennung,
-hier **1.0.20**. Beim Wechsel Import und [Footer-Referenz](squarespace-footer.html) gemeinsam anpassen.
+neue Referenz **1.0.22**. Beim Wechsel Import und [Footer-Referenz](squarespace-footer.html) gemeinsam anpassen.
 Die Regionsübersichten übernehmen die kompakte Polsterung unter dem Suchabschnitt und richten
 die Buttons der Artenkarten jeweils am unteren Rand ihrer eigenen Rasterzeile aus.
 Nach dem Speichern die tatsächlich geladenen Quellen, Cacheversionen und berechnete Darstellung
@@ -216,3 +216,13 @@ Nicht automatisiert:
 - visuelle Screenshot-Pruefung
 - fachliche SEO-Textqualitaet
 - rechtliche Detailpruefung
+
+### Beutelmeise am 26. Dezember 2026
+
+Auf Desktop und Tablet bleiben Titel und Zurück-Button im Foto der Beutelmeise.
+Nur unter 768 Pixeln folgen beide wie bisher unter dem Foto.
+Der feste Seitenkopf erhält den vom Titelbildskript gemessenen Platz. Die Fotohöhe
+liegt zwischen 43 und 145 Prozent der Fensterbreite bei nominal 66 Prozent der Höhe.
+Bei 1366 × 768 war ohne Untergrenze die Flügelspitze angeschnitten. Die bisherigen
+Fokuswerte und die Bilddatei bleiben erhalten. Die Ausnahme ist an die Seitenkennung
+und das geprüfte Titelbildlayout gebunden. Die übrigen Artseiten behalten ihr Layout.

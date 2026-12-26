@@ -1722,3 +1722,90 @@ main#page :is(h1,h2,h3)[data-fn-fit] {
 }
 #species-info [data-fn-stack] .species-info-label { font-weight: bold; white-space: normal; }
 #species-info [data-fn-stack] .species-info-values { overflow-wrap: anywhere; }
+
+/* Beutelmeise: header clearance and desktop overlay. */
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] {
+  position: relative !important;
+  display: block !important;
+  min-height: 0 !important;
+  padding-top: var(--fn-species-hero-header-height) !important;
+  padding-bottom: 0 !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] > .section-border {
+  position: relative !important;
+  inset: auto !important;
+  height: clamp(43vw, 66vh, 145vw) !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] > .content-wrapper {
+  position: relative !important;
+  inset: auto !important;
+  width: 100% !important;
+  max-width: none !important;
+  min-height: 0 !important;
+  box-sizing: border-box !important;
+  padding: clamp(20px, 3vw, 36px) max(6vw, 20px) !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .fluid-engine {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 16px !important;
+  margin: 0 auto !important;
+  padding: 0 !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .fluid-engine > .fe-block {
+  width: 100% !important;
+  min-height: 0 !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-html-content :is(h1, h2, h3) {
+  font-size: clamp(22px, 2.2vw, 36px) !important;
+  line-height: 1.25 !important;
+  margin: 0 !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-block-button,
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-block-button .sqs-block-content {
+  height: auto !important;
+  min-height: 0 !important;
+  flex: initial !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-block-button-container {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  height: auto !important;
+  min-height: 48px !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-block-button-element {
+  height: auto !important;
+  min-height: 48px !important;
+  padding: 12px 24px !important;
+  box-sizing: border-box !important;
+  line-height: 1.25 !important;
+  white-space: normal !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+}
+@media (min-width: 768px) {
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] {
+  --fn-species-hero-title-mode: overlay;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] > .content-wrapper {
+  position: absolute !important;
+  inset: auto 0 0 !important;
+  z-index: 2;
+  padding: 12px 4vw 18px !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .fluid-engine {
+  gap: 10px !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] .sqs-block-button-element {
+  flex: 0 0 auto !important;
+  width: fit-content !important;
+  min-width: 240px !important;
+  max-width: 290px !important;
+  margin: 0 auto !important;
+}
+body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"] > .content-wrapper {
+  background: linear-gradient(transparent, rgba(0,0,0,.48) 38%, rgba(0,0,0,.3)) !important;
+  padding-top: 40px !important;
+}
+}

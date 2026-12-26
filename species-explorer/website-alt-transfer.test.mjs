@@ -54,14 +54,20 @@ async function fixture(operation, options = {}) {
     setConnection: (value) => { connection = value; } }); }
   finally { await service.close(); assertTestTempPath(root); await fs.rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 }); }
 }
-async function settled(service) {
-  for (let index = 0; index < 100; index += 1) {
+async function waitForTransfer(service, matches, failure) {
+  const deadline = performance.now() + 15000;
+  for (;;) {
     const result = await service.snapshot();
-    if (!result.transfer.running) return result;
-    await new Promise((resolve) => setTimeout(resolve, 1));
+    if (matches(result.transfer)) return result;
+    if (!result.transfer.running || performance.now() >= deadline) {
+      throw new Error(`${failure} (${result.transfer.status}, ${result.transfer.phase})`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  throw new Error("Übernahmejob wurde nicht beendet");
 }
+
+const settled = service => waitForTransfer(service, job => !job.running, "Übernahmejob wurde nicht beendet");
+
 
 test("legacy coupled approvals over 250 characters stop before connection and keep their full text", () => fixture(async ({ state, calls }) => {
   const saved = await state.snapshot(), original = clone(saved);
@@ -109,14 +115,7 @@ test("public text mismatch stays verification-pending instead of claiming the hu
   assert.equal((await state.snapshot()).pages[0].images[0].approval.revision, saved.pages[0].images[0].approval.revision);
 }));
 
-async function waitingForLogin(service) {
-  for (let index = 0; index < 100; index += 1) {
-    const result = await service.snapshot();
-    if (result.transfer.phase === "login-required") return result;
-    await new Promise((resolve) => setTimeout(resolve, 1));
-  }
-  throw new Error("Eigene Anmeldung wurde nicht angeboten");
-}
+const waitingForLogin = service => waitForTransfer(service, job => job.phase === "login-required", "Eigene Anmeldung wurde nicht angeboten");
 
 test("Übernehmen öffnet selbst die Verbindung und wartet ohne Schreibversuch auf die eigene Anmeldung", () => fixture(async ({ service, setConnection, calls, payload }) => {
   setConnection({ available: true, connected: false, windowOpen: true, status: "login-required", message: "Bitte anmelden" });

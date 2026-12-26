@@ -475,7 +475,7 @@ test("Hero-Testgrenze behandelt innere Kommentare und Klammern in Zeichenketten 
   assert.throws(() => assertHeroCssScope(nested), /Unscoped hero selector/);
 });
 
-test("Nur unter 768px steht der Titel darunter; Desktop und Tablet behalten ihre native Überlagerung", () => {
+test("Standardlayout ohne Einzelkorrekturen unter 768px mit Titel darunter; Desktop und Tablet behalten ihre native Überlagerung", () => {
   const css = heroStylesheet();
   const pieces = css.split("@media not all and (min-width: 768px)");
   assert.equal(pieces.length, 2, "One complementary mobile transition is required");
@@ -686,4 +686,20 @@ test("Separate gallery photos for mobile and tablet restore native srcset and fo
   resize(820, src(1)+" 1500w", "30% 50%");
   resize(390, src(2)+"?format=750w", "0% 100%");
   error(); resize(390, src(1)+" 1500w", "30% 50%");
+});
+
+test("Beutelmeise reserviert den festen Kopf und begrenzt den Beschnitt bei breiten Monitoren", () => {
+  const block = stylesheet.split("/* Beutelmeise:")[1];
+  assert.ok(block);
+  const selectors = block.split("\n").filter(line => line.startsWith("body"));
+  assert.ok(selectors.length >= 5);
+  for (const selector of selectors)
+    assert.ok(selector.startsWith('body#collection-6b2957eb7288dd2898bf28d7 section[data-fn-species-hero="full-bleed-responsive-title-v3"]'));
+  assert.ok(block.includes("padding-top: var(--fn-species-hero-header-height) !important"));
+  assert.ok(block.includes("height: clamp(43vw, 66vh, 145vw) !important"));
+  const desktop = block.split("@media (min-width: 768px)")[1];
+  assert.ok(desktop.includes("--fn-species-hero-title-mode: overlay"));
+  assert.ok(desktop.includes("inset: auto 0 0 !important"));
+  assert.ok(!block.includes("--fn-species-hero-title-mode: below"));
+  assert.ok(!block.includes("object-position:"));
 });

@@ -1,4 +1,4 @@
-/* FN header navigation accessibility 1.0.8. */
+/* FN header navigation accessibility 1.0.9. */
 (() => {
   'use strict';
   const READY='data-fn-header-hover-a11y', DISMISSED='data-fn-header-dismissed';
@@ -188,11 +188,46 @@
   if (!location || window.self !== window.top || !/^(?:www\.)?fnwildlifetravel\.de$/.test(location.hostname)
       || !/^\/(?:reisen\/|wildlife\/|about\/?$|contact\/?$|impressum\/?$|spenden\/?$)/.test(location.pathname)) return;
   function setHeadingLevels() {
-    if (document.body.matches('.sqs-edit-mode-active,.sqs-edit-mode')
-        || document.querySelector('h1,[role="heading"][aria-level="1"]')) return;
+    if (document.body.matches('.sqs-edit-mode-active,.sqs-edit-mode')) return;
     const mains = document.querySelectorAll('main#page');
     if (mains.length !== 1) return;
     const main = mains[0], first = main.querySelector('section.page-section');
+    const path = location.pathname.replace(/\/$/, '');
+    if (path === '/wildlife/costarica/agalychniscallidryas') {
+      // Reviewed regional description, without competition details.
+      const describe = img => {
+        if (!/^(?:_7R54411\.jpg)?$/i.test(img.getAttribute('alt') || '')) return;
+        const url = img.getAttribute('data-src') || img.getAttribute('src') || '';
+        if (/\/_7R54411\.jpg(?:[?#]|$)/i.test(url))
+          img.alt = 'Ein Rotaugenlaubfrosch sitzt auf einem dunkelgrünen Blatt.';
+      };
+      for (const img of main.querySelectorAll('a.gallery-grid-lightbox-link img')) describe(img);
+      document.addEventListener('load', event => {
+        if (event.target.matches?.('.gallery-lightbox img, a.gallery-grid-lightbox-link img')) describe(event.target);
+      }, true);
+    }
+    if (path === '/reisen/uebersicht' || path === '/wildlife/uebersicht') {
+      const travel = path.startsWith('/reisen/');
+      const nodes = [...main.querySelectorAll('h1,h2,h3,h4,h5,h6')];
+      const intro = nodes[0];
+      if (intro?.tagName !== 'H4' || nodes.some(n => n.matches('[role],[aria-level],[contenteditable]'))) return;
+      const titles = nodes.filter(n => n.tagName === 'H1' && !n.querySelector('svg') &&
+        !/^In Arbeit$/i.test(n.textContent.trim()));
+      if (travel ? !titles.length || titles.some(n => !/^20[0-9]{2}$/.test(n.textContent.trim()))
+          : titles.length !== 1 || titles[0].textContent.trim() !== 'Wildlife') return;
+      if (travel) {
+        intro.setAttribute('aria-level', '1');
+        intro.setAttribute('aria-label', 'Reisen – ' + intro.textContent.trim());
+      } else intro.setAttribute('role', 'none');
+      for (const node of nodes.slice(1)) {
+        if (node.tagName === 'H1' && !titles.includes(node)) {
+          if (node.querySelector('svg')) node.setAttribute('aria-hidden', 'true');
+          else node.setAttribute('role', 'none');
+        } else if (travel) node.setAttribute('aria-level', node.tagName === 'H1' ? '2' : '3');
+      }
+      return;
+    }
+    if (document.querySelector('h1,[role="heading"][aria-level="1"]')) return;
     const headings = [...main.querySelectorAll('h2,h3,h4,h5,h6')];
     const title = headings[0];
     if (/^\/spenden\/?$/.test(location.pathname)) {
