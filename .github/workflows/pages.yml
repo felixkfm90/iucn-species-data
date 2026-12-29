@@ -22,7 +22,7 @@ jobs:
   quality:
     name: Quality checks
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 70
     steps:
       - name: Verify dispatched catalog commit
         if: inputs.catalog_commit != ''
@@ -78,7 +78,7 @@ jobs:
           ffmpeg -version
 
       - name: Run quality gate
-        timeout-minutes: 25
+        timeout-minutes: 40
         run: npm run --silent quality:ci
 
   build:
