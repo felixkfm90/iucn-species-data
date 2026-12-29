@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { mobileSpeciesGeneralText, speciesGeneralSourceText } from '../../species-explorer/species-content/general.mjs';
 
-// Reviewed corrections of the exact captured website headings. A changed
-// source heading for one of these articles requires a fresh editorial review.
+// [original source, approved app title, ...additional reviewed source titles].
+// Never silently accept a new spelling, even if it passes the style checks.
 const reviewedCorrections = new Map([
   ['acanthisflammea', ['birkenzeisig – Vogel karger Landschaften', 'Birkenzeisig – Vogel karger Landschaften']],
-  ['alcedoatthis', ['Eisvogel – blauer, pfeilschnelle Jäger unserer Flüsse', 'Eisvogel – Der blaue, pfeilschnelle Jäger unserer Flüsse']],
+  ['alcedoatthis', ['Eisvogel – blauer, pfeilschnelle Jäger unserer Flüsse', 'Eisvogel – Der blaue, pfeilschnelle Jäger unserer Flüsse',
+    'Eisvogel – blauer, pfeilschneller Jäger unserer Flüsse']],
   ['cebusimitator', ['Panama-Kapuzineraffe – klugeR Akrobat Des RegenWaldes', 'Panama-Kapuzineraffe – Kluger Akrobat des Regenwaldes']],
   ['cyanistescaeruleus', ['Blaumeise - klein, lebhaft und allgegenwärtig', 'Blaumeise - Klein, lebhaft und allgegenwärtig']],
   ['dendrobatesauratus', ['Goldbaumsteiger – GiftigeS Juwel des Regenwaldes', 'Goldbaumsteiger – Giftiges Juwel des Regenwaldes']],
@@ -43,10 +44,13 @@ export function reviewedMobileCatalog(source) {
   for (const entry of corrected.species) {
     const correction = reviewedCorrections.get(entry.id);
     if (!correction) continue;
-    const [before, after] = correction;
+    const [original, after, ...alternatives] = correction;
     const heading = entry.sections[0];
-    if (heading?.title === after) continue;
-    if (heading?.title !== before) throw new Error(`Website-Überschrift für ${entry.id} wurde geändert und muss erneut geprüft werden.`);
+    const before = heading?.title;
+    if (before === after) continue;
+    if (before !== original && !alternatives.includes(before)) {
+      throw new Error(`Website-Überschrift für ${entry.id} wurde geändert und muss erneut geprüft werden.`);
+    }
     heading.title = after;
     changes.push({ id: entry.id, before, after });
   }
