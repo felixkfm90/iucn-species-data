@@ -145,6 +145,7 @@ function nativeFixture({ index = "2", mobile = "0,1", tablet = "0.5,0.3", foreig
   const src = photo.replace("01.jpg", filename);
   const attrs = { id:"species-output","data-fn-overview-index":index, "data-fn-overview-mobile":mobile };
   if (tablet !== null) attrs["data-fn-overview-tablet"] = tablet;
+  if (options.crops) attrs["data-fn-crops"] = encodeURIComponent(JSON.stringify(options.crops));
   const marker = element("div", attrs);
   const figure = url => element("figure", { class:"gallery-grid-item" }, element("img", { "data-src":url, src:url }));
   const grid = element("div", { class:"gallery-grid", "data-controller":"GalleryGrid" }, figure(photo), figure(foreign ? photo : src));
@@ -317,4 +318,20 @@ test("mehr als 24 automatisch ergänzte Arten bleiben neben den nativen Kacheln 
   await page.run();
   assert.equal(page.list.children.length, 32);
   assert.equal(page.requests.at(-1).path, "/sitemap.xml");
+});
+
+test("Regionskachel wechselt unabhängig vom Titel zwischen Hoch- und Querformat",async()=>{
+  const f=nativeFixture({crops:{overview:{desktop:[.2,.3,1.1],tabletLandscape:[.9,.75,2]}}});
+  const styles=new Map();
+  f.image.style={getPropertyValue:k=>styles.get(k)||"",getPropertyPriority:()=>"",setProperty:(k,v)=>styles.set(k,v)};
+  await f.run();
+  const [mobile,tablet,landscape]=f.queries;
+  mobile.matches=false;tablet.matches=true;landscape.matches=true;tablet.change();
+  assert.equal(styles.get("transform"),"scale(2)");
+  assert.equal(styles.get("object-position"),"90% 75%");
+  landscape.matches=false;landscape.change();
+  assert.equal(styles.get("transform"),"");
+  assert.equal(styles.get("object-position"),"50% 30%");
+  tablet.matches=false;tablet.change();
+  assert.equal(styles.get("transform"),"scale(1.1)");
 });

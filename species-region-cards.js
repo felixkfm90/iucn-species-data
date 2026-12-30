@@ -1,4 +1,4 @@
-// species-region-cards.js v1.0.4 — native links and image-bound responsive focus.
+// species-region-cards.js v1.0.5 — native links and image-bound responsive focus.
 (function () {
   "use strict";
 
@@ -319,6 +319,18 @@
       if (pair.length !== 2 || pair.some(value => focus(value) === null || String(Number(value)) !== value)) return null;
       rules[device] = pair.map(value => Number(value) * 100 + "%").join(" ");
     }
+    const raw = marker.getAttribute("data-fn-crops");
+    if (raw) {
+      if (raw.length > 32768) return null;
+      let points;
+      try { points = JSON.parse(decodeURIComponent(raw))?.overview; } catch { return null; }
+      if (points) for (const [device, point] of Object.entries(points)) {
+        if (!["desktop","mobile","tablet","tabletLandscape"].includes(device)
+            || !Array.isArray(point) || point.length !== 3 || !point.every(Number.isFinite)
+            || point[0] < 0 || point[0] > 1 || point[1] < 0 || point[1] > 1 || point[2] < 1 || point[2] > 3) return null;
+        rules[device] = { position: point[0]*100+"% "+point[1]*100+"%", zoom: point[2] };
+      }
+    }
     return Object.keys(rules).length ? rules : null;
   }
 
@@ -332,18 +344,31 @@
     if (!positions || readList()?.list !== binding.list) return;
     const desktop = image.style.getPropertyValue("object-position"), priority = image.style.getPropertyPriority("object-position");
     const mobile = window.matchMedia("(width < 768px)"), tablet = window.matchMedia("(768px <= width <= 1024px)");
+    const landscape = positions.tabletLandscape && window.matchMedia("(orientation: landscape)");
+    let original;
     function update() {
       let position;
       try {
         if (location.href === site.href && item.parentElement === binding.list && item.querySelector("img.list-image") === image
             && item.querySelector(cardLink) === link && fnUrl(link.getAttribute("href"))?.href === site.origin + path && nativeSource(image) === src)
-          position = mobile.matches ? positions.mobile : tablet.matches ? positions.tablet : null;
+          position = (mobile.matches ? positions.mobile : tablet.matches
+            ? (landscape?.matches && positions.tabletLandscape) || positions.tablet : null) || positions.desktop;
       } finally {
+        if (position?.zoom) {
+          original ??= ["transform-origin","transform"].map(key=>[key,image.style.getPropertyValue(key),image.style.getPropertyPriority(key)]);
+          image.style.setProperty("transform-origin",position.position,"important");
+          image.style.setProperty("transform","scale("+position.zoom+")","important");
+          position = position.position;
+        } else if (original) {
+          for (const args of original) image.style.setProperty(...args);
+          original = null;
+        }
         image.style.setProperty("object-position", position || desktop, position ? "important" : priority);
       }
     }
     mobile.addEventListener("change", update);
     tablet.addEventListener("change", update);
+    landscape?.addEventListener("change", update);
     image.addEventListener("load", update);
     update();
   }

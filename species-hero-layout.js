@@ -1,4 +1,4 @@
-// species-hero-layout.js v1.0.7 — native full-bleed photo and responsive species title.
+// species-hero-layout.js v1.0.8 — native full-bleed photo and responsive species title.
 (function () {
   const route = /^\/wildlife\/(heimische-tierwelt|costarica|island|afrika)\/[a-z0-9-]+\/?$/;
   if (!route.test(window.location.pathname)) return;
@@ -94,12 +94,54 @@
       }
       return path;
     }
-    function devicePosition(img) {
-      const device = window.innerWidth < 768 ? "mobile" : window.innerWidth <= 1024 ? "tablet" : null;
-      if (!device) return;
+    // Only numeric, image-bound framing instructions are accepted. Never change the lightbox.
+    const cropsApplied = new Map();
+    function cropValues(output) {
+      const raw = output?.getAttribute("data-fn-crops");
+      if (!raw || raw.length > 32768) return null;
+      try { return JSON.parse(decodeURIComponent(raw)); } catch { return null; }
+    }
+    function tuple(point) {
+      return Array.isArray(point) && point.length === 3 && point.every(Number.isFinite)
+        && point[0] >= 0 && point[0] <= 1 && point[1] >= 0 && point[1] <= 1 && point[2] >= 1 && point[2] <= 3;
+    }
+    function applyCrops(img, target, data) {
+      const desired = new Map();
+      if (target?.point) desired.set(img, target.point);
+      if (data?.gallery && typeof data.gallery === "object") {
+        const grids = main.querySelectorAll("div.gallery-grid");
+        const figures = grids.length === 1 && grids[0].getAttribute("data-controller") === "GalleryGrid"
+          ? grids[0].querySelectorAll("figure.gallery-grid-item") : [];
+        if (figures.length <= 200) for (const [index, point] of Object.entries(data.gallery)) {
+          if (!/^[1-9]\d{0,2}$/.test(index) || !tuple(point)) continue;
+          const images = figures[Number(index)-1]?.querySelectorAll("img");
+          if (images?.length === 1 && photo(images[0])) desired.set(images[0],point);
+        }
+      }
+      for (const [node, original] of cropsApplied) if (!desired.has(node)) {
+        for (const [key,value,priority] of original) node.style.setProperty(key,value,priority);
+        cropsApplied.delete(node);
+      }
+      for (const [node, [x,y,z]] of desired) {
+        const pos = x*100+"% "+y*100+"%";
+        const styles = { "object-fit":"cover", "transform-origin":pos, transform:"scale("+z+")" };
+        if (node !== img) styles["object-position"] = pos;
+        if (!cropsApplied.has(node)) cropsApplied.set(node, Object.keys(styles).map(key =>
+          [key,node.style.getPropertyValue(key),node.style.getPropertyPriority(key)]));
+        for (const [key,val] of Object.entries(styles)) {
+          if (node.style.getPropertyValue(key) !== val || node.style.getPropertyPriority(key) !== "important")
+            node.style.setProperty(key,val,"important");
+        }
+      }
+    }
+    function devicePosition(img, data) {
+      const device = window.innerWidth < 768 ? "mobile" : window.innerWidth <= 1024 ? "tablet" : "desktop";
+      const landscape = device === "tablet" && window.innerWidth > window.innerHeight;
       const output = document.getElementById("species-output");
       const index = output.getAttribute("data-fn-hero-index");
-      const pair = output.getAttribute("data-fn-hero-" + device)?.split(",");
+      const point = (landscape && data?.hero?.tabletLandscape) || data?.hero?.[device] || (landscape && data?.hero?.desktop);
+      if (point && !tuple(point)) return;
+      const pair = point ? point.slice(0,2).map(String) : output.getAttribute("data-fn-hero-" + device)?.split(",");
       if (!/^[1-9]\d{0,2}$/.test(index) || pair?.length !== 2 ||
           pair.some(v => !(Number(v) >= 0 && Number(v) <= 1) || String(Number(v)) !== v)) return;
       const grids = main.querySelectorAll("div.gallery-grid");
@@ -110,16 +152,16 @@
       if (!path || figures.length > 200 || photos?.length !== 1 || path !== photo(photos[0])) return;
       const position = pair.map(v => Number(v) * 100 + "%").join(" ");
       const choice = output.getAttribute("data-fn-hero-" + device + "-index");
-      if (choice === null) return { position };
+      if (choice === null) return { position, point };
       if (!/^[1-9]\d{0,2}$/.test(choice)) return;
       const selected = figures[Number(choice) - 1]?.querySelectorAll("img");
       const file = selected?.length === 1 && photo(selected[0]);
       if (!file || file.split("/")[3] !== path.split("/")[3]) return;
-      if (file === path) return { position };
+      if (file === path) return { position, point };
       const width = window.innerWidth * (window.devicePixelRatio || 1);
       const size = [750, 1000, 1500, 2500].find(n => n >= width) || 2500;
       const url = "https://images.squarespace-cdn.com" + file + "?format=" + size + "w";
-      if (failedImage !== url) return { position, url };
+      if (failedImage !== url) return { position, url, point };
     }
     function selectPhoto(img, url) {
       if (replacement && (replacement.img !== img || replacement.url !== url)) {
@@ -142,7 +184,9 @@
       img.setAttribute("srcset", url);
     }
     function focus(img) {
-      const key = "object-position", target = img && devicePosition(img), position = target?.position;
+      const data = img && cropValues(document.getElementById("species-output"));
+      const key = "object-position", target = img && devicePosition(img, data), position = target?.position;
+      applyCrops(img, target, data);
       selectPhoto(img, target?.url);
       if (override && (override.img !== img || !position)) {
         override.img.style.setProperty(key, override.value, override.priority);
@@ -191,7 +235,7 @@
       // Module removal, duplicate IDs and replaced page/header anchors can occur
       // outside the hero. Do not wait for a coincidental resize to revoke it.
       structureObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ["id", "data-fn-hero-index", "data-fn-hero-mobile", "data-fn-hero-tablet",
+        attributeFilter: ["id", "data-fn-crops", "data-fn-hero-index", "data-fn-hero-mobile", "data-fn-hero-tablet",
           "data-fn-hero-mobile-index", "data-fn-hero-tablet-index", "data-src", "src"] });
       if (previewHost) structureObserver.observe(document.body, { attributes: true, attributeFilter: ["class"] });
       window.addEventListener("resize", schedule, { passive: true });

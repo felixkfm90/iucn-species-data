@@ -189,7 +189,7 @@ test("Wiederholte Ereignisse, Eigenmutationen und doppelte Skriptladung bleiben 
   const registrations = p.observers.find(o => o.kind === "mutation").registrations;
   assert.ok(registrations.some(entry => entry.target === p.hero && entry.options.subtree));
   assert.ok(registrations.some(entry => entry.target === p.documentElement && entry.options.subtree
-    && JSON.stringify(entry.options.attributeFilter) === '["id","data-fn-hero-index","data-fn-hero-mobile","data-fn-hero-tablet","data-fn-hero-mobile-index","data-fn-hero-tablet-index","data-src","src"]' && !entry.options.characterData));
+    && JSON.stringify(entry.options.attributeFilter) === '["id","data-fn-crops","data-fn-hero-index","data-fn-hero-mobile","data-fn-hero-tablet","data-fn-hero-mobile-index","data-fn-hero-tablet-index","data-src","src"]' && !entry.options.characterData));
   assert.equal(p.observers.find(o => o.kind === "resize").target, p.header);
 });
 
@@ -702,4 +702,31 @@ test("Beutelmeise reserviert den festen Kopf und begrenzt den Beschnitt bei brei
   assert.ok(desktop.includes("inset: auto 0 0 !important"));
   assert.ok(!block.includes("--fn-species-hero-title-mode: below"));
   assert.ok(!block.includes("object-position:"));
+});
+
+test("Vier Ansichten und Galerie behalten getrennte Zoomwerte und verwerfen veraltete Zuweisungen", () => {
+  const src = "https://images.squarespace-cdn.com/content/v1/67556be0338df718ea064210/b3c0bae3-154c-4b9a-90c9-2257e8d0250d/fn-0fa2ff9761af19d57e312884-2.jpg";
+  let gallery;
+  const p = page({prepare({modules,main,image,element}) {
+    image.setAttribute("src",src); image.setAttribute("data-src",src);
+    modules.setAttribute("data-fn-hero-index","1");
+    modules.setAttribute("data-fn-crops",encodeURIComponent(JSON.stringify({
+      hero:{desktop:[.1,.2,1.3],tablet:[.4,.5,1.4],tabletLandscape:[.5,.7,1.7],mobile:[.9,.8,2]},
+      gallery:{1:[.6,.3,1.1]}
+    })));
+    gallery = element("img",{"data-src":src});
+    main.append(element("div",{class:"gallery-grid","data-controller":"GalleryGrid"},
+      [element("figure",{class:"gallery-grid-item"},[gallery])]));
+  }});
+  for (const [width,height,pos,z] of [[1440,900,"10% 20%",1.3],[768,1024,"40% 50%",1.4],[1024,768,"50% 70%",1.7],[390,844,"90% 80%",2]]) {
+    Object.assign(p.window,{innerWidth:width,innerHeight:height});p.event("resize");p.flush();
+    assert.equal(p.image.style.getPropertyValue("object-position"),pos);
+    assert.equal(p.image.style.getPropertyValue("transform"),"scale("+z+")");
+    assert.equal(gallery.style.getPropertyValue("transform"),"scale(1.1)");
+    assert.equal(gallery.style.getPropertyValue("object-position"),"60% 30%");
+  }
+  p.modules.setAttribute("data-fn-crops","%invalid");
+  p.event("resize");p.flush();
+  assert.equal(gallery.style.getPropertyValue("transform"),"");
+  assert.equal(p.image.style.getPropertyValue("transform"),"");
 });
