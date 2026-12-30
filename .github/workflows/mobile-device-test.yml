@@ -1,0 +1,88 @@
+name: Android device test
+run-name: Android device test ${{ inputs.request }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: Random request ID (32 lowercase hex characters, never the device code)
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'felixkfm90/iucn-species-data' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'felixkfm90' &&
+      github.triggering_actor == 'felixkfm90' &&
+      github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    environment: public-mobile-push
+    timeout-minutes: 2
+    steps:
+      - name: Send one fixed notification to the temporary test subscription
+        env:
+          REQUEST: ${{ inputs.request }}
+          TARGET: ${{ secrets[format('ARTEN_S24_{0}', inputs.request)] }}
+          PROJECT: ${{ vars.PUBLIC_MOBILE_FCM_PROJECT }}
+          ACCOUNT: ${{ secrets.PUBLIC_MOBILE_FCM_SERVICE_ACCOUNT }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { sign } from 'node:crypto';
+          import { Buffer } from 'node:buffer';
+
+          const { REQUEST, TARGET, PROJECT, ACCOUNT } = process.env;
+          const hex = s => s?.length === 32 && /^[0-9a-f]{32}$/.test(s);
+          const requireValid = condition => { if (!condition) throw new Error(); };
+
+          async function post(url, headers, body) {
+            const response = await fetch(url, {
+              method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(15000)
+            });
+            requireValid(response.ok);
+            return response.json();
+          }
+
+          async function send() {
+            requireValid(hex(REQUEST) && PROJECT === 'fn-arten-explorer');
+            const { code, request, created } = JSON.parse(TARGET);
+            requireValid(hex(code) && code !== REQUEST && request === REQUEST);
+            const age = Date.now() - created;
+            requireValid(Number.isSafeInteger(created) && age >= 0 && age < 300000);
+            const account = JSON.parse(ACCOUNT);
+            requireValid(account.type === 'service_account' && account.project_id === PROJECT &&
+              account.client_email === 'fcm-sender@fn-arten-explorer.iam.gserviceaccount.com');
+            const oauth = 'https://oauth2.googleapis.com/token';
+            const encode = obj => Buffer.from(JSON.stringify(obj)).toString('base64url');
+            const now = Math.floor(Date.now() / 1000);
+            const claims = { iss: account.client_email, aud: oauth, iat: now, exp: now + 300,
+              scope: 'https://www.googleapis.com/auth/firebase.messaging' };
+            const payload = encode({ alg: 'RS256', typ: 'JWT' }) + '.' + encode(claims);
+            const signature = sign('RSA-SHA256', Buffer.from(payload), account.private_key);
+            const token = await post(oauth, { 'Content-Type': 'application/x-www-form-urlencoded' },
+              new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+                assertion: payload + '.' + signature.toString('base64url') }));
+            requireValid(typeof token.access_token === 'string' && token.access_token.length > 0);
+            const message = {
+              topic: 'arten_device_test_' + code,
+              data: { schema: '1', type: 'device_test' },
+              android: { priority: 'HIGH', ttl: '120s' }
+            };
+            const result = await post('https://fcm.googleapis.com/v1/projects/' + PROJECT + '/messages:send',
+              { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token.access_token },
+              JSON.stringify({ message }));
+            requireValid(result.name?.startsWith('projects/' + PROJECT + '/messages/'));
+          }
+
+          try {
+            await send();
+            console.log('Firebase accepted the test notification.');
+          } catch {
+            console.error('Device test failed. Check delivery before any new request.');
+            process.exitCode = 1;
+          }
+          JS
