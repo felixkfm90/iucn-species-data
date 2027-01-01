@@ -1952,23 +1952,6 @@
         "soundSha256": "edced954a2d7ba17dc5ee359072aa13c0ef0fa5fa2b48a4454f8bf8d21ec995f",
         "spectrogramSha256": "6ff646092576be895880c2de3e61011114e019b988b4ae1d891becc2fe225d2d"
       }
-    },
-    "Wolf": {
-      "map": {
-        "manual": true,
-        "protectFromPipeline": true,
-        "careMode": "manual",
-        "sha256": "78f8bb03823542c2b8fa98ee7cc29c4640ccfa3fea9ee9aa5dbdb12d1aaceca5"
-      },
-      "portrait": {
-        "sha256": "9c812d89cba917dda8a603d8cecbc1d80b241a1a3d53d1cd20b9584f9572851d",
-        "metadataSha256": "5f6dd06592811e77eadf2108bcff0de4010ed6d1b5f4909da38605ba7739e5cd"
-      },
-      "spectrogram": {
-        "stale": false,
-        "soundSha256": "9af8a3b749bfa80fa875e833dfe3ed14e8c04e883f39a1a71075012e2e4cff21",
-        "spectrogramSha256": "d84f0f058e6055cca661ce4c10cb8e64bf9e76f2b6b1f6e43a288ab33b02301e"
-      }
     }
   },
   "spectrogramGenerator": {

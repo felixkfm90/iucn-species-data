@@ -5,23 +5,23 @@ Diese Datei ist die einzige dokumentarische Quelle für aktuelle Zähler und akt
 Sie wird aus den produktiven JSON-Dateien, dem Explorer-Modell und den vorhandenen Assets erzeugt. Historische
 Zahlen in datierten Audit- und Verlaufsdokumenten sind Zeitaufnahmen und kein aktueller Projektstatus.
 
-Report-Datenstand: `2027-01-01T13:13:56.906Z`
+Report-Datenstand: `2026-12-21T16:45:33.364Z`
 
 | Bereich | Anzahl |
 |---|---:|
-| Eingaben in `species_list.json` | 71 |
-| Aktive Arten | 71 |
-| Arten in `speciesData.json` | 71 |
-| Vollständige Art-Assetordner | 71 |
-| Karten | 71 |
-| Sounds | 66 |
-| Credits | 66 |
-| Spektrogramme | 66 |
-| Artporträts | 71 |
+| Eingaben in `species_list.json` | 70 |
+| Aktive Arten | 70 |
+| Arten in `speciesData.json` | 70 |
+| Vollständige Art-Assetordner | 70 |
+| Karten | 70 |
+| Sounds | 65 |
+| Credits | 65 |
+| Spektrogramme | 65 |
+| Artporträts | 70 |
 | Assetprobleme | 0 |
 | Validierungsprobleme | 0 |
 
-## Geschützte Karten (17)
+## Geschützte Karten (16)
 
 - Beutelmeise
 - Blaukehlchen
@@ -39,7 +39,6 @@ Report-Datenstand: `2027-01-01T13:13:56.906Z`
 - Sommergoldhähnchen
 - Wendehals
 - Wintergoldhähnchen
-- Wolf
 
 ## IUCN-Browserimporte laut Nutzerangabe (6)
 
@@ -52,7 +51,7 @@ Report-Datenstand: `2027-01-01T13:13:56.906Z`
 
 Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein technischer Bildnachweis.
 
-## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (11)
+## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (10)
 
 - Beutelmeise
 - Blaukehlchen
@@ -64,9 +63,8 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Schwarzer Leguan
 - Sommergoldhähnchen
 - Wintergoldhähnchen
-- Wolf
 
-## Aktive NC-Soundlizenzen (15)
+## Aktive NC-Soundlizenzen (14)
 
 - Beutelmeise
 - Bisamratte
@@ -82,7 +80,6 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Rotaugenlaubfrosch
 - Rotstirnamazone
 - Scharlachara
-- Wolf
 
 ## Bewusst fehlende Tierstimmen (5)
 
