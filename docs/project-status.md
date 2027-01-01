@@ -5,7 +5,7 @@ Diese Datei ist die einzige dokumentarische Quelle für aktuelle Zähler und akt
 Sie wird aus den produktiven JSON-Dateien, dem Explorer-Modell und den vorhandenen Assets erzeugt. Historische
 Zahlen in datierten Audit- und Verlaufsdokumenten sind Zeitaufnahmen und kein aktueller Projektstatus.
 
-Report-Datenstand: `2026-12-21T16:45:33.364Z`
+Report-Datenstand: `2027-01-01T13:13:56.906Z`
 
 | Bereich | Anzahl |
 |---|---:|
@@ -19,7 +19,7 @@ Report-Datenstand: `2026-12-21T16:45:33.364Z`
 | Spektrogramme | 66 |
 | Artporträts | 71 |
 | Assetprobleme | 0 |
-| Validierungsprobleme | 2 |
+| Validierungsprobleme | 0 |
 
 ## Geschützte Karten (17)
 
