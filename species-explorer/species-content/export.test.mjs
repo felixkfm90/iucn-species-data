@@ -655,6 +655,37 @@ test("Katalogübernahme prüft genau den vorbereiteten Stand erneut gegen die ak
   assert.throws(() => check(prepared, fresh, { catalogBytes: Buffer.alloc(prepared.bytes.length, 65) }), /weicht von ihrer Freigabedatei ab/);
 });
 
+test("Temporäre Wolf-Probe bleibt trotz echter Artseite außerhalb des App-Katalogs", () => {
+  const known = record(), wolf = record("canislupus"), other = record("canislupus-familiaris");
+  const pages = [known, wolf, other].map(row => ({ url: pageUrl.replace(known.URLSlug, row.URLSlug) }));
+  const baseline = { species: [{ id: known.URLSlug }] };
+  const result = selectPublicCatalogSpecies([known, wolf, other], pages, baseline);
+  assert.deepEqual(result.speciesData, [known, other]);
+  assert.deepEqual([...result.selected.keys()], [known.URLSlug, other.URLSlug]);
+  assert.deepEqual(result.pending, [wolf.URLSlug]);
+  assert.throws(() => selectPublicCatalogSpecies([known, wolf], pages, { species: [{ id: wolf.URLSlug }] }));
+  assert.throws(() => selectPublicCatalogSpecies([known, wolf, wolf], pages, baseline), /doppelte Artkennungen/);
+});
+
+test("Wolf bleibt auch über Sitemap und sichtbare Regionskachel aus den Katalogquellen ausgeschlossen", async () => {
+  const wolfUrl = pageUrl.replace("fixtureowl", "canislupus");
+  const region = new URL(".", pageUrl).href.slice(0, -1);
+  const previous = { species: [{ id: "fixtureowl", websiteUrl: pageUrl }] };
+  const records = [record(), record("canislupus"), record("pantheraleo"), record("hippotragusniger")];
+  for (const sitemap of [regionalSitemap, [...regionalSitemap, { url: wolfUrl }]]) {
+    const site = regionalWebsite({
+      [region]: () => htmlResponse(regionHtml(region, regionalCard(new URL(wolfUrl).pathname))),
+      [wolfUrl]: () => htmlResponse(pageHtml(wolfUrl, html)),
+    });
+    const result = await discoverPublicCatalogSources(records, sitemap, previous, undefined, site);
+    assert.deepEqual(result.pending, ["canislupus"]);
+    assert.deepEqual([...result.selected], [["fixtureowl", pageUrl], ["pantheraleo", lion], ["hippotragusniger", sable]]);
+    assert.equal(result.pages.has("canislupus"), false);
+    assert.equal(site.requests.includes(wolfUrl), false);
+    assert.ok(site.requests.includes(region));
+  }
+});
+
 test("App-Katalog stellt nur neue Arten ohne Artseite zurück und behält bestätigte Zugänge", () => {
   const known = record(), ready = record("neu-bestaetigt"), pending = record("neu-unveroeffentlicht");
   const baseline = { species: [{ id: known.URLSlug }] };

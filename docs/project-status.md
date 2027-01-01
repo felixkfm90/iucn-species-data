@@ -9,19 +9,19 @@ Report-Datenstand: `2026-12-21T16:45:33.364Z`
 
 | Bereich | Anzahl |
 |---|---:|
-| Eingaben in `species_list.json` | 70 |
-| Aktive Arten | 70 |
-| Arten in `speciesData.json` | 70 |
-| Vollständige Art-Assetordner | 70 |
-| Karten | 70 |
-| Sounds | 65 |
-| Credits | 65 |
-| Spektrogramme | 65 |
-| Artporträts | 70 |
+| Eingaben in `species_list.json` | 71 |
+| Aktive Arten | 71 |
+| Arten in `speciesData.json` | 71 |
+| Vollständige Art-Assetordner | 71 |
+| Karten | 71 |
+| Sounds | 66 |
+| Credits | 66 |
+| Spektrogramme | 66 |
+| Artporträts | 71 |
 | Assetprobleme | 0 |
-| Validierungsprobleme | 0 |
+| Validierungsprobleme | 2 |
 
-## Geschützte Karten (16)
+## Geschützte Karten (17)
 
 - Beutelmeise
 - Blaukehlchen
@@ -39,6 +39,7 @@ Report-Datenstand: `2026-12-21T16:45:33.364Z`
 - Sommergoldhähnchen
 - Wendehals
 - Wintergoldhähnchen
+- Wolf
 
 ## IUCN-Browserimporte laut Nutzerangabe (6)
 
@@ -51,7 +52,7 @@ Report-Datenstand: `2026-12-21T16:45:33.364Z`
 
 Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein technischer Bildnachweis.
 
-## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (10)
+## Eigene Kartenpflege einschließlich bestehender Altmarkierungen (11)
 
 - Beutelmeise
 - Blaukehlchen
@@ -63,8 +64,9 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Schwarzer Leguan
 - Sommergoldhähnchen
 - Wintergoldhähnchen
+- Wolf
 
-## Aktive NC-Soundlizenzen (14)
+## Aktive NC-Soundlizenzen (15)
 
 - Beutelmeise
 - Bisamratte
@@ -80,6 +82,7 @@ Die Herkunft und Unverändertheit dieser Importe sind Nutzerangaben, kein techni
 - Rotaugenlaubfrosch
 - Rotstirnamazone
 - Scharlachara
+- Wolf
 
 ## Bewusst fehlende Tierstimmen (5)
 
